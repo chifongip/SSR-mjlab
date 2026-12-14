@@ -1,0 +1,237 @@
+"""Unit tests for SsrEnv observations, 20 locomotion rewards, foothold reward, and terminations."""
+
+from __future__ import annotations
+
+import unittest
+
+import torch
+
+from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
+from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
+from ssr_mjlab.terrains.config import SsrTerrainCfg, TERRAIN_TYPE_TO_ID
+
+
+class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
+    def test_env_obs_20_rewards_foothold_and_terminations(self) -> None:
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=11)
+        cfg = make_ssr_env_cfg(
+            num_envs=8,
+            terrain_cfg=tcfg,
+            enable_depth=True,
+            enable_dr=True,
+            use_amp=False,
+            spatial_broadphase=False,
+            seed=1,
+            episode_length_s=20.0,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            obs, _ = env.reset()
+            self.assertEqual(obs["proprio"].shape, (8, 72))
+            self.assertEqual(obs["proprio_history"].shape, (8, 5, 72))
+            self.assertEqual(obs["depth"].shape, (8, 1, 36, 36))
+            self.assertEqual(obs["privileged"].shape, (8, 375))
+            self.assertEqual(obs["amp_obs"].shape, (8, 315))
+            self.assertEqual(obs["terrain_type"].shape, (8,))
+
+            # Step 5 times with mild ankle trim
+            act = torch.zeros(8, NUM_ACTIONS, device=device)
+            act[:, 4] = 0.82
+            act[:, 10] = 0.82
+            for _ in range(5):
+                obs, rewards, dones, extras = env.step(act)
+
+            self.assertEqual(rewards["locomotion"].shape, (8,))
+            self.assertEqual(rewards["foothold"].shape, (8,))
+            self.assertEqual(rewards["style"].shape, (8,))
+            # use_amp=False must force style reward identically to 0.0
+            self.assertTrue(torch.all(rewards["style"] == 0.0))
+
+            # Verify all 20 locomotion reward terms exist and are finite
+            term_dict = extras["reward_terms"]
+            self.assertEqual(len(term_dict), 20)
+            for name, val in term_dict.items():
+                self.assertTrue(
+                    torch.isfinite(torch.tensor(val)),
+                    f"Reward term {name} non-finite: {val}",
+                )
+
+            # Verify Slope foothold exemption: on Slope tiles r^f == 1.0 * step_dt
+            slope_mask = env.ssr_curriculum.is_slope
+            self.assertTrue(slope_mask.any())
+            expected_slope_rf = torch.full(
+                (int(slope_mask.sum()),), env.step_dt, device=device
+            )
+            self.assertTrue(
+                torch.allclose(rewards["foothold"][slope_mask], expected_slope_rf, atol=1e-5)
+            )
+
+            # Activate foothold gate via curriculum and step with imagined mu & sigma
+            self.assertFalse(env.ssr_curriculum.foothold_active)
+            env.ssr_curriculum.update_foothold_gate(2.1)
+            self.assertTrue(env.ssr_curriculum.foothold_active)
+            mu_b = torch.tensor([[[0.1, -0.14], [0.1, 0.14]]], device=device).expand(8, 2, 2)
+            sigma = torch.full((8, 2), 0.05, device=device)
+            _, rewards_fi, _, _ = env.step(act, imagined_mu_b=mu_b, imagined_sigma=sigma)
+            self.assertTrue(torch.isfinite(rewards_fi["foothold"]).all())
+            self.assertTrue(
+                torch.all((rewards_fi["foothold"] > 0.0) & (rewards_fi["foothold"] <= env.step_dt + 1e-6))
+            )
+
+            # Verify individual Appendix A.7 terminations
+            robot = env.scene["robot"]
+            # 1) Out of bounds & bad orientation & gap foot drop check via compute_terminations
+            from ssr_mjlab.tasks.terminations import compute_terminations
+
+            # Roll > 1.0 rad triggers bad_orientation
+            bad_state = torch.zeros(8, 13, device=device)
+            bad_state[:, :3] = robot.data.root_link_pos_w
+            # 90 deg roll quaternion (w=cos(pi/4), x=sin(pi/4))
+            bad_state[0, 3:7] = torch.tensor([0.7071, 0.7071, 0.0, 0.0], device=device)
+            bad_state[1:, 3] = 1.0
+            # Move env 1 out of bounds
+            bad_state[1, 0] = env.heightfield.world_bounds[0] - 1.0
+            robot.write_root_state_to_sim(bad_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+
+            term, tout, reasons = compute_terminations(env)
+            self.assertTrue(bool(reasons["bad_orientation"][0].item()))
+            self.assertTrue(bool(reasons["out_of_bounds"][1].item()))
+            self.assertTrue(bool(term[0].item()) and bool(term[1].item()))
+
+            # Check gap_foot_drop trigger when env is marked Gap terrain and root lowered so feet drop < -0.15
+            gap_env = 2
+            env.ssr_curriculum.terrain_types[gap_env] = TERRAIN_TYPE_TO_ID["gap"]
+            env.ssr_curriculum.gap_ref_z[gap_env] = 0.0
+            drop_state = bad_state.clone()
+            drop_state[gap_env, 2] = 0.30  # feet well below -0.15 m
+            robot.write_root_state_to_sim(drop_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            term2, _, reasons2 = compute_terminations(env)
+            self.assertTrue(bool(reasons2["gap_foot_drop"][gap_env].item()))
+            self.assertTrue(bool(term2[gap_env].item()))
+        finally:
+            env.close()
+
+    def test_foothold_sigma_grad_and_yaw_frame_roundtrip(self) -> None:
+        from mjlab.utils.lab_api.math import quat_apply, yaw_quat
+        from ssr_mjlab.learning.storage import RolloutStorage
+        from ssr_mjlab.models.foothold import FootholdImaginationModel, gaussian_nll_loss
+        from ssr_mjlab.terrains.heights import _quat_yaw
+
+        # 1. FootholdImaginationModel sigma must start unsaturated and produce active gradients
+        fi = FootholdImaginationModel()
+        s = torch.randn(32, 375)
+        a = torch.randn(32, NUM_ACTIONS)
+        mu, sigma = fi(s, a)
+        self.assertTrue((sigma < 0.25).all())
+        target = torch.randn(32, 2, 2) * 0.05
+        valid = torch.ones(32, 2, dtype=torch.bool)
+        loss = gaussian_nll_loss(mu, sigma, target, valid)
+        loss.backward()
+        self.assertGreater(float(fi.net[-1].bias.grad[4:6].abs().sum().item()), 1e-4)
+
+        # 2. _quat_yaw under simultaneous roll + pitch must match exact Euler yaw
+        # Construct Rz(yaw) * Ry(pitch) * Rx(roll) with yaw=2.2, pitch=0.45, roll=-0.35
+        from scipy.spatial.transform import Rotation
+
+        r = Rotation.from_euler("ZYX", [2.2, 0.45, -0.35])
+        qx, qy, qz, qw = r.as_quat()
+        q_wxyz = torch.tensor([[qw, qx, qy, qz]], dtype=torch.float32)
+        extracted_yaw = float(_quat_yaw(q_wxyz).item())
+        self.assertAlmostEqual(extracted_yaw, 2.2, delta=1e-4)
+
+        # 3. Round-trip storage foothold labeling -> rewards horizontal projection under 20 deg pitch + 15 deg roll
+        r_tilt = Rotation.from_euler("ZYX", [1.1, 0.35, 0.26])  # ~20 deg pitch, ~15 deg roll
+        tqx, tqy, tqz, tqw = r_tilt.as_quat()
+        st = RolloutStorage(num_steps=2, num_envs=1, device="cpu")
+        root_pos = torch.tensor([2.5, -1.3, 0.68])
+        root_quat = torch.tensor([tqw, tqx, tqy, tqz], dtype=torch.float32)
+        true_foot_xy = torch.tensor([2.65, -1.12])
+        st.root_pos_w[:, 0] = root_pos
+        st.root_quat_w[:, 0] = root_quat
+        st.foot_contacts[1, 0, 0] = True
+        st.foot_sole_pos_w[1, 0, 0] = torch.tensor([true_foot_xy[0], true_foot_xy[1], -0.25])
+        st.compute_future_foothold_targets()
+        mu_b = st.foothold_targets[0:1]  # [1, 2, 2]
+        mu_3d_b = torch.zeros(1, 2, 3)
+        mu_3d_b[:, :, :2] = mu_b
+        recon_xy = root_pos[:2] + quat_apply(yaw_quat(root_quat.unsqueeze(0)), mu_3d_b[:, 0, :])[:, :2].squeeze(0)
+        self.assertTrue(torch.allclose(recon_xy, true_foot_xy, atol=1e-5))
+
+    def test_base_height_over_gap_and_stage2_curriculum_and_standing_cmd(self) -> None:
+        from ssr_mjlab.tasks import pin_env_to_tile
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=20, seed=42)
+        cfg = make_ssr_env_cfg(
+            num_envs=2,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            use_amp=False,
+            spatial_broadphase=False,
+            seed=42,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            # 1. base_height reward over Gap pit must use gap_ref_z instead of collapsing to 0
+            col_idx, lvl_idx = pin_env_to_tile(env, "gap", 19, jitter=0.0)
+            x0, _, y0, y1 = env._generated_terrain.tile_bounds[lvl_idx, col_idx]
+            ymid = 0.5 * (y0 + y1)
+            gap1_center_x = float(x0) + tcfg.start_pad_length + 0.65 + 0.5 * tcfg.gap_width_range[1]
+            root_state = torch.zeros(2, 13, device=device)
+            root_state[:, 0] = gap1_center_x
+            root_state[:, 1] = float(ymid)
+            root_state[:, 2] = 0.68
+            root_state[:, 3] = 1.0
+            env.scene["robot"].write_root_state_to_sim(root_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            _, terms = env.ssr_rewards.compute_locomotion(env)
+            self.assertGreater(float(terms["base_height"][0].item()), 0.35)
+
+            # 2. Backward (-X) displacement on Stairs must NOT promote; Stage-2 cleared envs must not demote
+            env.ssr_curriculum.curriculum_enabled = True
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["stairs"]
+            env.ssr_curriculum.terrain_levels[:] = 5
+            env.ssr_curriculum.cleared_max_level[0] = False
+            env.ssr_curriculum.cleared_max_level[1] = True
+            env.ssr_curriculum._refresh_tile_cache()
+            env.ssr_curriculum.spawn_x[:] = 0.0
+            env.ssr_curriculum.expected_dist[:] = 5.0
+            env_ids = torch.tensor([0, 1], device=device)
+            # Env 0 walked backwards -5.0 m; Env 1 cleared Stage-2 earlier
+            env.ssr_curriculum.update_on_reset(
+                env_ids,
+                torch.tensor([-5.0, 0.0], device=device),
+                torch.tensor([1.0, 1.0], device=device),
+                torch.tensor([10.0, 10.0], device=device),
+                tile_length=8.0,
+            )
+            self.assertLessEqual(int(env.ssr_curriculum.terrain_levels[0].item()), 4)
+            self.assertTrue(bool(env.ssr_curriculum.cleared_max_level[1].item()))
+
+            # 3. Stage-1 stand-still command must zero BOTH linear and yaw rate commands
+            env.ssr_commands.zero_cmd_prob = 1.0
+            env.ssr_commands.resample(
+                env_ids, env.ssr_curriculum.terrain_types, torch.zeros(2, dtype=torch.bool, device=device)
+            )
+            cmds = env.ssr_commands.update(
+                0.02,
+                torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.9239, 0.0, 0.0, 0.3827]], device=device),
+                env.ssr_curriculum.terrain_types,
+                torch.zeros(2, dtype=torch.bool, device=device),
+            )
+            self.assertTrue(torch.allclose(cmds, torch.zeros_like(cmds)))
+        finally:
+            env.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

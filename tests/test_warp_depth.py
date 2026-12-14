@@ -1,0 +1,194 @@
+"""Unit tests and throughput benchmark for SSR Algorithm 1 Warp depth camera."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mujoco
+import torch
+from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+from mjlab.envs.mdp import time_out
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.scene import SceneCfg
+from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.terrains import TerrainEntityCfg
+
+from ssr_mjlab.robots.x2_ultra import (
+    CANONICAL_JOINT_NAMES,
+    CONTROL_DECIMATION,
+    DEFAULT_JOINT_POS,
+    NUM_ACTIONS,
+    PHYSICS_DT,
+    SsrJointControlCfg,
+    make_x2_ultra_cfg,
+)
+from ssr_mjlab.sensors import SsrDepthCamera, SsrDepthCameraCfg
+from ssr_mjlab.terrains import SsrTerrainCfg, generate_ssr_terrain
+
+
+class TestWarpDepthCamera(unittest.TestCase):
+    def _make_env(self, *, num_envs: int, with_ssr_terrain: bool = False):
+        holder: dict[str, object] = {}
+
+        def _spec_fn(spec: mujoco.MjSpec) -> None:
+            if with_ssr_terrain:
+                holder["gen"] = generate_ssr_terrain(
+                    spec, SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=5)
+                )
+            else:
+                plane = spec.geom("terrain")
+                plane.contype = 0
+                plane.conaffinity = 1
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        cfg = ManagerBasedRlEnvCfg(
+            scene=SceneCfg(
+                num_envs=num_envs,
+                terrain=None if with_ssr_terrain else TerrainEntityCfg(terrain_type="plane"),
+                entities={"robot": make_x2_ultra_cfg()},
+                spec_fn=_spec_fn,
+            ),
+            actions={
+                "joint_control": SsrJointControlCfg(
+                    entity_name="robot", randomize_delay=False
+                )
+            },
+            observations={
+                "actor": ObservationGroupCfg(
+                    terms={
+                        "q": ObservationTermCfg(
+                            func=lambda env: env.scene["robot"].data.joint_pos
+                        )
+                    }
+                )
+            },
+            terminations={"timeout": TerminationTermCfg(func=time_out, time_out=True)},
+            seed=1,
+            episode_length_s=5.0,
+            decimation=CONTROL_DECIMATION,
+            sim=SimulationCfg(
+                nconmax=64, njmax=256, mujoco=MujocoCfg(timestep=PHYSICS_DT)
+            ),
+        )
+        env = ManagerBasedRlEnv(cfg, device=device)
+        return env, holder.get("gen")
+
+    def test_analytical_depth_mirror_symmetry_and_self_occlusion_noise(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for Warp depth tests")
+
+        env, gen = self._make_env(num_envs=2, with_ssr_terrain=True)
+        try:
+            env.reset()
+            cam = SsrDepthCamera(
+                env, SsrDepthCameraCfg(enable_randomization=False, self_occluded_noise_std_m=0.1)
+            )
+            # Place env 0 on flat start pad of slope col=0 (x=0, y=ymid) with symmetric HOME pose;
+            # Place env 1 with right hip pitched high (-1.2 rad) & knee bent (+1.2 rad) to occlude camera.
+            robot = env.scene["robot"]
+            sx, sy, sz = gen.tile_origins[0, 0]  # type: ignore[union-attr]
+            root_state = torch.zeros(2, 13, device=env.device)
+            root_state[:, 0] = float(sx)
+            root_state[:, 1] = float(sy)
+            root_state[:, 2] = float(sz) + 0.68
+            root_state[:, 3] = 1.0
+            robot.write_root_state_to_sim(root_state)
+
+            ids, _ = robot.find_joints(CANONICAL_JOINT_NAMES, preserve_order=True)
+            jpos = torch.tensor(DEFAULT_JOINT_POS, device=env.device).unsqueeze(0).repeat(2, 1)
+            # Lift right thigh & shin into front waist view for env 1
+            jpos[1, 0] = -1.3  # right_hip_pitch_joint
+            jpos[1, 3] = 1.3  # right_knee_joint
+            robot.write_joint_state_to_sim(
+                jpos, torch.zeros_like(jpos), joint_ids=torch.tensor(ids, device=env.device)
+            )
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+
+            norm_d1, occ1 = cam.render(add_self_occlusion_noise=False)
+            self.assertEqual(norm_d1.shape, (2, 1, 36, 36))
+            self.assertEqual(occ1.shape, (2, 1, 36, 36))
+            self.assertTrue((norm_d1 >= 0.0).all() and (norm_d1 <= 1.0).all())
+
+            # 1. Analytical center-pixel z-depth check on env 0 standing upright over z=0 ground
+            # cam_pos_z ~ 0.842 m, optical axis pitched 50 deg down -> slant distance 0.842 / sin(50 deg) = 1.099 m
+            # Wait: check whether center ray hits terrain ahead of start pad (at x ~ sx + 0.842 / tan(50 deg) = sx + 0.706 m, still on flat pad!)
+            # Note ray at center pixel has tz ~ 0; distance along optical axis is EXACT z_depth = 0.842 / sin(50 deg)
+            expected_center_z = 0.842 / math.sin(math.radians(50.0))
+            center_m = float(cam.last_depth_m[0, 18, 18].item())
+            self.assertAlmostEqual(center_m, expected_center_z, delta=0.05)
+
+            # 2. Horizontal mirror symmetry on symmetric flat pose (env 0)
+            depth_env0 = norm_d1[0, 0]
+            mirrored = torch.flip(depth_env0, dims=[-1])
+            max_asym = float((depth_env0 - mirrored).abs().max().item())
+            self.assertLess(max_asym, 1e-3, f"Symmetric depth map asymmetry={max_asym}")
+
+            # 3. Raised right leg on env 1 must trigger self-occlusion ONLY on the right/center side of frame
+            n_occ1 = int((occ1[1] > 0).sum().item())
+            self.assertGreater(n_occ1, 20, f"Expected >20 self-occluded pixels on raised leg, got {n_occ1}")
+
+            # 4. Self-occluded pixel noise N(0, 0.1^2) must apply ONLY where occ_mask == 1
+            d_clean = cam.last_depth_m[1].clone()
+            norm_noisy, _ = cam.render(add_self_occlusion_noise=True)
+            d_noisy = cam.last_depth_m[1]
+            diff = (d_noisy - d_clean).abs()
+            unocc_mask = occ1[1, 0] == 0
+            occ_bool = occ1[1, 0] > 0
+            self.assertLess(float(diff[unocc_mask].max().item()), 1e-6)
+            self.assertGreater(float(diff[occ_bool].std().item()), 0.02)
+
+            # Save diagnostic visualization PNG inside a temporary directory
+            with tempfile.TemporaryDirectory() as tmpdir:
+                out_png = Path(tmpdir) / "depth_render_check.png"
+                fig, axes = plt.subplots(1, 3, figsize=(11, 3.6), dpi=140)
+                axes[0].imshow(norm_d1[0, 0].cpu().numpy(), cmap="viridis", vmin=0, vmax=1)
+                axes[0].set_title("Symmetric Standing Depth (36x36)")
+                axes[1].imshow(norm_noisy[1, 0].cpu().numpy(), cmap="viridis", vmin=0, vmax=1)
+                axes[1].set_title("Raised Right Leg + Noise (36x36)")
+                axes[2].imshow(occ1[1, 0].cpu().numpy(), cmap="Reds", vmin=0, vmax=1)
+                axes[2].set_title(f"Self-Occlusion Mask ({n_occ1} px)")
+                for ax in axes:
+                    ax.set_xticks([]); ax.set_yticks([])
+                fig.tight_layout()
+                fig.savefig(out_png)
+                plt.close(fig)
+                self.assertTrue(out_png.exists())
+                self.assertGreater(out_png.stat().st_size, 0)
+        finally:
+            env.close()
+
+    def test_depth_renderer_throughput_512_envs(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for throughput benchmark")
+        env, _ = self._make_env(num_envs=512, with_ssr_terrain=True)
+        try:
+            env.reset()
+            cam = SsrDepthCamera(env, SsrDepthCameraCfg(enable_randomization=True))
+            # Warmup
+            for _ in range(5):
+                cam.render()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(50):
+                cam.render()
+            torch.cuda.synchronize()
+            dt_ms = (time.perf_counter() - t0) * 1000.0 / 50.0
+            print(f"\n[benchmark] SsrDepthCamera 512 envs x 36x36 = {dt_ms:.3f} ms/frame")
+            self.assertLess(dt_ms, 50.0)
+        finally:
+            env.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

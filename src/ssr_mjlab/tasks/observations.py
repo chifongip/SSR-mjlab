@@ -1,0 +1,100 @@
+"""SSR Table 8 observations, privileged state (375), AMP state (63), and history buffers."""
+
+from __future__ import annotations
+
+import torch
+from mjlab.utils.lab_api.math import quat_apply_inverse
+
+from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
+
+
+def _world_points_in_base_frame(
+    root_pos_w: torch.Tensor,
+    root_quat_w: torch.Tensor,
+    points_w: torch.Tensor,  # [N, K, 3]
+) -> torch.Tensor:
+    diff = points_w - root_pos_w.unsqueeze(1)
+    q = root_quat_w.unsqueeze(1).expand(-1, points_w.shape[1], -1)
+    return quat_apply_inverse(q, diff).reshape(root_pos_w.shape[0], -1)
+
+
+def _world_vels_in_base_frame(
+    root_quat_w: torch.Tensor,
+    vels_w: torch.Tensor,  # [N, K, 3]
+) -> torch.Tensor:
+    q = root_quat_w.unsqueeze(1).expand(-1, vels_w.shape[1], -1)
+    return quat_apply_inverse(q, vels_w).reshape(root_quat_w.shape[0], -1)
+
+
+def compute_proprio(env) -> torch.Tensor:
+    """Compute current proprioception o^p_t of shape [N, 72]."""
+    robot = env.scene["robot"]
+    joint_ctrl = env.action_manager.get_term("joint_control")
+    jids = joint_ctrl.joint_ids
+
+    omega_b = robot.data.root_link_ang_vel_b  # [N, 3]
+    g_b = robot.data.projected_gravity_b  # [N, 3]
+    cmd = env.ssr_commands.commands  # [N, 3]
+    q = robot.data.joint_pos[:, jids]  # [N, 21]
+    dq = robot.data.joint_vel[:, jids]  # [N, 21]
+    prev_act = joint_ctrl.raw_action  # [N, 21]
+    return torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1)
+
+
+def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
+    """Compute exact 375-dim privileged state s_t (Table 8, canonical right-first order)."""
+    robot = env.scene["robot"]
+    root_pos_w = robot.data.root_link_pos_w
+    root_quat_w = robot.data.root_link_quat_w
+    v_b = robot.data.root_link_lin_vel_b  # [N, 3]
+
+    # Canonical right-first foot and hand sites
+    foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
+    foot_quat_w = robot.data.site_quat_w[:, env.foot_site_ids, :]  # [N, 2, 4]
+    foot_vel_w = robot.data.site_lin_vel_w[:, env.foot_site_ids, :]  # [N, 2, 3]
+    hand_pos_w = robot.data.site_pos_w[:, env.hand_site_ids, :]  # [N, 2, 3]
+
+    v_f_b = _world_vels_in_base_frame(root_quat_w, foot_vel_w)  # [N, 6]
+    p_h_b = _world_points_in_base_frame(root_pos_w, root_quat_w, hand_pos_w)  # [N, 6]
+    p_f_b = _world_points_in_base_frame(root_pos_w, root_quat_w, foot_pos_w)  # [N, 6]
+    c = env.foot_contacts_binary.to(torch.float32)  # [N, 2]
+
+    h_b = env.heightfield.sample_base_heightmap(root_pos_w, root_quat_w).reshape(
+        env.num_envs, -1
+    )  # [N, 180]
+    h_f = env.heightfield.sample_foot_heightmaps(foot_pos_w, foot_quat_w).reshape(
+        env.num_envs, -1
+    )  # [N, 100]
+
+    return torch.cat([proprio, v_b, v_f_b, c, p_h_b, p_f_b, h_b, h_f], dim=-1)
+
+
+def compute_amp_frame(env, proprio: torch.Tensor, privileged: torch.Tensor) -> torch.Tensor:
+    """Extract 63-dim AMP observation s^amp_t = [g_t, v_t, omega_t, q, dq, p^h, p^f]."""
+    omega_b = proprio[:, 0:3]
+    g_b = proprio[:, 3:6]
+    q_dq = proprio[:, 9 : 9 + 2 * NUM_ACTIONS]  # [N, 42]
+    v_b = privileged[:, 72:75]
+    p_h_b = privileged[:, 83:89]
+    p_f_b = privileged[:, 89:95]
+    return torch.cat([g_b, v_b, omega_b, q_dq, p_h_b, p_f_b], dim=-1)
+
+
+class RollingFrameHistory:
+    """Fixed-length rolling history buffer [N, length, dim] filled on reset."""
+
+    def __init__(self, num_envs: int, length: int, dim: int, device: torch.device | str):
+        self.length = length
+        self.dim = dim
+        self.buffer = torch.zeros(num_envs, length, dim, device=device, dtype=torch.float32)
+
+    def reset(self, env_ids: torch.Tensor, initial_frame: torch.Tensor) -> None:
+        if len(env_ids) == 0:
+            return
+        self.buffer[env_ids] = initial_frame[env_ids].unsqueeze(1).expand(-1, self.length, -1)
+
+    def push(self, frame: torch.Tensor) -> torch.Tensor:
+        if self.length > 1:
+            self.buffer[:, :-1] = self.buffer[:, 1:].clone()
+        self.buffer[:, -1] = frame
+        return self.buffer

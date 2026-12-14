@@ -1,0 +1,24 @@
+# Virtual environments & uv cache
+.venv/
+.uv-cache/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Training runs & diagnostic outputs
+runs/
+out/
+
+# Non-essential reference / generated files in docs/
+docs/camera_mount_check.png
+docs/robot_camera_mount.png
+docs/x2_constants.py
+
+# OS / Editor
+.DS_Store

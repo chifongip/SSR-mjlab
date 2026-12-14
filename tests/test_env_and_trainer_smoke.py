@@ -1,0 +1,358 @@
+"""End-to-end tests for storage backward foothold labeling, SsrTrainer, DDP parity, AMP mode, and ONNX."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+
+import onnx
+import torch
+import torch.multiprocessing as mp
+
+from ssr_mjlab.learning import RolloutStorage, SsrTrainCfg, SsrTrainer
+from ssr_mjlab.learning.distributed import (
+    DistContext,
+    all_reduce_grads,
+    all_reduce_mean,
+    broadcast_module,
+    cleanup_distributed,
+)
+from ssr_mjlab.models.amp import make_synthetic_amp_dataset
+from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
+from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
+from ssr_mjlab.terrains import SsrTerrainCfg
+
+# Allow importing scripts/export_onnx.py cleanly in tests
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from export_onnx import export_ssr_onnx  # noqa: E402
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _ddp_worker(rank: int, world_size: int, port: int, out_queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
+
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    ctx = DistContext(
+        rank=rank, local_rank=0, world_size=world_size, is_distributed=True, device="cpu"
+    )
+    try:
+        torch.manual_seed(100 + rank * 77)
+        model = MoEActor()
+        broadcast_module(model, ctx)
+        w_after_bcast = model.gate[0].weight.detach().clone()
+
+        # Synthetic rank-dependent loss -> all_reduce_grads must keep params identical after step
+        opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+        x = torch.full((4, 123), float(rank + 1))
+        loss = model.act_inference(x).pow(2).mean()
+        opt.zero_grad()
+        loss.backward()
+        all_reduce_grads(model, ctx)
+        opt.step()
+        w_after_step = model.gate[0].weight.detach().clone()
+
+        # Global mean level sync
+        local_level = 1.5 if rank == 0 else 3.5
+        mean_level = all_reduce_mean(local_level, ctx)
+        out_queue.put((rank, w_after_bcast, w_after_step, mean_level))
+    finally:
+        cleanup_distributed(ctx)
+
+
+def _ddp_amp_worker(rank: int, world_size: int, port: int, out_queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
+
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    ctx = DistContext(
+        rank=rank, local_rank=0, world_size=world_size, is_distributed=True, device="cpu"
+    )
+    try:
+        from ssr_mjlab.models.amp import TerrainMultiDiscriminatorAMP
+
+        torch.manual_seed(42 + rank)
+        amp = TerrainMultiDiscriminatorAMP()
+        broadcast_module(amp, ctx)
+        ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, seed=0, device="cpu")
+        opt = torch.optim.Adam(amp.parameters(), lr=5e-4, weight_decay=1e-4)
+
+        # Rank 0 only sees terrains {0, 1}; Rank 1 only sees terrains {2, 3, 4} -> must NOT deadlock!
+        t_ids = (
+            torch.tensor([0, 0, 1, 1], dtype=torch.long)
+            if rank == 0
+            else torch.tensor([2, 3, 4, 4], dtype=torch.long)
+        )
+        policy_psi = torch.randn(len(t_ids), 315)
+        expert_psi = ds.sample(t_ids)
+        loss, _ = amp.compute_discriminator_loss(expert_psi, policy_psi, t_ids, gp_coef=20.0)
+        opt.zero_grad()
+        loss.backward()
+        all_reduce_grads(amp, ctx)
+        opt.step()
+
+        weights = [d[0].weight.detach().clone() for d in amp.discriminators]
+        out_queue.put((rank, weights))
+    finally:
+        cleanup_distributed(ctx)
+
+
+class TestEnvAndTrainerSmoke(unittest.TestCase):
+    def test_backward_future_foothold_labeling_respects_episode_boundaries(self) -> None:
+        storage = RolloutStorage(num_steps=6, num_envs=1, device="cpu")
+        # Trajectory:
+        # t=0: swing, root=(0,0,0.68)
+        # t=1: touchdown at world (0.4, -0.1, 0.0), root=(0.1, 0, 0.68) -> p* in base_0 = (0.4, -0.1)
+        # t=2: terminal done=True (both feet swing at t=2) -> must NOT inherit t=3 contact!
+        # t=3: new episode swing
+        # t=4: touchdown at world (2.0, 0.2, 0.0), root=(2.0, 0.0, 0.68) -> base_3=(1.8,0) sees (0.2, 0.2)
+        storage.root_pos_w[:, 0] = torch.tensor(
+            [
+                [0.0, 0.0, 0.68],
+                [0.1, 0.0, 0.68],
+                [0.2, 0.0, 0.68],
+                [1.8, 0.0, 0.68],
+                [2.0, 0.0, 0.68],
+                [2.1, 0.0, 0.68],
+            ]
+        )
+        storage.root_quat_w[:, 0, 0] = 1.0  # identity orientation
+        storage.dones[2, 0] = True
+        storage.foot_contacts[1, 0, 0] = True
+        storage.foot_sole_pos_w[1, 0, 0] = torch.tensor([0.4, -0.1, 0.0])
+        storage.foot_contacts[4, 0, 1] = True
+        storage.foot_sole_pos_w[4, 0, 1] = torch.tensor([2.0, 0.2, 0.0])
+
+        storage.compute_future_foothold_targets()
+
+        # t=0 right foot sees t=1 right touchdown at (0.4, -0.1)
+        self.assertTrue(bool(storage.foothold_valid[0, 0, 0].item()))
+        self.assertTrue(
+            torch.allclose(
+                storage.foothold_targets[0, 0, 0], torch.tensor([0.4, -0.1]), atol=1e-5
+            )
+        )
+        # t=2 had done=True and no contact at t=2 -> left/right foothold_valid must be False (no leak from t=4!)
+        self.assertFalse(bool(storage.foothold_valid[2, 0, 1].item()))
+        self.assertFalse(bool(storage.foothold_valid[2, 0, 0].item()))
+        # t=3 left foot sees t=4 touchdown (2.0, 0.2) relative to root (1.8, 0.0) = (0.2, 0.2)
+        self.assertTrue(bool(storage.foothold_valid[3, 0, 1].item()))
+        self.assertTrue(
+            torch.allclose(
+                storage.foothold_targets[3, 0, 1], torch.tensor([0.2, 0.2]), atol=1e-5
+            )
+        )
+        # t=5 has no future contact
+        self.assertFalse(bool(storage.foothold_valid[5, 0, 0].item()))
+
+    def test_trainer_smoke_foothold_gate_checkpoint_and_amp_mode(self) -> None:
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=3)
+
+            # 1) Default use_amp=False training + foothold gate activation + checkpoint resume
+            env_cfg = make_ssr_env_cfg(
+                num_envs=8,
+                terrain_cfg=tcfg,
+                enable_depth=True,
+                enable_dr=True,
+                use_amp=False,
+                spatial_broadphase=False,
+                seed=1,
+            )
+            env = SsrEnv(env_cfg, device=device)
+            try:
+                train_cfg = SsrTrainCfg(
+                    num_envs=8,
+                    num_steps_per_iter=6,
+                    max_iterations=4,
+                    num_learning_epochs=2,
+                    num_mini_batches=2,
+                    use_amp=False,
+                    log_dir=str(tmp_dir / "run_no_amp"),
+                    save_interval=2,
+                )
+                ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device=device)
+                trainer = SsrTrainer(env, train_cfg, ctx)
+                # Force initial terrain levels <= 2 first
+                env.ssr_curriculum.terrain_levels.fill_(1)
+                env.ssr_curriculum._refresh_tile_cache()
+                hist1 = trainer.train(max_iterations=2)
+                self.assertEqual(len(hist1), 2)
+                self.assertFalse(env.ssr_curriculum.foothold_active)
+                for m in hist1:
+                    self.assertEqual(m["mean_reward_s"], 0.0)
+                    for k, v in m.items():
+                        self.assertTrue(torch.isfinite(torch.tensor(v)), f"{k}={v}")
+
+                # Promote terrain level > 2 -> Foothold guidance permanently activates!
+                env.ssr_curriculum.terrain_levels.fill_(3)
+                env.ssr_curriculum._refresh_tile_cache()
+                hist2 = trainer.train(max_iterations=2)
+                self.assertTrue(env.ssr_curriculum.foothold_active)
+                self.assertEqual(hist2[-1]["foothold_active"], 1.0)
+                ckpt_path = tmp_dir / "run_no_amp" / "model_000004.pt"
+                self.assertTrue(ckpt_path.exists())
+                trainer.close()
+
+                # Resume in fresh trainer and run 1 more iteration
+                trainer2 = SsrTrainer(env, train_cfg, ctx)
+                env.ssr_curriculum.foothold_active = False
+                trainer2.load_checkpoint(ckpt_path)
+                self.assertEqual(trainer2.iteration, 4)
+                self.assertTrue(trainer2.env.ssr_curriculum.foothold_active)
+                hist3 = trainer2.train(max_iterations=1)
+                self.assertEqual(trainer2.iteration, 5)
+                self.assertTrue(bool(hist3[-1]["foothold_active"]))
+
+                # Export ONNX directly from trained weights
+                onnx_path = tmp_dir / "policy.onnx"
+                export_ssr_onnx(
+                    trainer2.ppo.encoder, trainer2.ppo.estimator, trainer2.ppo.actor, onnx_path
+                )
+                self.assertTrue(onnx_path.exists())
+                model_proto = onnx.load(str(onnx_path))
+                onnx.checker.check_model(model_proto)
+                trainer2.close()
+            finally:
+                env.close()
+
+            # 2) AMP-enabled smoke test using synthetic dataset
+            amp_env_cfg = make_ssr_env_cfg(
+                num_envs=8,
+                terrain_cfg=tcfg,
+                enable_depth=False,
+                enable_dr=False,
+                use_amp=True,
+                spatial_broadphase=False,
+                seed=2,
+            )
+            amp_env = SsrEnv(amp_env_cfg, device=device)
+            try:
+                amp_ds = make_synthetic_amp_dataset(
+                    num_clips_per_terrain=2, clip_len=20, device=device
+                )
+                amp_train_cfg = SsrTrainCfg(
+                    num_envs=8,
+                    num_steps_per_iter=6,
+                    max_iterations=2,
+                    num_learning_epochs=2,
+                    num_mini_batches=2,
+                    use_amp=True,
+                    log_dir=str(tmp_dir / "run_amp"),
+                    save_interval=2,
+                )
+                ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device=device)
+                amp_trainer = SsrTrainer(amp_env, amp_train_cfg, ctx, amp_dataset=amp_ds)
+                amp_hist = amp_trainer.train(max_iterations=2)
+                self.assertIn("loss_amp", amp_hist[-1])
+                self.assertTrue(torch.isfinite(torch.tensor(amp_hist[-1]["loss_amp"])))
+                amp_trainer.close()
+            finally:
+                amp_env.close()
+
+    def test_ddp_2rank_weight_and_level_sync(self) -> None:
+        port = _find_free_port()
+        manager = mp.Manager()
+        q = manager.Queue()
+        mp.spawn(_ddp_worker, args=(2, port, q), nprocs=2, join=True)
+        res0 = q.get(timeout=30)
+        res1 = q.get(timeout=30)
+        r0, b0, s0, lvl0 = res0
+        r1, b1, s1, lvl1 = res1
+        self.assertTrue(torch.allclose(b0, b1, atol=1e-6))
+        self.assertTrue(torch.allclose(s0, s1, atol=1e-6))
+        self.assertAlmostEqual(lvl0, 2.5, delta=1e-6)
+        self.assertAlmostEqual(lvl1, 2.5, delta=1e-6)
+
+    def test_ddp_2rank_amp_missing_terrains_no_deadlock(self) -> None:
+        port = _find_free_port()
+        manager = mp.Manager()
+        q = manager.Queue()
+        mp.spawn(_ddp_amp_worker, args=(2, port, q), nprocs=2, join=True)
+        _, w0 = q.get(timeout=30)
+        _, w1 = q.get(timeout=30)
+        for tid in range(5):
+            self.assertTrue(torch.allclose(w0[tid], w1[tid], atol=1e-6), f"Disc {tid} desync")
+
+    def test_ppo_adaptive_kl_not_crushed_by_asymmetric_actor(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        cfg = SsrTrainCfg(
+            num_envs=4,
+            num_steps_per_iter=4,
+            num_learning_epochs=2,
+            num_mini_batches=2,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            use_amp=False,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        ppo = SsrPPO(cfg, ctx)
+        storage = RolloutStorage(num_steps=4, num_envs=4, device="cpu")
+        h = torch.zeros(4, 256)
+        storage.clear(h)
+        for _ in range(4):
+            obs_a = torch.randn(4, 123)
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(torch.randn(4, 375))
+            storage.add(
+                proprio=torch.randn(4, 72),
+                next_proprio=torch.randn(4, 72),
+                proprio_history=torch.randn(4, 5, 72),
+                depth=torch.rand(4, 1, 36, 36),
+                privileged=torch.randn(4, 375),
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.ones(4),
+                rewards_f=torch.ones(4),
+                rewards_s=torch.zeros(4),
+                dones=torch.zeros(4, dtype=torch.bool),
+                time_outs=torch.zeros(4, dtype=torch.bool),
+                root_pos_w=torch.zeros(4, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(4, 4),
+                foot_sole_pos_w=torch.zeros(4, 2, 3),
+                foot_contacts=torch.ones(4, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(4, 315),
+                terrain_types=torch.zeros(4, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        storage.compute_returns_and_advantages(
+            torch.zeros(4), torch.zeros(4), torch.zeros(4),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.25, w_s=0.0,
+        )
+        metrics = ppo.update(storage)
+        # Adaptive KL on original half must NOT crush ppo_lr to min_lr=1e-5
+        self.assertGreater(metrics["ppo_lr"], 1e-4)
+
+
+if __name__ == "__main__":
+    unittest.main()

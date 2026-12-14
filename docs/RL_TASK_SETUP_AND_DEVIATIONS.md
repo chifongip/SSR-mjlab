@@ -1,0 +1,186 @@
+# SSR (CoRL 2026) RL Task Setup 與論文差異／未明示參數說明書
+
+本文件詳細列出 [SSR_Paper.pdf](SSR_Paper.pdf)（*SSR: Scaling Surefooted and Symmetric Humanoid Traversal Toward the Open World*, CoRL 2026）在本專案（`SSR-mjlab`）中之 **完整 RL Task Setup**，並明確記錄 **本專案與論文的差異處** 及 **針對論文未明確定義參數的工程選擇與依據**。
+
+---
+
+## 第一部分：完整 RL Task Setup（與論文逐項對照）
+
+### 1. 機器人、關節順序、PD 增益與動作空間（Appendix B.1 & Table 14）
+
+- **機器人基礎模型**：AgiBot X2 Ultra（來源：[x2_ultra.xml](../assets/robots/x2_ultra/x2_ultra.xml) 與 [x2_ultra_simple_collision.urdf](../assets/robots/x2_ultra/x2_ultra_simple_collision.urdf)）。
+- **物理與控制頻率**：物理步長 `physics_dt = 0.005 s`、降採樣 `decimation = 4` → **策略控制頻率 `50 Hz`（`step_dt = 0.02 s`）**。
+- **預設站姿 $\theta^{\text{def}}$**：嚴格採用 [x2_constants.py](x2_constants.py) 之 `HOME_KEYFRAME`（骨盆初始高度 `0.68 m`）。
+- **21-DoF 規範關節排序（右腿 → 左腿 → 腰偏航 → 右臂 → 左臂）與官方限位／Table 14 控制參數**：
+
+| 索引 | 關節名稱（X2 Ultra） | 旋轉軸 | 鏡像符號 | 位置下限 / 上限 (rad) | 力矩上限 $\tau^{\max}$ (Nm) | 速度上限 $\dot{\theta}^{\max}$ (rad/s) | $\theta^{\text{def}}$ (rad) | $K_p$ | $K_d$ | Action Scale $s_a$ |
+| :-: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 0 | `right_hip_pitch_joint` | `+Y` | `+1` | `-2.704` / `+2.556` | `120.0` | `11.936` | `-0.10` | `120` | `4.0` | `0.25` |
+| 1 | `right_hip_roll_joint` | `+X` | `-1` | `-2.906` / `+0.235` | `120.0` | `11.936` | `0.00` | `100` | `2.0` | `0.25` |
+| 2 | `right_hip_yaw_joint` | `+Z` | `-1` | `-3.6041` / `+1.8588` | `120.0` | `11.936` | `0.00` | `100` | `2.0` | `0.25` |
+| 3 | `right_knee_joint` | `+Y` | `+1` | `0.000` / `+2.4073` | `120.0` | `11.936` | `+0.30` | `120` | `4.0` | `0.25` |
+| 4 | `right_ankle_pitch_joint` | `+Y` | `+1` | `-0.803` / `+0.453` | `36.0` | `13.088` | `-0.20` | `40` | `2.0` | `0.25` |
+| 5 | `right_ankle_roll_joint` | `+X` | `-1` | `-0.2967` / `+0.2967` | `24.0` | `15.077` | `0.00` | `20` | `1.0` | `0.25` |
+| 6 | `left_hip_pitch_joint` | `+Y` | `+1` | `-2.704` / `+2.556` | `120.0` | `11.936` | `-0.10` | `120` | `4.0` | `0.25` |
+| 7 | `left_hip_roll_joint` | `+X` | `-1` | `-0.235` / `+2.906` | `120.0` | `11.936` | `0.00` | `100` | `2.0` | `0.25` |
+| 8 | `left_hip_yaw_joint` | `+Z` | `-1` | `-1.8588` / `+3.6041` | `120.0` | `11.936` | `0.00` | `100` | `2.0` | `0.25` |
+| 9 | `left_knee_joint` | `+Y` | `+1` | `0.000` / `+2.4073` | `120.0` | `11.936` | `+0.30` | `120` | `4.0` | `0.25` |
+| 10 | `left_ankle_pitch_joint` | `+Y` | `+1` | `-0.803` / `+0.453` | `36.0` | `13.087` | `-0.20` | `40` | `2.0` | `0.25` |
+| 11 | `left_ankle_roll_joint` | `+X` | `-1` | `-0.2967` / `+0.2967` | `24.0` | `15.077` | `0.00` | `20` | `1.0` | `0.25` |
+| 12 | `waist_yaw_joint` | `+Z` | `-1` | `-3.430` / `+2.2078` | `120.0` | `11.936` | `0.00` | `100` | `3.0` | `0.20` |
+| 13 | `right_shoulder_pitch_joint` | `+Y` | `+1` | `-3.080` / `+2.040` | `36.0` | `13.088` | `+0.35` | `30` | `1.0` | `0.20` |
+| 14 | `right_shoulder_roll_joint` | `+X` | `-1` | `-3.0456` / `+0.061` | `36.0` | `13.088` | `-0.10` | `30` | `1.0` | `0.20` |
+| 15 | `right_shoulder_yaw_joint` | `+Z` | `-1` | `-2.556` / `+2.556` | `24.0` | `15.077` | `0.00` | `30` | `1.0` | `0.20` |
+| 16 | `right_elbow_joint` | `+Y` | `+1` | `-2.3556` / `0.000` | `24.0` | `15.077` | `-0.87` | `30` | `1.0` | `0.20` |
+| 17 | `left_shoulder_pitch_joint` | `+Y` | `+1` | `-3.080` / `+2.040` | `36.0` | `13.088` | `+0.35` | `30` | `1.0` | `0.20` |
+| 18 | `left_shoulder_roll_joint` | `+X` | `-1` | `-0.061` / `+3.0456` | `36.0` | `13.088` | `+0.10` | `30` | `1.0` | `0.20` |
+| 19 | `left_shoulder_yaw_joint` | `+Z` | `-1` | `-2.556` / `+2.556` | `24.0` | `15.077` | `0.00` | `30` | `1.0` | `0.20` |
+| 20 | `left_elbow_joint` | `+Y` | `+1` | `-2.3556` / `0.000` | `24.0` | `15.077` | `-0.87` | `30` | `1.0` | `0.20` |
+
+- **已排除／固定合併之 10 個關節**：
+  - 頭部 2 關節：`head_yaw_joint`、`head_pitch_joint` → 合併至 `torso_link`。
+  - 腰部 2 關節：`waist_pitch_joint`、`waist_roll_joint` → 合併至 `torso_link`。
+  - 雙手腕 6 關節：`{left,right}_wrist_{yaw,pitch,roll}_joint` → 合併至 `{left,right}_elbow_link`。
+
+---
+
+### 2. 觀測空間與對稱算子（Sec. 3.1, 3.3, 3.4 & Appendix B.1）
+
+| 觀測張量 | 維度 | 組成成分與座標系 | 鏡像算子（Table 12） |
+| :--- | :---: | :--- | :--- |
+| **單幀本體感覺** $o^p_t$ | `72` | $\omega_t(3), g_t(3), u_t(3), \theta_t(21), \dot{\theta}_t(21), a_{t-1}(21)$（底座座標系） | $M_p(o^p_t)$：$\omega\odot[-1,1,-1]$、$g\odot[1,-1,1]$、$u\odot[1,-1,-1]$、$F(\theta), F(\dot{\theta}), F(a_{t-1})$ |
+| **歷史本體感覺** $o^p_{t-h+1:t}$ | `5 × 72` | 過去 $h=5$ 幀 $o^p$ 堆疊；經 $T(\cdot)$ 重組為 $[\bar{o}^p_{t,L}, \bar{o}^p_{t,R}]^\top \in \mathbb{R}^{84\times 5}$ | 在 $T(\cdot)$ 表示下簡化為左右半通道互換 $M_c$ |
+| **深度影像** $I_t$ | `1 × 36 × 36` | 腰部 `waist_yaw_link` D435i（俯角 `50°`、`d∈[0.1, 3.0] m` 正規化 `[0, 1]`） | $M_{2D}(I_t)$：沿寬度軸水平翻轉 |
+| **Actor 輸入** $o^a_t$ | `123` | $[o^p_t(72),\ \hat{v}_t(3),\ \hat{z}_t(48)]$（其中 $\hat{z}_t = [\hat{z}^f_t(16), \hat{z}^b_t(16), \hat{z}^p_t(16)]$） | $M_o(o^a_t) = [M_p o^p_t,\ \hat{v}_t\odot s_y,\ M_c\hat{z}^f_t,\ M_c\hat{z}^b_t,\ M_c\hat{z}^p_t]$ |
+| **特權狀態** $s_t$ | `375` | $[o^p_t(72), v_t(3), v^f_t(6), c_t(2), p^h_t(6), p^f_t(6), H^b_t(180), H^f_t(100)]$ | $M_s(s_t)$：左右手足交換並反號 y；$H^b_t$ 翻轉；左右足 $H^f_t$ 交換並翻轉 |
+| **AMP 單幀狀態** $s^{\text{amp}}_t$ | `63` | $[g_t(3), v_t(3), \omega_t(3), \theta_t(21), \dot{\theta}_t(21), p^h_t(6), p^f_t(6)]$（取過去 5 幀 $\psi_t \in \mathbb{R}^{315}$） | $M_{\text{amp}}(s^{\text{amp}}_t)$：依 $s_y, s_\omega, F, \text{左右手足交換}$ 鏡像（停用時可不更新） |
+
+- **底座高度圖 $H^b_t$ (`18×10 = 180`)**：在底座 yaw 對齊水平座標系下，間距 `0.10 m`、$x \in [-0.50, 1.20]\text{ m}$（18 點）、$y \in [-0.45, 0.45]\text{ m}$（10 點），值為 $z_{\text{base}} - z_{\text{terrain}}(x, y)$。
+- **足底高度圖 $H^f_t$ (`2×10×5 = 100`)**：每腳以其 `ankle_roll_link` 足底中心（`x_offset=+0.038 m`）周圍 `22.5 cm × 10 cm` 區域每 `2.5 cm` 採樣（`10×5 = 50` 點），依足部 yaw 對齊。
+
+---
+
+### 3. 地形課程與兩階段指令空間（Appendices A.1 & A.2）
+
+#### 3.1 地形參數（Table 3, 每個地塊 `8 m × 4 m`, 5 類 × 20 等級）
+| 地形類型 | 控制參數 | 等級 0 → 等級 19 範圍 | 課程升／降級規則（Rudin `[53]`） |
+| :--- | :--- | :--- | :--- |
+| **Slope（斜坡）** | 坡度傾角 | `[0, 20]°` | Episode 結束時行進距離 $> 4.0\text{ m}$ 升級；$< 0.5 \times \text{expected\_dist}$ 降級；突破 Level 19 後進入全向隨機模式 |
+| **Stairs（樓梯）** | 踏步長度 / 階高 | `L ∈ [0.25, 0.40] m`, `H ∈ [0.05, 0.20] m` | 同上 |
+| **Discrete（離散方塊）** | 障礙物高度 | `H ∈ [0.05, 0.20] m` | 同上 |
+| **Gap（溝壑）** | 溝寬 / 溝深 | `W ∈ [0.10, 0.80] m`, `D ∈ [0.30, 0.60] m` | 同上 |
+| **Platform（高台）** | 高台高度 | `H ∈ [0.05, 0.40] m` | 同上 |
+
+#### 3.2 兩階段指令採樣（Tables 4 & 5）
+- **階段一（課程中，世界 `+x` 直行穿越，Table 4）**：設定目標航向角 $\psi_{\text{tar}}$ 與世界前進速度，投影至底座座標系產生 $(v_x^{\text{cmd}}, v_y^{\text{cmd}})$，並以航向誤差誤差比例計算 $\omega_z^{\text{cmd}}$（裁切至 $[-1.0, 1.0]\text{ rad/s}$）：
+  - `Slope`: 前進速度 $\mathcal{U}(-1.0, 1.0)\text{ m/s}$，目標航向 $\mathcal{U}(-80^\circ, 80^\circ)$
+  - `Stairs, Discrete`: 前進速度 $\mathcal{U}(0.0, 1.2)\text{ m/s}$，目標航向 $\mathcal{U}(-30^\circ, 30^\circ)$
+  - `Gap, Platform`: 前進速度 $\mathcal{U}(0.0, 1.2)\text{ m/s}$，目標航向 $\mathcal{U}(-15^\circ, 15^\circ)$
+- **階段二（清除最高難度並離開地形區後，底座座標系全向採樣，Table 5）**：
+  - 前向速度 $v_x^{\text{cmd}} \sim \mathcal{U}(-1.0, 1.0)\text{ m/s}$
+  - 側向速度 $v_y^{\text{cmd}} \sim \mathcal{U}(-0.4, 0.4)\text{ m/s}$
+  - 偏航角速度 $\omega_z^{\text{cmd}} \sim \mathcal{U}(-1.2, 1.2)\text{ rad/s}$
+
+---
+
+### 4. 完整獎勵函數（Tables 6 & 7，全部 20 + 2 項）
+
+尺度參數（Table 7）：$\sigma_v=0.25,\ \sigma_\omega=0.25,\ \sigma_g=0.01,\ \sigma_h=0.01,\ \sigma_d=0.03,\ \sigma_f=0.0625,\ \epsilon=0.15,\ h_b^{\text{tar}}=0.68\text{ m},\ t_{\text{air}}^{\text{tar}}=0.4\text{ s},\ d_y^{\min}=0.22\text{ m},\ N=21$。
+
+| 獎勵類別 / 名稱 | 數學表達式 | 權重 |
+| :--- | :--- | :---: |
+| **(a) Locomotion Reward $r^l$** | **Multi-Critic 優勢權重：$w_l = 1.0$** | |
+| 1. Linear Velocity Tracking | $\exp(-\|v_{xy} - v_{xy}^{\text{cmd}}\|_2^2 / \sigma_v)$ | `1.0` |
+| 2. Angular Velocity Tracking | $\exp(-(\omega_{\text{yaw}} - \omega_{\text{yaw}}^{\text{cmd}})^2 / \sigma_\omega)$ | `0.8` |
+| 3. Orientation | $\exp(-\|g_{xy}\|_2^2 / \sigma_g)$ | `0.5` |
+| 4. Angular Velocity (xy) | $\exp(-\|\omega_{xy}\|_2^2 / \sigma_\omega)$ | `0.25` |
+| 5. Base Height | $\exp(-(h_b - h_b^{\text{tar}})^2 / \sigma_h)$ | `0.4` |
+| 6. Action Rate | $\frac{1}{N}\|a_t - a_{t-1}\|_2^2$ | `-0.12` |
+| 7. Smoothness | $\frac{1}{N}\|a_t - 2a_{t-1} + a_{t-2}\|_2^2$ | `-0.06` |
+| 8. DoF Velocity | $\frac{1}{N}\|\dot{\theta} / \dot{\theta}^{\max}\|_2^2$ | `-0.96` |
+| 9. DoF Torque | $\frac{1}{N}\|\tau / \tau^{\max}\|_2^2$ | `-0.6` |
+| 10. DoF Deviation | $\frac{1}{N}\|\theta - \theta^{\text{def}}\|_1$ | `-1.8` |
+| 11. DoF Position Limits | $\frac{1}{N}\|\mathbb{1}(\theta \notin [\theta^{\min}, \theta^{\max}])\|_1$ | `-1.5` |
+| 12. DoF Velocity Limits | $\frac{1}{N}\|\mathbb{1}(|\dot{\theta}| > \dot{\theta}^{\max})\|_1$ | `-6.0` |
+| 13. DoF Torque Limits | $\frac{1}{N}\|\mathbb{1}(|\tau| > \tau^{\max})\|_1$ | `-6.0` |
+| 14. Stand Still | $\frac{1}{N}\|\theta - \theta^{\text{def}}\|_1 \cdot \mathbb{1}(\|u_t\|_2 \le \epsilon)$ | `-0.12` |
+| 15. Single Support | $\mathbb{1}\big[\|u_t\|_2 \le \epsilon \vee \exists t'\in [t-0.2\text{ s}, t]\text{ s.t. } n_{t'}^{\text{con}} = 1\big]$ | `0.2` |
+| 16. Impact Velocity | $\sum_{i=1}^2 (v_{z,i}^f)^2 \cdot c_i$ | `-1.3` |
+| 17. Contact Slippage | $\sum_{i=1}^2 \|v_{xy,i}^f\|_2^2 \cdot c_i$ | `-0.2` |
+| 18. Feet Air Time | $\sum_{i=1}^2 \max(t_{\text{air}, i} - t_{\text{air}}^{\text{tar}}, 0)\cdot c_i^{\text{first}}$ | `-2.0` |
+| 19. Feet Stumble | $\sum_{i=1}^2 \mathbb{1}(\|F_{xy,i}^f\|_2 > 3|F_{z,i}^f|)$ | `-2.0` |
+| 20. Feet Lateral Distance | $\exp(\min(d_y - d_y^{\min}, 0) / \sigma_d)$ | `0.08` |
+| **(b) Foothold Reward $r^f$** | **Multi-Critic 優勢權重：$w_f = 0.25$** | |
+| 21. Imagined Foothold Guidance | $\exp\!\big(-(\sum_{i=1}^2 \tilde{\rho}_{i,t})^2 / \sigma_f\big)$（Slope 地形強制 $\tilde{\rho}_{i,t}=0,\ r^f_t=1$） | `1.0` |
+| **(c) Style Reward $r^s$** | **Multi-Critic 優勢權重：$w_s = 0.2$（`use_amp=False` 時為 `0.0`）** | |
+| 22. AMP | $\max[0,\ 1 - 0.25(D_i(\psi_t)-1)^2]$（`use_amp=False` 時恆為 `0`） | `1.0` |
+
+---
+
+### 5. Domain Randomization 與終止條件（Tables 10 & Appendix A.7）
+
+- **動力學隨機化（Table 10）**：
+  - Base added mass: $\mathcal{U}(-2.0, 12.5)\text{ kg}$；Base CoM offset: $\mathcal{U}(-0.1, 0.1)\text{ m}$
+  - Link mass: $\mathcal{U}(0.9, 1.1) \times \text{default}$；Link CoM offset: $\mathcal{U}(-0.01, 0.01)\text{ m}$
+  - Motor strength: $\mathcal{U}(0.8, 1.2) \times \text{default}$；PD gains: $\mathcal{U}(0.9, 1.1) \times \text{default}$
+  - Ground friction: $\mathcal{U}(0.2, 1.25)$；Action delay: $\mathcal{U}(0, 2)$ control steps
+  - Push interval: `12 s`；Push velocity: $\mathcal{U}(-0.4, 0.4)\text{ m/s}$
+- **深度感測隨機化（Table 10）**：
+  - Camera position offset: $\mathcal{U}(-0.01, 0.01)\text{ m}$；Camera orientation offset: $\mathcal{U}(-1, 1)^\circ$
+  - Horizontal / Vertical FoV offset: $\mathcal{U}(-1, 1)^\circ$；Self-occluded pixel noise: $\mathcal{N}(0, (0.1\text{ m})^2)$
+- **終止條件（Appendix A.7）**：
+  1. 達到最大回合時長（`20.0 s` / `1000` 步）
+  2. 機器人超出訓練地形邊界
+  3. 非足部連桿（除 `left/right_ankle_roll_link` 與 `left/right_ankle_pitch_link` 外所有連桿）接觸力 `> 1.0 N`
+  4. 姿態嚴重失穩（`|\text{roll}| > 1.0 rad` 或 `|\text{pitch}| > 1.2 rad`）
+  5. Gap 地形中任一足部低於地面基準超過 `0.15 m`
+
+---
+
+### 6. 網路架構、訓練超參數與評測指標（Tables 8, 9 & Sec. 4）
+
+- **網路架構（Table 8）**：
+  - `Proprioception Encoder`: `EqMLP[512, 256, 128] -> 128` (ELU)
+  - `Depth Encoder`: `EqLiftConv2d(1->32, k=8, s=4, pad=0)` + 2× `EqNonLiftConv2d(32->64 k=4 s=2, 64->128 k=3 s=2)` → `128×1×1` (ELU)
+  - `Temporal Encoder`: `EqGRU(hidden=256, layers=1)`；`Fusion Encoder`: `EqMLP[512, 256, 128] -> 48` (ELU)；3 Latent Linear Heads 各 `16` 維（$\hat{z}^f_t, \hat{z}^b_t, \hat{z}^p_t$）
+  - `Estimator`: `MLP[512, 256, 128] -> 3` (ELU)
+  - `MoE Actor`: 5 Experts (`MLP[1024, 512, 128] -> 21` ELU) + Gate (`MLP[128] -> 5` ELU + Softmax)
+  - `Multi-Critic`: 3 獨立 `MLP[512, 256, 128] -> 1` (ELU)
+  - `Foothold Imagination Model`: `MLP[256, 128] -> 6` (ELU)
+  - `Multi-Discriminator AMP`: 5 獨立 `MLP[512, 256, 128] -> 1` (ReLU)
+- **訓練超參數（Table 9）**：
+  - 4 獨立 Adam 優化器（初設 `lr = 5e-4`）；`gamma = 0.99`, `gae_lambda = 0.95`, `desired_kl = 0.01`, `min_std = 0.2`, `value_loss_coef = 1.0`, `entropy_coef = 0.005`, `num_envs = 4096`, `num_steps_per_iter = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `~20,000 iterations`。
+  - 編碼器與估測器混合損失係數：`H^b MSE = 2.0`, `H^f MSE = 1.0`, `o^p_{t+1} MSE = 5.0`, `VAE KL = 1.0`, `Velocity MSE = 2.0`。
+  - AMP 損失超參數：`weight_decay = 1e-4`, `w^gp = 20.0`。
+- **評測指標（Sec. 4, Table 2 & Figs. 5–6）**：每類地形 `1,000` 次隨機試次、`20 s`、`1.0 m/s` 前進指令，計算 **Success Rate (SR)**、**Safe Foothold Rate (SFR)**、**Motion Symmetry Ratio (MSR)**、**Average Power (AP)**、**Peak Foot Contact Force (PFCF)**。
+
+---
+
+## 第二部分：本專案與論文的明確差異（Intentional Deviations）
+
+| 項目 | 論文原設計（[SSR_Paper.pdf](SSR_Paper.pdf)） | 本專案實作（`SSR-mjlab`） | 原因與影響評估 | 可切換性／未來對齊 |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. 物理模擬後端** | Isaac Gym（PhysX GPU） | **MJLab `1.6.0`**（MuJoCo Warp + `TerrainBroadphase NXN`） | 本專案明確要求以 MJLab 復現；MuJoCo 接觸求解、關節摩擦／阻尼與 Isaac Gym 存在微小引擎差異，但透過相同 50 Hz 週期、Table 14 增益與 Table 10 隨機化維持任務等價性 | 固定架構 |
+| **2. 機器人型號與頭部關節** | **29-DoF AgiBot X2**（21 策略關節 + 8 固定關節） | **31-DoF AgiBot X2 Ultra 排除 2 個頭部關節**（`head_yaw/pitch_joint` 連同頭部 `1.719 kg` 慣量與幾何固定合併至 `torso_link`） | 本專案使用 X2 Ultra 資產且明確指定訓練排除雙頭關節；合併後總自由度、21 個策略關節順序、轉軸方向與質心分布與論文高度一致 | 可透過建構器開關調整是否保留頭部慣量 |
+| **3. AMP 模組啟用狀態** | 以 71 段（521 s）人類動作捕捉＋AMASS 資料集啟用 5 地形 AMP（`w_s=0.2`） | **完整實作並測通全部 AMP 程式碼，但預設 `use_amp=False`**（`w_s=0.0, r^s=0`、略過鑑別器更新） | 論文未公開 AMP 資料集；`use_amp=False` 等同論文 Sec. 4.1 消融實驗 `NoStyle` 設定，不引入未經驗證的假動作先驗 | CLI `--use-amp true --amp-dataset-dir <path>` 隨時啟用 |
+| **4. 碰撞幾何與自遮擋網格分離** | 未公開碰撞幾何簡化細節；Algorithm 1 對地形與連桿網格進行射線查詢 | **物理碰撞**使用參考 [x2_ultra_no_head.xml](x2_ultra_no_head.xml) 的精調膠囊體（保留官方 `x2_ultra.xml` 全部慣量）；**自遮擋**使用官方 STL `<1 mm` 降面網格（`<15k` 三角形） | 官方 STL 總面數達 204 萬面，直接用於 MuJoCo 碰撞與 4,096 環境射線查詢會造成嚴重效能瓶頸與足底尖角卡階梯問題 | `model.py` 可設定幾何模式 |
+| **5. 單卡／多卡執行方式** | 單張 RTX 4090 上運行 4096 envs | **預設單卡訓練**，並原生支援 CLI / `torchrun` 多卡 DDP（4× RTX 6000 Ada Pro 預設 `--num-envs 4096` 自動均分為每卡 1024 envs） | 本機與伺服器硬體分工不同；保持總體 rollout batch `4096 × 24` 不變以確保超參數與論文收斂曲線一致 | 可傳入 `--per-gpu-envs` 擴大總批次 |
+
+---
+
+## 第三部分：論文未明確定義之參數選擇與依據（Unspecified Parameters）
+
+以下為經逐頁查核 [SSR_Paper.pdf](SSR_Paper.pdf) 後確認未明確寫出數值、並由本專案結合實機規格／參考文獻／物理與幾何約束所選定之參數：
+
+| 編號 | 參數項目 | 論文原文狀況 | 本專案選定值 | 選擇依據 |
+| :-: | :--- | :--- | :--- | :--- |
+| **U1** | 物理步長 `physics_dt` 與 `decimation` | 僅指定策略輸出 **50 Hz**，未給子步長 | `physics_dt = 0.005 s`、`decimation = 4`（200 Hz 物理 / 50 Hz 控制） | Isaac Gym `legged_gym` 人形機械人與 `RPL-mjlab` 之標準 50 Hz 物理降採樣比，在接觸穩定性與 4,096 環境模擬速度間取得最佳平衡 |
+| **U2** | 腰部 D435i 相機父連桿與掛載偏置 | 附錄 D 僅載明「腰部前向 D435i、俯角 50°」，未給連桿名稱與 XYZ 偏置 | 掛載於 **`waist_yaw_link` 上前緣**（約 `pos=[0.12, 0.0, 0.095]`，俯角 `50°` 繞 `+Y`） | 依實機照 [robot_camera_mount.png](robot_camera_mount.png) 確認相機固定於 `waist_yaw` 前伸支架（隨腰偏航轉動、不受 `waist_pitch/roll` 影響），符合左右鏡像對稱性 |
+| **U3** | 深度圖等效 FoV、裁切邊界 `[d_min, d_max]` 與正規化 | 附錄 D 描述 D435i（`87°×58°`）由 `640×360` 降採樣並「cropped to `36×36`」；Algorithm 1 僅符號化記為 $(d_{\min}, d_{\max})$ | **等效 `HFoV ≈ 56.3° (±1°)`、`VFoV = 58° (±1°)`**、`d ∈ [0.1, 3.0] m` 線性正規化至 **`[0, 1]`** | 還原實機「先將 `640×360` 等比縮放至 `64×36` 再中心裁切為 `36×36`」的真實投影幾何（無水平畸變）；`0.1–3.0 m` 覆蓋腳下至前方 3 公尺所有障礙並避免零距離深度空洞 |
+| **U4** | 本體感覺歷史長度 $h$ | Sec. 3.1/Table 13 記為 $o^p_{t-h+1:t} \in \mathbb{R}^{72\times h}$，未給 $h$ | **`h = 5`**（對應 `0.1 s` 歷史視窗，重組維度 `84×5 = 420`） | 1. 420 維輸入與 Table 8 Proprioception Encoder 首層 `512` 維最自然匹配；2. 與 AMP 採用的 5 幀時間視窗完全對齊；3. 長期記憶主要由後端 `EqGRU(256)` 承擔 |
+| **U5** | 底座高度圖 $H^b_t$ (`18×10`) 範圍與間距 | Table 8/12 指定維度 `18×10 = 180` 且須滿足 $M_{2D}$ 翻轉對稱，未給間距 | 間距 **`0.10 m`**；$x \in [-0.50, 1.20]\text{ m}$（18 點），$y \in [-0.45, 0.45]\text{ m}$（10 點） | $y$ 軸 10 點嚴格對稱於 `0` 以滿足 $M_{2D}$；$x$ 軸覆蓋足後方至前方 `1.2 m`，可完整看見最難 `0.80 m` 溝壑與下一落腳階梯 |
+| **U6** | 預設站姿關節角 $\theta^{\text{def}}$ | Table 7 僅指定目標底座高度 $h^{\text{tar}}_b = 0.68\text{ m}$ | 嚴格採用 [x2_constants.py](x2_constants.py) 的 `HOME_KEYFRAME` | `pelvis z=0.68 m`，`(-0.1 + 0.3 - 0.2 = 0)` 使足底自然平貼地面且雙膝微彎遠離奇異點，雙臂左右嚴格鏡像對稱 |
+| **U7** | Foothold $\varepsilon_h$、離散高斯採樣網格、足底中心與啟動前 $r^f$ 行為 | Eqs. 1–3 明示 `22.5×10 cm` / `2.5 cm`（`10×5` 點）與等級 `> 2` 啟動，未明示 $\varepsilon_h$ 與高斯採樣網格數 | 1. $\varepsilon_h = 0.03\text{ m}$<br>2. **`5×5` 確定性離散高斯加權網格**（$\hat{\mu}\pm 2\hat{\sigma}$，$\hat{\sigma}\in[0.01, 0.30]\text{ m}$）<br>3. 足底中心 `x_offset = +0.038 m`<br>4. 等級 `≤ 2` 時模型照常訓練、$r^f$ 僅計接觸腳實際缺損 | `0.03 m` 低於最小台階高度 `0.05 m` 能準確區分支撐與懸空；`5×5` 確定性高斯網格無蒙地卡羅變異數且可於 GPU O(1) 向量化；`+0.038 m` 吻合 `ankle_roll_link` 足底 7 膠囊幾何中心（`x ∈ [-0.056, +0.132]`） |
+| **U8** | 編碼器三組訓練用解碼器架構 | Table 8/9 僅給定重建目標與損失權重，未列出解碼器 MLP 寬度 | $\hat{o}^p_{t+1}$ 與 $\hat{H}^f_t$ 採 **`MLP[64, 128]`**；$180$ 維 $\hat{H}^b_t$ 採 **`MLP[128, 256]`**（皆為 ELU） | 嚴格對應論文 Sec. 3.1 引用的文獻 **DreamWaQ `[40]`**（遞增對稱 VAE 解碼器 `MLP[64, 128]` ELU），並為更高維度的底座高度圖配置相稱的遞增寬度（僅訓練使用，不影響部署） |
+| **U9** | Appendix A.7 終止閾值與 Rudin `[53]` 課程門檻 | 附錄 A.7 僅定性列出 5 項終止條件；A.1 引用 Rudin `[53]` | 非足部連桿（除 `ankle_pitch/roll`）接觸力 `> 1.0 N`；`|roll|>1.0` 或 `|pitch|>1.2 rad`；Gap 足部墜落 `z_foot < z_ground - 0.15 m`；課程 `> 4.0 m` 升級、`< 0.5×expected` 降級 | 遵循 Isaac Gym / MJLab 雙足穿越地形標準：足踝容許正常接觸地面與台階側壁碰撞力而不誤觸發；Rudin `[53]` 標準以 `8 m` 地塊半長為升級基準 |
+| **U10** | PPO 更新梯度分離與裁切超參數 | 論文指明 4 獨立 Adam 優化器與單次編碼，未單獨列出 `clip_param` / `max_grad_norm` | 更新 PPO 時對 $(\hat{z}_t, \hat{v}_t)$ 執行 `.detach()`；`clip_param = 0.2`、`max_grad_norm = 1.0` | 若反傳 PPO 梯度進視覺與循環編碼器會破壞「單次前向編碼 + 潛在空間對稱擴增（2× batch）」設計（Table 9 亦明確以兩個獨立 Adam 分別優化兩模組）；`clip=0.2` 與 `grad_norm=1.0` 為 RSL-RL PPO 標準值 |

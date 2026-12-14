@@ -1,0 +1,279 @@
+"""SSR PPO update with Latent-Space Symmetry Augmentation and 4 separate Adam optimizers."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch.distributions import Normal
+
+from ssr_mjlab.learning.config import SsrTrainCfg
+from ssr_mjlab.learning.distributed import DistContext, all_reduce_grads, all_reduce_mean
+from ssr_mjlab.learning.storage import RolloutStorage
+from ssr_mjlab.models.amp import MotionClipDataset, TerrainMultiDiscriminatorAMP
+from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
+from ssr_mjlab.models.foothold import FootholdImaginationModel, gaussian_nll_loss
+from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.models.multi_critic import MultiCritic
+from ssr_mjlab.models.symmetry import (
+    mirror_action,
+    mirror_actor_obs,
+    mirror_privileged_state,
+    mirror_proprio,
+    mirror_velocity,
+)
+
+
+def _mirror_std(std: torch.Tensor) -> torch.Tensor:
+    """Swap paired left-right std entries without negating magnitudes."""
+    return torch.cat(
+        [std[..., 6:12], std[..., 0:6], std[..., 12:13], std[..., 17:21], std[..., 13:17]],
+        dim=-1,
+    )
+
+
+class SsrPPO:
+    """Four-optimizer update engine implementing SSR Sec. 3.1-3.4 and Appendix A.5."""
+
+    def __init__(
+        self,
+        cfg: SsrTrainCfg,
+        dist_ctx: DistContext,
+        *,
+        amp_dataset: MotionClipDataset | None = None,
+    ):
+        self.cfg = cfg
+        self.dist_ctx = dist_ctx
+        self.device = torch.device(dist_ctx.device)
+
+        self.encoder = EquivariantEncoder(cfg.proprio_history_len).to(self.device)
+        self.estimator = VelocityEstimator(cfg.proprio_history_len).to(self.device)
+        self.actor = MoEActor(min_std=cfg.min_std, init_std=cfg.init_std).to(self.device)
+        self.critics = MultiCritic().to(self.device)
+        self.foothold = FootholdImaginationModel().to(self.device)
+        self.amp = (
+            TerrainMultiDiscriminatorAMP().to(self.device) if cfg.use_amp else None
+        )
+        self.amp_dataset = amp_dataset
+
+        # Table 9: four separate Adam optimizers initialized at lr = 5e-4
+        self.opt_ppo = torch.optim.Adam(
+            list(self.actor.parameters()) + list(self.critics.parameters()),
+            lr=cfg.learning_rate,
+        )
+        self.opt_encoder_est = torch.optim.Adam(
+            list(self.encoder.parameters()) + list(self.estimator.parameters()),
+            lr=cfg.learning_rate,
+        )
+        self.opt_foothold = torch.optim.Adam(
+            self.foothold.parameters(), lr=cfg.learning_rate
+        )
+        self.opt_amp = (
+            torch.optim.Adam(
+                self.amp.parameters(),
+                lr=cfg.learning_rate,
+                weight_decay=cfg.amp_weight_decay,
+            )
+            if self.amp is not None
+            else None
+        )
+        self.ppo_lr = cfg.learning_rate
+
+    def _adjust_learning_rate(self, kl_mean: float) -> None:
+        desired = self.cfg.desired_kl
+        if desired <= 0.0:
+            return
+        if kl_mean > desired * 2.0:
+            self.ppo_lr = max(self.cfg.min_lr, self.ppo_lr / 1.5)
+        elif 0.0 < kl_mean < desired * 0.5:
+            self.ppo_lr = min(self.cfg.max_lr, self.ppo_lr * 1.5)
+        for pg in self.opt_ppo.param_groups:
+            pg["lr"] = self.ppo_lr
+
+    def update(self, storage: RolloutStorage) -> dict[str, float]:
+        cfg = self.cfg
+        metrics: dict[str, float] = {
+            "loss_surrogate": 0.0,
+            "loss_value": 0.0,
+            "loss_entropy": 0.0,
+            "kl_mean": 0.0,
+            "loss_encoder": 0.0,
+            "loss_velocity": 0.0,
+            "loss_foothold_nll": 0.0,
+        }
+        ppo_updates = 0
+
+        # 1. PPO + Multi-Critic with Latent-Space Symmetry Augmentation (Sec. 3.3)
+        for batch in storage.mini_batch_generator(cfg.num_mini_batches, cfg.num_learning_epochs):
+            obs_orig = batch["actor_obs"]
+            priv_orig = batch["privileged"]
+            act_orig = batch["actions"]
+            mean_orig = batch["old_means"]
+            std_orig = batch["old_stds"]
+            logp_orig = batch["old_log_probs"]
+
+            obs_mirr = mirror_actor_obs(obs_orig)
+            priv_mirr = mirror_privileged_state(priv_orig)
+            act_mirr = mirror_action(act_orig)
+            mean_mirr = mirror_action(mean_orig)
+            std_mirr = _mirror_std(std_orig)
+            logp_mirr = Normal(mean_mirr, std_mirr).log_prob(act_mirr).sum(dim=-1)
+
+            obs_aug = torch.cat([obs_orig, obs_mirr], dim=0)
+            priv_aug = torch.cat([priv_orig, priv_mirr], dim=0)
+            act_aug = torch.cat([act_orig, act_mirr], dim=0)
+            old_logp_aug = torch.cat([logp_orig, logp_mirr], dim=0)
+            old_mean_aug = torch.cat([mean_orig, mean_mirr], dim=0)
+            old_std_aug = torch.cat([std_orig, std_mirr], dim=0)
+            adv_aug = batch["advantages"].repeat(2)
+            ret_l_aug = batch["returns_l"].repeat(2)
+            ret_f_aug = batch["returns_f"].repeat(2)
+            ret_s_aug = batch["returns_s"].repeat(2)
+
+            orig_b = obs_orig.shape[0]
+            new_logp, entropy, new_mean, new_std = self.actor.evaluate(obs_aug, act_aug)
+            # Compute adaptive KL strictly on the original un-augmented half so MoE asymmetry does not crush ppo_lr
+            with torch.no_grad():
+                new_mean_orig = new_mean[:orig_b]
+                new_std_orig = new_std[:orig_b]
+                kl = (
+                    torch.log(new_std_orig / (std_orig + 1e-8) + 1e-8)
+                    + (std_orig.pow(2) + (mean_orig - new_mean_orig).pow(2))
+                    / (2.0 * new_std_orig.pow(2) + 1e-8)
+                    - 0.5
+                ).sum(dim=-1).mean()
+            kl_mean = all_reduce_mean(float(kl.item()), self.dist_ctx)
+            self._adjust_learning_rate(kl_mean)
+
+            ratio = torch.exp(new_logp - old_logp_aug)
+            surr1 = -adv_aug * ratio
+            surr2 = -adv_aug * ratio.clamp(1.0 - cfg.clip_param, 1.0 + cfg.clip_param)
+            loss_surr = torch.max(surr1, surr2).mean()
+
+            v_l, v_f, v_s = self.critics(priv_aug)
+            loss_v = F.mse_loss(v_l, ret_l_aug) + F.mse_loss(v_f, ret_f_aug)
+            if cfg.use_amp:
+                loss_v = loss_v + F.mse_loss(v_s, ret_s_aug)
+
+            loss_ent = -entropy.mean()
+            total_ppo = loss_surr + cfg.value_loss_coef * loss_v + cfg.entropy_coef * loss_ent
+
+            self.opt_ppo.zero_grad()
+            total_ppo.backward()
+            all_reduce_grads(self.actor, self.dist_ctx)
+            all_reduce_grads(self.critics, self.dist_ctx)
+            torch.nn.utils.clip_grad_norm_(
+                list(self.actor.parameters()) + list(self.critics.parameters()),
+                cfg.max_grad_norm,
+            )
+            self.opt_ppo.step()
+
+            metrics["loss_surrogate"] += float(loss_surr.item())
+            metrics["loss_value"] += float(loss_v.item())
+            metrics["loss_entropy"] += float(entropy.mean().item())
+            metrics["kl_mean"] += kl_mean
+            ppo_updates += 1
+
+        for k in ("loss_surrogate", "loss_value", "loss_entropy", "kl_mean"):
+            metrics[k] /= max(ppo_updates, 1)
+
+        # 2. Equivariant Encoder + Velocity Estimator update (sequence chunks)
+        enc_updates = 0
+        for sbatch in storage.sequence_batch_generator(cfg.num_mini_batches):
+            z_seq, _, mu_p, logvar_p = self.encoder.forward_sequence(
+                sbatch["proprio_history"],
+                sbatch["depth"],
+                dones_seq=sbatch["dones"],
+                h0=sbatch["init_gru_h"],
+                sample_vae=True,
+            )
+            priv_seq = sbatch["privileged"]
+            target_hb = priv_seq[..., 95:275]
+            target_hf = priv_seq[..., 275:375]
+            target_next_p = sbatch["next_proprio"]
+            loss_enc, _ = self.encoder.compute_prediction_loss(
+                z_seq,
+                mu_p,
+                logvar_p,
+                target_hb,
+                target_hf,
+                target_next_p,
+                hb_coef=cfg.hb_mse_coef,
+                hf_coef=cfg.hf_mse_coef,
+                proprio_coef=cfg.next_proprio_mse_coef,
+                kl_coef=cfg.kl_coef,
+            )
+
+            v_pred = self.estimator(sbatch["proprio_history"])
+            v_pred_m = self.estimator(mirror_proprio(sbatch["proprio_history"]))
+            target_v = priv_seq[..., 72:75]
+            loss_vel = 0.5 * (
+                F.mse_loss(v_pred, target_v)
+                + F.mse_loss(v_pred_m, mirror_velocity(target_v))
+            )
+            total_enc = loss_enc + cfg.vel_mse_coef * loss_vel
+
+            self.opt_encoder_est.zero_grad()
+            total_enc.backward()
+            all_reduce_grads(self.encoder, self.dist_ctx)
+            all_reduce_grads(self.estimator, self.dist_ctx)
+            torch.nn.utils.clip_grad_norm_(
+                list(self.encoder.parameters()) + list(self.estimator.parameters()),
+                cfg.max_grad_norm,
+            )
+            self.opt_encoder_est.step()
+
+            metrics["loss_encoder"] += float(loss_enc.item())
+            metrics["loss_velocity"] += float(loss_vel.item())
+            enc_updates += 1
+
+        metrics["loss_encoder"] /= max(enc_updates, 1)
+        metrics["loss_velocity"] /= max(enc_updates, 1)
+
+        # 3. Foothold Imagination Model update (always trained, even before global level > 2)
+        fi_updates = 0
+        for batch in storage.mini_batch_generator(cfg.num_mini_batches, num_epochs=1):
+            mu, sigma = self.foothold(batch["privileged"], batch["actions"])
+            loss_fi = gaussian_nll_loss(
+                mu, sigma, batch["foothold_targets"], batch["foothold_valid"]
+            )
+            self.opt_foothold.zero_grad()
+            loss_fi.backward()
+            all_reduce_grads(self.foothold, self.dist_ctx)
+            torch.nn.utils.clip_grad_norm_(self.foothold.parameters(), cfg.max_grad_norm)
+            self.opt_foothold.step()
+            metrics["loss_foothold_nll"] += float(loss_fi.item())
+            fi_updates += 1
+
+        metrics["loss_foothold_nll"] /= max(fi_updates, 1)
+
+        # 4. Multi-Discriminator AMP update (ONLY when use_amp=True and dataset present)
+        if self.amp is not None and self.opt_amp is not None and self.amp_dataset is not None:
+            amp_updates = 0
+            amp_loss_sum = 0.0
+            total_samples = storage.num_steps * storage.num_envs
+            flat_amp = storage.amp_obs.reshape(total_samples, -1)
+            flat_t = storage.terrain_types.reshape(total_samples)
+            perm = torch.randperm(total_samples, device=self.device)
+            num_amp_batches = max(1, math.ceil(total_samples / max(1, cfg.amp_batch_size)))
+            for idx in torch.tensor_split(perm, num_amp_batches):
+                if len(idx) == 0:
+                    continue
+                policy_psi = flat_amp[idx]
+                t_ids = flat_t[idx]
+                expert_psi = self.amp_dataset.sample(t_ids)
+                loss_amp, _ = self.amp.compute_discriminator_loss(
+                    expert_psi, policy_psi, t_ids, gp_coef=cfg.amp_gp_coef
+                )
+                self.opt_amp.zero_grad()
+                loss_amp.backward()
+                all_reduce_grads(self.amp, self.dist_ctx)
+                torch.nn.utils.clip_grad_norm_(self.amp.parameters(), cfg.max_grad_norm)
+                self.opt_amp.step()
+                amp_loss_sum += float(loss_amp.item())
+                amp_updates += 1
+            metrics["loss_amp"] = amp_loss_sum / max(amp_updates, 1)
+
+        metrics["ppo_lr"] = float(self.ppo_lr)
+        return metrics

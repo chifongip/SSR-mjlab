@@ -1,0 +1,71 @@
+# SSR-mjlab
+
+MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid Traversal Toward the Open World* (CoRL 2026) on the **AgiBot X2 Ultra** humanoid (`21` policy-controlled DoFs with `2` head joints excluded during training).
+
+## Key Features
+
+- **Robot (`src/ssr_mjlab/robots/x2_ultra/`)**: Built from the vendored official AgiBot X2 Ultra MJCF/URDF (`assets/robots/x2_ultra/`) with `head_yaw_joint` and `head_pitch_joint` excluded (head inertia merged into `torso_link`), `waist_pitch/roll` and `6` wrist joints welded, fitted capsule collision geometry (including `7` parallel foot sole capsules), `HOME_KEYFRAME` default pose, and exact Table 14 PD gains and action scales (`50 Hz`).
+- **Curriculum Terrains & Broadphase (`src/ssr_mjlab/terrains/`)**: `5` terrain families (`slope`, `stairs`, `discrete`, `gap`, `platform`) × `20` difficulty levels (`8 m × 4 m` tiles), `2.5 cm` vectorized GPU heightfield, and `TerrainBroadphase` (`NXN`) to avoid 4096-env sweep-and-prune overflow.
+- **Depth Camera (`src/ssr_mjlab/sensors/`)**: NVIDIA Warp implementation of SSR Algorithm 1 on a waist-mounted (`waist_yaw_link`, `50 deg` downward pitch) D435i camera using decimated true link meshes (`< 15,000` triangles total) with per-env pose/FoV randomization and self-occluded pixel noise.
+- **Networks & Learning (`src/ssr_mjlab/models/`, `src/ssr_mjlab/learning/`)**: Exact $C_2$-equivariant recurrent cross-modal encoder (`EqMLP`, `EqCNN`, `EqGRU`), `VelocityEstimator`, 5-expert `MoEActor`, 3-head `MultiCritic`, `FootholdImaginationModel` (activated once `global_mean_terrain_level > 2`), Latent-Space Symmetry Augmentation, and a full 5-terrain Multi-Discriminator AMP implementation (disabled by default via `use_amp=False` since the paper did not release its motion dataset).
+
+## Environment Setup & Asset Preparation
+
+```bash
+# Sync offline or online environment
+./mjlab-env.sh sync cu130
+
+# Generate decimated occluder STLs (<15k triangles total)
+./mjlab-env.sh run python scripts/prepare_x2_assets.py
+```
+
+## Verification Tests
+
+```bash
+./mjlab-env.sh run python -m unittest discover -s tests -v
+```
+
+## Training & Evaluation
+
+```bash
+# Local smoke test (single GPU)
+./mjlab-env.sh run python scripts/train.py --num-envs 64 --max-iterations 50 --no-broadphase
+
+# Full training on 4x NVIDIA RTX 6000 Ada Pro (4096 total envs = 1024 envs/GPU)
+./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
+  --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_4gpu
+
+# Export inference ONNX (EquivariantEncoder + VelocityEstimator + MoEActor)
+./mjlab-env.sh run python scripts/export_onnx.py \
+  --checkpoint runs/ssr_x2_4gpu/model_020000.pt --output runs/ssr_x2_4gpu/policy.onnx
+
+# Evaluate SR, SFR, MSR, AP, and PFCF across all 5 terrain types
+./mjlab-env.sh run python scripts/eval.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt
+```
+
+## Visual Inspection & Interactive Playback
+
+```bash
+# Inspect the 21-DoF robot model alone (visual meshes, G3 collision capsules, and sites)
+./mjlab-env.sh run python scripts/inspect_scene.py --mode robot --viewer native --show-collisions --show-sites
+
+# Inspect the robot on a specific curriculum terrain tile (native MuJoCo viewer)
+./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain stairs --level 10 --viewer native --show-collisions --show-sites
+
+# Inspect over SSH in a browser using Viser on port 8080
+./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain gap --level 12 --viewer viser --port 8080 --show-collisions --show-sites
+
+# Export headless diagnostic PNGs (camera frustum, 36x36 Warp depth + H^b/H^f heightmaps, terrain atlas)
+MPLCONFIGDIR=/tmp/mpl ./mjlab-env.sh run python scripts/inspect_scene.py \
+  --mode scene --viewer none --terrain stairs --level 10 \
+  --camera-png out/camera_check.png --depth-png out/depth_check.png --atlas-png out/atlas_check.png
+
+# Interactive policy playback (native MuJoCo viewer or Viser web viewer)
+./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs --level 10 --viewer native
+./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs --level 10 --viewer viser --port 8080
+```
+
+## Documentation
+
+- [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
+- [RL_TASK_SETUP_AND_DEVIATIONS.md](docs/RL_TASK_SETUP_AND_DEVIATIONS.md)

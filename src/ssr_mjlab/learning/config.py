@@ -1,0 +1,61 @@
+"""Training hyperparameters for SSR (Appendix A.5 Table 9)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass
+class SsrTrainCfg:
+    """Hyperparameters matching SSR Table 9 with AMP disabled by default."""
+
+    # Rollout & batch geometry
+    num_envs: int = 4096  # Total environments across all DDP ranks
+    num_steps_per_iter: int = 24
+    max_iterations: int = 20000
+
+    # PPO & optimization (Table 9: 4 separate Adam optimizers at 5e-4)
+    num_learning_epochs: int = 5
+    num_mini_batches: int = 4
+    learning_rate: float = 5e-4
+    min_lr: float = 1e-5
+    max_lr: float = 1e-2
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_param: float = 0.2
+    value_loss_coef: float = 1.0
+    entropy_coef: float = 0.005
+    desired_kl: float = 0.01
+    max_grad_norm: float = 1.0
+    min_std: float = 0.2
+    init_std: float = 1.0
+
+    # Multi-critic advantage weights (Table 6)
+    w_locomotion: float = 1.0
+    w_foothold: float = 0.25
+    w_style: float = 0.2  # Masked to 0.0 automatically when use_amp=False
+
+    # Encoder & estimator hybrid prediction losses (Table 9)
+    hb_mse_coef: float = 2.0
+    hf_mse_coef: float = 1.0
+    next_proprio_mse_coef: float = 5.0
+    kl_coef: float = 1.0
+    vel_mse_coef: float = 2.0
+
+    # Multi-Discriminator AMP (Sec. 3.4, Table 9 — disabled by default)
+    use_amp: bool = False
+    amp_dataset_dir: str | None = None
+    amp_weight_decay: float = 1e-4
+    amp_gp_coef: float = 20.0
+    amp_batch_size: int = 2048
+
+    # Architecture dimensions
+    proprio_history_len: int = 5
+    amp_history_len: int = 5
+
+    # Checkpointing & logging
+    log_dir: str = "runs/ssr_x2_ultra"
+    save_interval: int = 200
+    use_wandb: bool = False
+    wandb_project: str = "ssr-mjlab"
+    seed: int = 1

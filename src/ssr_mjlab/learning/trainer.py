@@ -1,0 +1,290 @@
+"""Single-stage SSR trainer loop, DDP sync, foothold gate, TensorBoard/W&B, and checkpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import time
+
+import torch
+from torch.utils.tensorboard import SummaryWriter
+
+from ssr_mjlab.learning.config import SsrTrainCfg
+from ssr_mjlab.learning.distributed import (
+    DistContext,
+    all_reduce_mean,
+    broadcast_module,
+)
+from ssr_mjlab.learning.ppo_ssr import SsrPPO
+from ssr_mjlab.learning.storage import RolloutStorage
+from ssr_mjlab.models.amp import MotionClipDataset
+
+
+class SsrTrainer:
+    """Orchestrates rollout collection, foothold activation, and 4-optimizer SSR updates."""
+
+    def __init__(
+        self,
+        env,
+        cfg: SsrTrainCfg,
+        dist_ctx: DistContext,
+        *,
+        amp_dataset: MotionClipDataset | None = None,
+    ):
+        self.env = env
+        self.cfg = cfg
+        self.dist_ctx = dist_ctx
+        self.device = torch.device(dist_ctx.device)
+        self.iteration = 0
+
+        self.ppo = SsrPPO(cfg, dist_ctx, amp_dataset=amp_dataset)
+        for mod in (
+            self.ppo.encoder,
+            self.ppo.estimator,
+            self.ppo.actor,
+            self.ppo.critics,
+            self.ppo.foothold,
+        ):
+            broadcast_module(mod, dist_ctx)
+        if self.ppo.amp is not None:
+            broadcast_module(self.ppo.amp, dist_ctx)
+
+        if cfg.use_amp and self.ppo.amp is not None:
+            env.amp_style_fn = self.ppo.amp.compute_style_reward
+        else:
+            env.amp_style_fn = None
+
+        self.storage = RolloutStorage(
+            cfg.num_steps_per_iter,
+            env.num_envs,
+            self.device,
+            proprio_history_len=cfg.proprio_history_len,
+            depth_shape=(1, env.cfg.depth_cfg.height, env.cfg.depth_cfg.width),
+        )
+
+        self.log_dir = Path(cfg.log_dir)
+        self.writer: SummaryWriter | None = None
+        self._wandb_run = None
+        if dist_ctx.is_main:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.writer = SummaryWriter(log_dir=str(self.log_dir))
+            if cfg.use_wandb:
+                import wandb
+
+                self._wandb_run = wandb.init(
+                    project=cfg.wandb_project, config=vars(cfg)
+                )
+
+    def _build_actor_obs(
+        self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
+                obs["proprio_history"], obs["depth"], gru_h, sample_vae=sample_vae
+            )
+            v_hat = self.ppo.estimator(obs["proprio_history"])
+            actor_obs = torch.cat([obs["proprio"], v_hat, z_hat], dim=-1)
+        return actor_obs, next_h
+
+    def train(self, max_iterations: int | None = None) -> list[dict[str, float]]:
+        target_iters = (
+            self.cfg.max_iterations if max_iterations is None else max_iterations
+        )
+        obs, _ = self.env.reset()
+        gru_h = torch.zeros(self.env.num_envs, 256, device=self.device)
+        history: list[dict[str, float]] = []
+
+        start_iter = self.iteration
+        for it in range(start_iter, start_iter + target_iters):
+            t0 = time.perf_counter()
+            self.storage.clear(gru_h)
+
+            for _ in range(self.cfg.num_steps_per_iter):
+                with torch.no_grad():
+                    actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=True)
+                    actions, log_probs, means = self.ppo.actor.act(actor_obs)
+                    stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
+                    priv = obs["privileged"]
+                    v_l, v_f, v_s = self.ppo.critics(priv)
+                    mu_b, sigma = self.ppo.foothold(priv, actions)
+
+                next_obs, rewards, dones, extras = self.env.step(
+                    actions, imagined_mu_b=mu_b, imagined_sigma=sigma
+                )
+                next_proprio = extras["final_obs"]["proprio"]
+
+                boot_mask = extras["time_outs"]
+                bv_l = v_l.clone()
+                bv_f = v_f.clone()
+                bv_s = v_s.clone()
+                if boot_mask.any():
+                    with torch.no_grad():
+                        tb_l, tb_f, tb_s = self.ppo.critics(
+                            extras["final_obs"]["privileged"][boot_mask]
+                        )
+                    bv_l[boot_mask] = tb_l
+                    bv_f[boot_mask] = tb_f
+                    bv_s[boot_mask] = tb_s
+
+                self.storage.add(
+                    proprio=obs["proprio"],
+                    next_proprio=next_proprio,
+                    proprio_history=obs["proprio_history"],
+                    depth=obs["depth"],
+                    privileged=priv,
+                    actor_obs=actor_obs,
+                    actions=actions,
+                    old_log_probs=log_probs,
+                    old_means=means,
+                    old_stds=stds,
+                    values_l=v_l,
+                    values_f=v_f,
+                    values_s=v_s,
+                    boot_values_l=bv_l,
+                    boot_values_f=bv_f,
+                    boot_values_s=bv_s,
+                    rewards_l=rewards["locomotion"],
+                    rewards_f=rewards["foothold"],
+                    rewards_s=rewards["style"],
+                    dones=dones,
+                    time_outs=extras["time_outs"],
+                    root_pos_w=extras["pre_reset_root_pos_w"],
+                    root_quat_w=extras["pre_reset_root_quat_w"],
+                    foot_sole_pos_w=extras["pre_reset_foot_sole_pos_w"],
+                    foot_contacts=extras["pre_reset_foot_contact"],
+                    amp_obs=extras["final_obs"]["amp_obs"],
+                    terrain_types=extras["final_obs"]["terrain_type"],
+                )
+
+                gru_h = torch.where(dones.unsqueeze(-1), torch.zeros_like(next_h), next_h)
+                obs = next_obs
+
+            with torch.no_grad():
+                last_v_l, last_v_f, last_v_s = self.ppo.critics(obs["privileged"])
+
+            # Cross-rank Foothold activation check: permanently enabled once global mean level > 2
+            global_mean_level = all_reduce_mean(
+                self.env.ssr_curriculum.mean_terrain_level, self.dist_ctx
+            )
+            foothold_active = self.env.ssr_curriculum.update_foothold_gate(
+                global_mean_level
+            )
+
+            self.storage.compute_future_foothold_targets()
+            w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
+            self.storage.compute_returns_and_advantages(
+                last_v_l,
+                last_v_f,
+                last_v_s,
+                gamma=self.cfg.gamma,
+                gae_lambda=self.cfg.gae_lambda,
+                w_l=self.cfg.w_locomotion,
+                w_f=self.cfg.w_foothold,
+                w_s=w_s,
+            )
+
+            metrics = self.ppo.update(self.storage)
+            elapsed = time.perf_counter() - t0
+            steps_total = (
+                self.cfg.num_steps_per_iter
+                * self.env.num_envs
+                * self.dist_ctx.world_size
+            )
+            metrics["mean_reward_l"] = all_reduce_mean(
+                float(self.storage.rewards_l.mean().item()), self.dist_ctx
+            )
+            metrics["mean_reward_f"] = all_reduce_mean(
+                float(self.storage.rewards_f.mean().item()), self.dist_ctx
+            )
+            metrics["mean_reward_s"] = all_reduce_mean(
+                float(self.storage.rewards_s.mean().item()), self.dist_ctx
+            )
+            metrics["global_mean_terrain_level"] = global_mean_level
+            metrics["foothold_active"] = float(foothold_active)
+            metrics["fps"] = float(steps_total / max(elapsed, 1e-6))
+
+            self.iteration = it + 1
+            history.append(metrics)
+
+            if self.writer is not None:
+                for k, v in metrics.items():
+                    self.writer.add_scalar(f"ssr/{k}", v, self.iteration)
+            if self._wandb_run is not None:
+                self._wandb_run.log(metrics, step=self.iteration)
+
+            if self.dist_ctx.is_main and (
+                self.iteration % self.cfg.save_interval == 0
+                or self.iteration == start_iter + target_iters
+            ):
+                ckpt_path = self.log_dir / f"model_{self.iteration:06d}.pt"
+                self.save_checkpoint(ckpt_path)
+
+        return history
+
+    def save_checkpoint(self, path: Path) -> None:
+        if not self.dist_ctx.is_main:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "iteration": self.iteration,
+            "foothold_active": self.env.ssr_curriculum.foothold_active,
+            "terrain_levels": self.env.ssr_curriculum.terrain_levels.detach().cpu(),
+            "cleared_max_level": self.env.ssr_curriculum.cleared_max_level.detach().cpu(),
+            "encoder": self.ppo.encoder.state_dict(),
+            "estimator": self.ppo.estimator.state_dict(),
+            "actor": self.ppo.actor.state_dict(),
+            "critics": self.ppo.critics.state_dict(),
+            "foothold": self.ppo.foothold.state_dict(),
+            "opt_ppo": self.ppo.opt_ppo.state_dict(),
+            "opt_encoder_est": self.ppo.opt_encoder_est.state_dict(),
+            "opt_foothold": self.ppo.opt_foothold.state_dict(),
+            "ppo_lr": self.ppo.ppo_lr,
+        }
+        if self.ppo.amp is not None and self.ppo.opt_amp is not None:
+            payload["amp"] = self.ppo.amp.state_dict()
+            payload["opt_amp"] = self.ppo.opt_amp.state_dict()
+        torch.save(payload, path)
+
+    def load_checkpoint(self, path: Path) -> None:
+        ckpt = torch.load(path, map_location=self.device, weights_only=True)
+        self.iteration = int(ckpt["iteration"])
+        self.env.ssr_curriculum.foothold_active = bool(ckpt.get("foothold_active", False))
+        if "terrain_levels" in ckpt:
+            lvl = ckpt["terrain_levels"].to(self.device)
+            if lvl.shape == self.env.ssr_curriculum.terrain_levels.shape:
+                self.env.ssr_curriculum.terrain_levels.copy_(lvl)
+        if "cleared_max_level" in ckpt:
+            cml = ckpt["cleared_max_level"].to(self.device)
+            if cml.shape == self.env.ssr_curriculum.cleared_max_level.shape:
+                self.env.ssr_curriculum.cleared_max_level.copy_(cml)
+        self.env.ssr_curriculum._refresh_tile_cache()
+        self.ppo.encoder.load_state_dict(ckpt["encoder"])
+        self.ppo.estimator.load_state_dict(ckpt["estimator"])
+        self.ppo.actor.load_state_dict(ckpt["actor"])
+        self.ppo.critics.load_state_dict(ckpt["critics"])
+        self.ppo.foothold.load_state_dict(ckpt["foothold"])
+        self.ppo.opt_ppo.load_state_dict(ckpt["opt_ppo"])
+        self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
+        self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])
+        self.ppo.ppo_lr = float(ckpt.get("ppo_lr", self.cfg.learning_rate))
+        for pg in self.ppo.opt_ppo.param_groups:
+            pg["lr"] = self.ppo.ppo_lr
+        if self.ppo.amp is not None and "amp" in ckpt:
+            self.ppo.amp.load_state_dict(ckpt["amp"])
+            if self.ppo.opt_amp is not None and "opt_amp" in ckpt:
+                self.ppo.opt_amp.load_state_dict(ckpt["opt_amp"])
+        for mod in (
+            self.ppo.encoder,
+            self.ppo.estimator,
+            self.ppo.actor,
+            self.ppo.critics,
+            self.ppo.foothold,
+        ):
+            broadcast_module(mod, self.dist_ctx)
+        if self.ppo.amp is not None:
+            broadcast_module(self.ppo.amp, self.dist_ctx)
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.close()
+        if self._wandb_run is not None:
+            self._wandb_run.finish()
