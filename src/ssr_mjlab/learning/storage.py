@@ -303,18 +303,19 @@ class RolloutStorage:
                 yield {k: v[idx] for k, v in flat.items()}
 
     def sequence_batch_generator(
-        self, num_mini_batches: int
+        self, num_mini_batches: int, num_epochs: int = 1
     ) -> Iterator[dict[str, torch.Tensor]]:
         """Yield environment-sliced [T, B_env, ...] sequences for recurrent Encoder BPTT."""
-        perm = torch.randperm(self.num_envs, device=self.device)
-        for eidx in torch.tensor_split(perm, num_mini_batches):
-            if len(eidx) == 0:
-                continue
-            yield {
-                "proprio_history": self.proprio_history[:, eidx],
-                "depth": self.depth[:, eidx],
-                "dones": self.dones[:, eidx],
-                "init_gru_h": self.init_gru_h[eidx],
-                "privileged": self.privileged[:, eidx],
-                "next_proprio": self.next_proprio[:, eidx],
-            }
+        for _ in range(num_epochs):
+            perm = torch.randperm(self.num_envs, device=self.device)
+            for eidx in torch.tensor_split(perm, num_mini_batches):
+                if len(eidx) == 0:
+                    continue
+                yield {
+                    "proprio_history": self.proprio_history[:, eidx],
+                    "depth": self.depth[:, eidx],
+                    "dones": self.dones[:, eidx],
+                    "init_gru_h": self.init_gru_h[eidx],
+                    "privileged": self.privileged[:, eidx],
+                    "next_proprio": self.next_proprio[:, eidx],
+                }

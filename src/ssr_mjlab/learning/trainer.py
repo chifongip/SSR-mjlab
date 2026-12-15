@@ -83,7 +83,7 @@ class SsrTrainer:
         return self.logger.writer
 
     def _build_actor_obs(
-        self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = True
+        self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
@@ -110,7 +110,7 @@ class SsrTrainer:
 
                 for _ in range(self.cfg.num_steps_per_iter):
                     with torch.no_grad():
-                        actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=True)
+                        actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=False)
                         actions, log_probs, means = self.ppo.actor.act(actor_obs)
                         stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
                         priv = obs["privileged"]

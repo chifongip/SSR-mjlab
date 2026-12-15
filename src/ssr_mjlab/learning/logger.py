@@ -34,6 +34,7 @@ _LOSS_KEY_MAP: dict[str, str] = {
     "loss_surrogate": "surrogate",
     "loss_value": "value",
     "loss_entropy": "entropy",
+    "loss_symmetry": "symmetry",
     "kl_mean": "kl_mean",
     "loss_encoder": "encoder",
     "loss_enc_hb": "enc_hb",
@@ -367,6 +368,9 @@ class SsrLogger:
         loss_entries: list[tuple[str, float]] = []
         for raw_key, val in loss_dict.items():
             if raw_key == "ppo_lr":
+                continue
+            if raw_key.startswith("policy/"):
+                scalars[f"Policy/{raw_key.split('/', 1)[1]}"] = float(val)
                 continue
             clean_key = _LOSS_KEY_MAP.get(raw_key, raw_key)
             scalars[f"Loss/{clean_key}"] = float(val)

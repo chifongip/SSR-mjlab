@@ -16,15 +16,17 @@ class SsrTrainCfg:
 
     # PPO & optimization (Table 9: 4 separate Adam optimizers at 5e-4)
     num_learning_epochs: int = 5
+    num_encoder_epochs: int = 1
     num_mini_batches: int = 4
     learning_rate: float = 5e-4
-    min_lr: float = 1e-5
-    max_lr: float = 1e-2
+    min_lr: float = 5e-5
+    max_lr: float = 1e-3
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_param: float = 0.2
     value_loss_coef: float = 1.0
     entropy_coef: float = 0.005
+    symmetry_loss_coef: float = 0.0  # Pure latent data augmentation [8] by default; >0 enables mirror loss
     desired_kl: float = 0.01
     max_grad_norm: float = 1.0
     min_std: float = 0.2

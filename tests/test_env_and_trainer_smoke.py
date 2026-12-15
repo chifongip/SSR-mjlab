@@ -525,5 +525,145 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             self.assertAlmostEqual(tt1, 3.5, delta=1e-6)
 
 
+    def test_ppo_pure_data_aug_lr_guard_and_deterministic_actor_obs(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+        from ssr_mjlab.models.symmetry import mirror_action, mirror_actor_obs
+
+        torch.manual_seed(123)
+        default_cfg = SsrTrainCfg()
+        self.assertEqual(default_cfg.symmetry_loss_coef, 0.0)
+
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=4,
+            num_mini_batches=2,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            use_amp=False,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        ppo = SsrPPO(cfg, ctx)
+
+        # 1. 21-dim independent raw_std matches rsl_rl policy std parameterization
+        with torch.no_grad():
+            ppo.actor.raw_std.copy_(torch.linspace(-1.0, 1.0, 21))
+        std_vec = ppo.actor.get_std()
+        self.assertEqual(std_vec.shape, (21,))
+        self.assertFalse(torch.allclose(std_vec[:6], std_vec[6:12]))
+
+        storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+        storage.clear(torch.zeros(8, 256))
+        for _ in range(4):
+            obs_a = torch.randn(8, 123)
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(torch.randn(8, 375))
+            storage.add(
+                proprio=torch.randn(8, 72),
+                next_proprio=torch.randn(8, 72),
+                proprio_history=torch.randn(8, 5, 72),
+                depth=torch.rand(8, 1, 36, 36),
+                privileged=torch.randn(8, 375),
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.randn(8),
+                rewards_f=torch.zeros(8),
+                rewards_s=torch.zeros(8),
+                dones=torch.zeros(8, dtype=torch.bool),
+                time_outs=torch.zeros(8, dtype=torch.bool),
+                root_pos_w=torch.zeros(8, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                foot_sole_pos_w=torch.zeros(8, 2, 3),
+                foot_contacts=torch.ones(8, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(8, 315),
+                terrain_types=torch.zeros(8, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        storage.compute_returns_and_advantages(
+            torch.zeros(8), torch.zeros(8), torch.zeros(8),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+
+        # 2. Pure data augmentation (symmetry_loss_coef=0.0) logs detached symmetry metrics & caps LR jump
+        m1 = ppo.update(storage)
+        self.assertLessEqual(m1["ppo_lr"], cfg.learning_rate * 1.5 + 1e-9)
+        self.assertLessEqual(m1["ppo_lr"], cfg.max_lr + 1e-9)
+        self.assertIn("loss_symmetry", m1)
+        self.assertIn("policy/mirror_action_err", m1)
+        self.assertIn("policy/expert_0_prob", m1)
+
+        # Optional mirror loss (symmetry_loss_coef > 0) reduces asymmetric actor discrepancy
+        ppo.cfg.symmetry_loss_coef = 1.0
+        with torch.no_grad():
+            for exp in ppo.actor.experts:
+                exp[-1].weight.normal_(0.0, 0.25)
+                exp[-1].bias.normal_(0.0, 0.25)
+            test_obs = storage.actor_obs.reshape(-1, 123)
+            err_before = float(
+                (
+                    ppo.actor.act_inference(mirror_actor_obs(test_obs))
+                    - mirror_action(ppo.actor.act_inference(test_obs))
+                )
+                .abs()
+                .mean()
+                .item()
+            )
+        for _ in range(3):
+            ppo.update(storage)
+        with torch.no_grad():
+            err_after = float(
+                (
+                    ppo.actor.act_inference(mirror_actor_obs(test_obs))
+                    - mirror_action(ppo.actor.act_inference(test_obs))
+                )
+                .abs()
+                .mean()
+                .item()
+            )
+        self.assertLess(err_after, err_before)
+
+        # 3. SsrTrainer._build_actor_obs must be deterministic by default (sample_vae=False)
+        mock_cfg = type(
+            "MockCfg", (), {"depth_cfg": type("MockDepth", (), {"height": 36, "width": 36})()}
+        )()
+        mock_cur = type(
+            "MockCur",
+            (),
+            {
+                "terrain_levels": torch.zeros(4, dtype=torch.long),
+                "cleared_max_level": torch.zeros(4, dtype=torch.bool),
+                "foothold_active": False,
+                "terrain_types": torch.zeros(4, dtype=torch.long),
+                "num_rows": 20,
+                "num_envs": 4,
+            },
+        )()
+        with tempfile.TemporaryDirectory() as tmp:
+            tcfg = SsrTrainCfg(num_envs=4, num_steps_per_iter=2, log_dir=tmp)
+            mock_env = type("MockEnv", (), {"num_envs": 4, "ssr_curriculum": mock_cur, "cfg": mock_cfg})()
+            trainer = SsrTrainer(mock_env, tcfg, ctx)
+            try:
+                fake_obs = {
+                    "proprio": torch.randn(4, 72),
+                    "proprio_history": torch.randn(4, 5, 72),
+                    "depth": torch.rand(4, 1, 36, 36),
+                }
+                gru_h = torch.zeros(4, 256)
+                ao1, h1 = trainer._build_actor_obs(fake_obs, gru_h)
+                ao2, h2 = trainer._build_actor_obs(fake_obs, gru_h)
+                self.assertTrue(torch.equal(ao1, ao2))
+                self.assertTrue(torch.equal(h1, h2))
+            finally:
+                trainer.close()
+
+
 if __name__ == "__main__":
     unittest.main()
