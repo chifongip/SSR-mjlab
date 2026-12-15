@@ -458,6 +458,51 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         metrics = ppo.update(storage)
         # Adaptive KL on original half must NOT crush ppo_lr to min_lr=1e-5
         self.assertGreater(metrics["ppo_lr"], 1e-4)
+        # Critic param group lr must stay fixed at cfg.learning_rate even when actor lr adapts
+        self.assertAlmostEqual(ppo.opt_ppo.param_groups[1]["lr"], cfg.learning_rate, places=7)
+
+    def test_storage_foothold_gate_and_zero_variance_guard(self) -> None:
+        storage = RolloutStorage(num_steps=4, num_envs=4, device="cpu")
+        storage.clear(torch.zeros(4, 256))
+        for step in range(4):
+            storage.add(
+                proprio=torch.zeros(4, 72),
+                next_proprio=torch.zeros(4, 72),
+                proprio_history=torch.zeros(4, 5, 72),
+                depth=torch.zeros(4, 1, 36, 36),
+                privileged=torch.zeros(4, 375),
+                actor_obs=torch.zeros(4, 123),
+                actions=torch.zeros(4, 21),
+                old_log_probs=torch.zeros(4),
+                old_means=torch.zeros(4, 21),
+                old_stds=torch.ones(4, 21),
+                values_l=torch.zeros(4),
+                values_f=torch.full((4,), 2.0) + 1e-7 * step,  # fixed point 0.02 / (1 - 0.99) = 2.0
+                values_s=torch.zeros(4),
+                rewards_l=torch.tensor([0.0, 1.0, 2.0, 3.0]),
+                rewards_f=torch.full((4,), 0.02),
+                rewards_s=torch.zeros(4),
+                dones=torch.zeros(4, dtype=torch.bool),
+                time_outs=torch.zeros(4, dtype=torch.bool),
+                root_pos_w=torch.zeros(4, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(4, 4),
+                foot_sole_pos_w=torch.zeros(4, 2, 3),
+                foot_contacts=torch.ones(4, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(4, 315),
+                terrain_types=torch.zeros(4, dtype=torch.long),
+            )
+        storage.compute_returns_and_advantages(
+            torch.zeros(4), torch.full((4,), 2.0), torch.zeros(4),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+        adv_wf_zero = storage.advantages.clone()
+
+        # Constant r_f with tiny <1e-5 residual must NOT inject amplified noise even if w_f > 0
+        storage.compute_returns_and_advantages(
+            torch.zeros(4), torch.full((4,), 2.0), torch.zeros(4),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.25, w_s=0.0,
+        )
+        self.assertTrue(torch.allclose(storage.advantages, adv_wf_zero, atol=1e-5))
 
     def test_ddp_2rank_checkpoint_curriculum_tot_steps_and_global_adv_norm(self) -> None:
         port = _find_free_port()

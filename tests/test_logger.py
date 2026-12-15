@@ -170,6 +170,26 @@ class TestSsrLogger(unittest.TestCase):
             self.assertFalse(log_dir.exists())
             logger.close()
 
+    def test_real_ssr_env_cfg_serializes_non_empty_env_yaml(self) -> None:
+        from ssr_mjlab.tasks.env_cfg import make_ssr_env_cfg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "env_yaml_check"
+            cfg = SsrTrainCfg(num_envs=4, num_steps_per_iter=2, log_dir=str(log_dir))
+            env_cfg = make_ssr_env_cfg(num_envs=4, enable_depth=False, enable_dr=True)
+            ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+            logger = SsrLogger(log_dir, cfg, env_cfg, num_envs=4, dist_ctx=ctx, device="cpu")
+            logger.init_logging_writer()
+            logger.close()
+
+            env_yaml = log_dir / "params" / "env.yaml"
+            self.assertTrue(env_yaml.is_file())
+            content = env_yaml.read_text(encoding="utf-8")
+            self.assertGreater(len(content), 100)
+            loaded = yaml.safe_load(content)
+            self.assertIsInstance(loaded, dict)
+            self.assertEqual(loaded["foot_contact_force_threshold_n"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

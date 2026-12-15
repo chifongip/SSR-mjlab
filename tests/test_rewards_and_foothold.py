@@ -274,6 +274,52 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         finally:
             env.close()
 
+    def test_standing_zero_pos_limit_penalty_and_scaled_proprio_vs_raw_amp(self) -> None:
+        from ssr_mjlab.robots.x2_ultra.config import (
+            DEFAULT_JOINT_POS,
+            OBS_SCALE_CMD,
+            OBS_SCALE_DOF_VEL,
+        )
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=7)
+        cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            spatial_broadphase=False,
+            seed=1,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            env.ssr_commands.set_fixed_command(0.5, 0.0)
+            obs, _ = env.reset()
+            # Standing pose must have zero-centered proprio q and raw physical AMP q
+            q_def = torch.tensor(DEFAULT_JOINT_POS, dtype=torch.float32, device=device)
+            self.assertTrue(torch.allclose(obs["proprio"][0, 9:30], torch.zeros_like(q_def), atol=1e-5))
+            self.assertTrue(torch.allclose(obs["amp_frame"][0, 9:30], q_def, atol=1e-5))
+            # Command scaled by OBS_SCALE_CMD in proprio
+            self.assertAlmostEqual(
+                float(obs["proprio"][0, 6].item()), 0.5 * OBS_SCALE_CMD[0], places=4
+            )
+
+            # 10 zero-action standing steps must trigger ZERO dof_pos_limits penalty
+            zero_act = torch.zeros(4, NUM_ACTIONS, device=device)
+            for _ in range(10):
+                obs, _, _, extras = env.step(zero_act)
+            self.assertEqual(float(extras["reward_terms"]["dof_pos_limits"]), 0.0)
+            # Verify dq scaling in proprio vs unscaled dq in amp_frame
+            self.assertTrue(
+                torch.allclose(
+                    obs["proprio"][:, 30:51],
+                    obs["amp_frame"][:, 30:51] * OBS_SCALE_DOF_VEL,
+                    atol=1e-5,
+                )
+            )
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,7 +384,8 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
                         bx1 = bx0 + dx
                         by0 = ty0 + iy * dy
                         by1 = by0 + dy
-                        z_top = float(rng.uniform(-max_h, max_h))
+                        # Table 3: Discrete obstacle height in [0.05, 0.20] m (peak-to-peak <= max_h)
+                        z_top = float(rng.uniform(-0.5 * max_h, 0.5 * max_h))
                         z_bot = min(floor, z_top - 0.25)
                         _add_box_geom(
                             terrain_body, bx0, bx1, by0, by1, z_bot, z_top, rgba, cfg.friction

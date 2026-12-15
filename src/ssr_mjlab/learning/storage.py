@@ -260,10 +260,17 @@ class RolloutStorage:
                 dist.all_reduce(local_var_sum, op=dist.ReduceOp.SUM)
                 denom = (total_cnt - 1.0).clamp(min=1.0)
                 std = torch.sqrt(local_var_sum / denom).to(x.dtype)
+                if float(std.item()) < 1e-5:
+                    return torch.zeros_like(x)
                 return (x - mean) / (std + 1e-8)
-            return (x - x.mean()) / (x.std() + 1e-8)
+            std = x.std()
+            if float(std.item()) < 1e-5:
+                return torch.zeros_like(x)
+            return (x - x.mean()) / (std + 1e-8)
 
-        combined = w_l * _norm(adv_l) + w_f * _norm(adv_f)
+        combined = w_l * _norm(adv_l)
+        if w_f > 0.0:
+            combined = combined + w_f * _norm(adv_f)
         if w_s > 0.0:
             combined = combined + w_s * _norm(adv_s)
         self.advantages.copy_(combined)

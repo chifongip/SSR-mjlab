@@ -5,7 +5,26 @@ from __future__ import annotations
 import torch
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
-from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
+from ssr_mjlab.robots.x2_ultra.config import (
+    NUM_ACTIONS,
+    OBS_SCALE_ANG_VEL,
+    OBS_SCALE_CMD,
+    OBS_SCALE_DOF_POS,
+    OBS_SCALE_DOF_VEL,
+    OBS_SCALE_PREV_ACTION,
+)
+
+
+_CMD_SCALE_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _cmd_scale_tensor(ref: torch.Tensor) -> torch.Tensor:
+    key = (ref.device, ref.dtype)
+    cached = _CMD_SCALE_CACHE.get(key)
+    if cached is None:
+        cached = torch.tensor(OBS_SCALE_CMD, device=ref.device, dtype=ref.dtype)
+        _CMD_SCALE_CACHE[key] = cached
+    return cached
 
 
 def _world_points_in_base_frame(
@@ -27,17 +46,17 @@ def _world_vels_in_base_frame(
 
 
 def compute_proprio(env) -> torch.Tensor:
-    """Compute current proprioception o^p_t of shape [N, 72]."""
+    """Compute scaled, centered current proprioception o^p_t of shape [N, 72]."""
     robot = env.scene["robot"]
     joint_ctrl = env.action_manager.get_term("joint_control")
     jids = joint_ctrl.joint_ids
 
-    omega_b = robot.data.root_link_ang_vel_b  # [N, 3]
+    omega_b = robot.data.root_link_ang_vel_b * OBS_SCALE_ANG_VEL  # [N, 3]
     g_b = robot.data.projected_gravity_b  # [N, 3]
-    cmd = env.ssr_commands.commands  # [N, 3]
-    q = robot.data.joint_pos[:, jids]  # [N, 21]
-    dq = robot.data.joint_vel[:, jids]  # [N, 21]
-    prev_act = joint_ctrl.raw_action  # [N, 21]
+    cmd = env.ssr_commands.commands * _cmd_scale_tensor(omega_b)  # [N, 3]
+    q = (robot.data.joint_pos[:, jids] - joint_ctrl.standing_pos) * OBS_SCALE_DOF_POS  # [N, 21]
+    dq = robot.data.joint_vel[:, jids] * OBS_SCALE_DOF_VEL  # [N, 21]
+    prev_act = joint_ctrl.raw_action * OBS_SCALE_PREV_ACTION  # [N, 21]
     return torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1)
 
 
@@ -70,14 +89,18 @@ def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
 
 
 def compute_amp_frame(env, proprio: torch.Tensor, privileged: torch.Tensor) -> torch.Tensor:
-    """Extract 63-dim AMP observation s^amp_t = [g_t, v_t, omega_t, q, dq, p^h, p^f]."""
-    omega_b = proprio[:, 0:3]
-    g_b = proprio[:, 3:6]
-    q_dq = proprio[:, 9 : 9 + 2 * NUM_ACTIONS]  # [N, 42]
+    """Extract 63-dim unscaled physical AMP observation s^amp_t = [g_t, v_t, omega_t, q, dq, p^h, p^f]."""
+    del proprio  # AMP uses raw physical quantities matching human motion-capture datasets
+    robot = env.scene["robot"]
+    jids = env.action_manager.get_term("joint_control").joint_ids
+    g_b = robot.data.projected_gravity_b  # [N, 3]
+    omega_b = robot.data.root_link_ang_vel_b  # [N, 3]
+    q = robot.data.joint_pos[:, jids]  # [N, 21]
+    dq = robot.data.joint_vel[:, jids]  # [N, 21]
     v_b = privileged[:, 72:75]
     p_h_b = privileged[:, 83:89]
     p_f_b = privileged[:, 89:95]
-    return torch.cat([g_b, v_b, omega_b, q_dq, p_h_b, p_f_b], dim=-1)
+    return torch.cat([g_b, v_b, omega_b, q, dq, p_h_b, p_f_b], dim=-1)
 
 
 class RollingFrameHistory:

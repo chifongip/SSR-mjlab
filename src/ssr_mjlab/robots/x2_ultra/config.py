@@ -147,7 +147,14 @@ STEP_DT: float = PHYSICS_DT * CONTROL_DECIMATION  # 0.02 s
 ACTION_CLIP: float = 100.0
 JOINT_ARMATURE: float = 0.03
 JOINT_FRICTIONLOSS: float = 0.3
-JOINT_SOFT_LIMIT_FACTOR: float = 0.9
+JOINT_SOFT_LIMIT_FACTOR: float = 0.98
+
+# Standard proprioception observation scaling (C2-equivariant, legged_gym / DreamWaQ convention)
+OBS_SCALE_ANG_VEL: float = 0.25
+OBS_SCALE_CMD: tuple[float, float, float] = (2.0, 2.0, 0.25)
+OBS_SCALE_DOF_POS: float = 1.0
+OBS_SCALE_DOF_VEL: float = 0.05
+OBS_SCALE_PREV_ACTION: float = 1.0
 
 # Canonical right-first limb/site identifiers
 FOOT_BODY_NAMES: tuple[str, str] = ("right_ankle_roll_link", "left_ankle_roll_link")

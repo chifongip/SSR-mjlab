@@ -36,6 +36,10 @@ _LOSS_KEY_MAP: dict[str, str] = {
     "loss_entropy": "entropy",
     "kl_mean": "kl_mean",
     "loss_encoder": "encoder",
+    "loss_enc_hb": "enc_hb",
+    "loss_enc_hf": "enc_hf",
+    "loss_enc_np": "enc_np",
+    "loss_enc_kl": "enc_kl",
     "loss_velocity": "velocity",
     "loss_foothold_nll": "foothold_nll",
     "loss_amp": "amp",
@@ -82,12 +86,12 @@ def _to_yaml_safe(obj: Any, _depth: int = 0) -> Any:
     """Recursively convert configs/dataclasses into plain YAML-serializable primitives."""
     if _depth > 8:
         return repr(obj)
+    if isinstance(obj, Enum):
+        return _to_yaml_safe(obj.value, _depth + 1)
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
     if isinstance(obj, Path):
         return str(obj)
-    if isinstance(obj, Enum):
-        return obj.value
     if isinstance(obj, torch.Tensor):
         if obj.numel() == 1:
             return obj.item()
@@ -111,11 +115,11 @@ def _to_yaml_safe(obj: Any, _depth: int = 0) -> Any:
 
 
 def _dump_yaml(path: Path, data: Any) -> None:
-    """Write a YAML-safe snapshot of ``data`` to ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write a YAML-safe snapshot of ``data`` to ``path`` without leaving empty files on error."""
     safe_data = _to_yaml_safe(data)
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(safe_data, f, sort_keys=False)
+    text = yaml.safe_dump(safe_data, sort_keys=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
 class SsrLogger:
@@ -213,6 +217,8 @@ class SsrLogger:
         rewards: dict[str, torch.Tensor],
         dones: torch.Tensor,
         extras: dict[str, Any],
+        *,
+        foothold_active: bool = True,
     ) -> None:
         """Accumulate per-step rewards, episode lengths, reward terms, and termination reasons."""
         ddp_active = self._is_ddp_active()
@@ -222,8 +228,9 @@ class SsrLogger:
         r_l = rewards["locomotion"]
         r_f = rewards["foothold"]
         r_s = rewards["style"]
+        w_f = self.cfg.w_foothold if foothold_active else 0.0
         w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
-        total_r = self.cfg.w_locomotion * r_l + self.cfg.w_foothold * r_f + w_s * r_s
+        total_r = self.cfg.w_locomotion * r_l + w_f * r_f + w_s * r_s
 
         self.cur_reward_l_sum += r_l
         self.cur_reward_f_sum += r_f

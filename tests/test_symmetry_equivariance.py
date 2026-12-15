@@ -166,6 +166,41 @@ class TestSymmetryAndEquivariance(unittest.TestCase):
         )
         self.assertAlmostEqual(stats["loss_kl"], 8.0, delta=1e-4)
 
+    def test_vae_elbo_avoids_posterior_collapse_and_reduces_np_loss(self) -> None:
+        torch.manual_seed(42)
+        enc = EquivariantEncoder(proprio_history_len=5)
+        opt = torch.optim.Adam(enc.parameters(), lr=2e-3)
+        # Structured synthetic dataset where next state depends deterministically on history
+        b = 32
+        base_feat = torch.randn(b, 1, 72)
+        op_hist = base_feat.expand(b, 5, 72).clone()
+        img = torch.zeros(b, 1, 36, 36)
+        target_hb = torch.zeros(b, 180)
+        target_hf = torch.zeros(b, 100)
+        target_np = (0.8 * base_feat.squeeze(1)).clone()
+
+        first_np = None
+        last_np = None
+        for _ in range(80):
+            z, _, mu_p, logvar_p = enc.encode_step(op_hist, img, sample_vae=True)
+            loss, stats = enc.compute_prediction_loss(
+                z, mu_p, logvar_p, target_hb, target_hf, target_np
+            )
+            if first_np is None:
+                first_np = stats["loss_next_proprio"]
+            last_np = stats["loss_next_proprio"]
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+        assert first_np is not None and last_np is not None
+        self.assertLess(last_np, first_np * 0.5)
+        with torch.no_grad():
+            _, _, mu_p_eval, logvar_p_eval = enc.encode_step(op_hist, img, sample_vae=False)
+        # Posterior must carry meaningful signal (not collapsed to mu~0, std~1)
+        self.assertGreater(float(mu_p_eval.pow(2).mean().sqrt().item()), 0.1)
+        self.assertLess(float(torch.exp(0.5 * logvar_p_eval).mean().item()), 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,10 +57,14 @@ class SsrPPO:
         )
         self.amp_dataset = amp_dataset
 
-        # Table 9: four separate Adam optimizers initialized at lr = 5e-4
+        # Table 9: four separate Adam optimizers initialized at lr = 5e-4.
+        # Keep actor (group 0) and critics (group 1) in separate param groups so adaptive KL
+        # only modulates actor lr without starving critic value convergence.
         self.opt_ppo = torch.optim.Adam(
-            list(self.actor.parameters()) + list(self.critics.parameters()),
-            lr=cfg.learning_rate,
+            [
+                {"params": list(self.actor.parameters()), "lr": cfg.learning_rate},
+                {"params": list(self.critics.parameters()), "lr": cfg.learning_rate},
+            ]
         )
         self.opt_encoder_est = torch.optim.Adam(
             list(self.encoder.parameters()) + list(self.estimator.parameters()),
@@ -88,8 +92,7 @@ class SsrPPO:
             self.ppo_lr = max(self.cfg.min_lr, self.ppo_lr / 1.5)
         elif 0.0 < kl_mean < desired * 0.5:
             self.ppo_lr = min(self.cfg.max_lr, self.ppo_lr * 1.5)
-        for pg in self.opt_ppo.param_groups:
-            pg["lr"] = self.ppo_lr
+        self.opt_ppo.param_groups[0]["lr"] = self.ppo_lr
 
     def update(self, storage: RolloutStorage) -> dict[str, float]:
         cfg = self.cfg
@@ -99,6 +102,10 @@ class SsrPPO:
             "loss_entropy": 0.0,
             "kl_mean": 0.0,
             "loss_encoder": 0.0,
+            "loss_enc_hb": 0.0,
+            "loss_enc_hf": 0.0,
+            "loss_enc_np": 0.0,
+            "loss_enc_kl": 0.0,
             "loss_velocity": 0.0,
             "loss_foothold_nll": 0.0,
         }
@@ -161,10 +168,8 @@ class SsrPPO:
             total_ppo.backward()
             all_reduce_grads(self.actor, self.dist_ctx)
             all_reduce_grads(self.critics, self.dist_ctx)
-            torch.nn.utils.clip_grad_norm_(
-                list(self.actor.parameters()) + list(self.critics.parameters()),
-                cfg.max_grad_norm,
-            )
+            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(self.critics.parameters(), cfg.max_grad_norm)
             self.opt_ppo.step()
 
             metrics["loss_surrogate"] += float(loss_surr.item())
@@ -190,7 +195,7 @@ class SsrPPO:
             target_hb = priv_seq[..., 95:275]
             target_hf = priv_seq[..., 275:375]
             target_next_p = sbatch["next_proprio"]
-            loss_enc, _ = self.encoder.compute_prediction_loss(
+            loss_enc, enc_stats = self.encoder.compute_prediction_loss(
                 z_seq,
                 mu_p,
                 logvar_p,
@@ -223,11 +228,22 @@ class SsrPPO:
             self.opt_encoder_est.step()
 
             metrics["loss_encoder"] += float(loss_enc.item())
+            metrics["loss_enc_hb"] += enc_stats["loss_hb"]
+            metrics["loss_enc_hf"] += enc_stats["loss_hf"]
+            metrics["loss_enc_np"] += enc_stats["loss_next_proprio"]
+            metrics["loss_enc_kl"] += enc_stats["loss_kl"]
             metrics["loss_velocity"] += float(loss_vel.item())
             enc_updates += 1
 
-        metrics["loss_encoder"] /= max(enc_updates, 1)
-        metrics["loss_velocity"] /= max(enc_updates, 1)
+        for k in (
+            "loss_encoder",
+            "loss_enc_hb",
+            "loss_enc_hf",
+            "loss_enc_np",
+            "loss_enc_kl",
+            "loss_velocity",
+        ):
+            metrics[k] /= max(enc_updates, 1)
 
         # 3. Foothold Imagination Model update (always trained, even before global level > 2)
         fi_updates = 0

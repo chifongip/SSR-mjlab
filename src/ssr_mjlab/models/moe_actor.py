@@ -12,15 +12,28 @@ from torch.distributions import Normal
 from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
 
 
+def _init_mlp(seq: nn.Sequential, *, out_gain: float = 0.01) -> nn.Sequential:
+    """Orthogonal initialization with small output gain to prevent Iter-1 KL spikes."""
+    linears = [m for m in seq if isinstance(m, nn.Linear)]
+    for idx, lin in enumerate(linears):
+        gain = out_gain if idx == len(linears) - 1 else math.sqrt(2.0)
+        nn.init.orthogonal_(lin.weight, gain=gain)
+        nn.init.zeros_(lin.bias)
+    return seq
+
+
 def _make_expert(in_dim: int, out_dim: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Linear(in_dim, 1024),
-        nn.ELU(),
-        nn.Linear(1024, 512),
-        nn.ELU(),
-        nn.Linear(512, 128),
-        nn.ELU(),
-        nn.Linear(128, out_dim),
+    return _init_mlp(
+        nn.Sequential(
+            nn.Linear(in_dim, 1024),
+            nn.ELU(),
+            nn.Linear(1024, 512),
+            nn.ELU(),
+            nn.Linear(512, 128),
+            nn.ELU(),
+            nn.Linear(128, out_dim),
+        ),
+        out_gain=0.01,
     )
 
 
@@ -44,10 +57,13 @@ class MoEActor(nn.Module):
         self.experts = nn.ModuleList(
             [_make_expert(obs_dim, action_dim) for _ in range(num_experts)]
         )
-        self.gate = nn.Sequential(
-            nn.Linear(obs_dim, 128),
-            nn.ELU(),
-            nn.Linear(128, num_experts),
+        self.gate = _init_mlp(
+            nn.Sequential(
+                nn.Linear(obs_dim, 128),
+                nn.ELU(),
+                nn.Linear(128, num_experts),
+            ),
+            out_gain=0.01,
         )
         init_delta = max(float(init_std) - float(min_std), 1e-4)
         init_raw = math.log(math.expm1(init_delta))

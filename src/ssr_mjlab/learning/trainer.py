@@ -115,12 +115,20 @@ class SsrTrainer:
                         priv = obs["privileged"]
                         v_l, v_f, v_s = self.ppo.critics(priv)
                         mu_b, sigma = self.ppo.foothold(priv, actions)
+                        robot = self.env.scene["robot"]
+                        root_pos_t = robot.data.root_link_pos_w.clone()
+                        root_quat_t = robot.data.root_link_quat_w.clone()
 
                     next_obs, rewards, dones, extras = self.env.step(
                         actions, imagined_mu_b=mu_b, imagined_sigma=sigma
                     )
                     next_proprio = extras["final_obs"]["proprio"]
-                    self.logger.process_env_step(rewards, dones, extras)
+                    self.logger.process_env_step(
+                        rewards,
+                        dones,
+                        extras,
+                        foothold_active=self.env.ssr_curriculum.foothold_active,
+                    )
 
                     boot_mask = extras["time_outs"]
                     bv_l = v_l.clone()
@@ -157,8 +165,8 @@ class SsrTrainer:
                         rewards_s=rewards["style"],
                         dones=dones,
                         time_outs=extras["time_outs"],
-                        root_pos_w=extras["pre_reset_root_pos_w"],
-                        root_quat_w=extras["pre_reset_root_quat_w"],
+                        root_pos_w=root_pos_t,
+                        root_quat_w=root_quat_t,
                         foot_sole_pos_w=extras["pre_reset_foot_sole_pos_w"],
                         foot_contacts=extras["pre_reset_foot_contact"],
                         amp_obs=extras["final_obs"]["amp_obs"],
@@ -180,6 +188,7 @@ class SsrTrainer:
                 )
 
                 self.storage.compute_future_foothold_targets()
+                w_f = self.cfg.w_foothold if foothold_active else 0.0
                 w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
                 self.storage.compute_returns_and_advantages(
                     last_v_l,
@@ -188,7 +197,7 @@ class SsrTrainer:
                     gamma=self.cfg.gamma,
                     gae_lambda=self.cfg.gae_lambda,
                     w_l=self.cfg.w_locomotion,
-                    w_f=self.cfg.w_foothold,
+                    w_f=w_f,
                     w_s=w_s,
                 )
                 t_learn_start = time.perf_counter()
@@ -391,8 +400,7 @@ class SsrTrainer:
         self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
         self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])
         self.ppo.ppo_lr = float(ckpt.get("ppo_lr", self.cfg.learning_rate))
-        for pg in self.ppo.opt_ppo.param_groups:
-            pg["lr"] = self.ppo.ppo_lr
+        self.ppo.opt_ppo.param_groups[0]["lr"] = self.ppo.ppo_lr
         if self.ppo.amp is not None and "amp" in ckpt:
             self.ppo.amp.load_state_dict(ckpt["amp"])
             if self.ppo.opt_amp is not None and "opt_amp" in ckpt:

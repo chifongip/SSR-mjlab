@@ -121,8 +121,10 @@ class SsrEnv(ManagerBasedRlEnv):
         # Negate to get ground reaction force on feet in world frame
         forces = -foot_sensor.data.force[:, self._foot_sensor_order, :]
         self.foot_contact_forces_w.copy_(forces)
-        # Normal / vertical reaction > 1.0 N marks stance contact
-        self.foot_contacts_binary.copy_(forces[:, :, 2] > 1.0)
+        # Normal / vertical reaction > threshold marks stance contact (suppresses micro-chatter)
+        self.foot_contacts_binary.copy_(
+            forces[:, :, 2] > self.cfg.foot_contact_force_threshold_n
+        )
 
     def _render_depth(self) -> torch.Tensor:
         if self.depth_camera is not None:

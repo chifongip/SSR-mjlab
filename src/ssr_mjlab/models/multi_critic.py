@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
 
 def _make_critic(in_dim: int) -> nn.Sequential:
-    return nn.Sequential(
+    net = nn.Sequential(
         nn.Linear(in_dim, 512),
         nn.ELU(),
         nn.Linear(512, 256),
@@ -16,6 +18,12 @@ def _make_critic(in_dim: int) -> nn.Sequential:
         nn.ELU(),
         nn.Linear(128, 1),
     )
+    linears = [m for m in net if isinstance(m, nn.Linear)]
+    for idx, lin in enumerate(linears):
+        gain = 1.0 if idx == len(linears) - 1 else math.sqrt(2.0)
+        nn.init.orthogonal_(lin.weight, gain=gain)
+        nn.init.zeros_(lin.bias)
+    return net
 
 
 class MultiCritic(nn.Module):

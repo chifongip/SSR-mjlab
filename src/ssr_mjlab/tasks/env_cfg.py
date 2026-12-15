@@ -38,6 +38,7 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     proprio_history_len: int = 5
     amp_history_len: int = 5
     contact_force_threshold_n: float = 1.0
+    foot_contact_force_threshold_n: float = 10.0
     max_roll_rad: float = 1.0
     max_pitch_rad: float = 1.2
     gap_drop_threshold_m: float = 0.15
