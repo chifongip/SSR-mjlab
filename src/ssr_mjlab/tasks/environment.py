@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
+from typing import TYPE_CHECKING
 
 import torch
 from mjlab.envs import ManagerBasedRlEnv
+
+if TYPE_CHECKING:
+    from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 from ssr_mjlab.robots.x2_ultra.config import (
     DEFAULT_JOINT_POS,
@@ -263,6 +267,10 @@ class SsrEnv(ManagerBasedRlEnv):
         if self._last_obs is None:
             return self._collect_obs(push_history=False)
         return self._last_obs
+
+    def update_visualizers(self, visualizer: DebugVisualizer) -> None:
+        super().update_visualizers(visualizer)
+        self.ssr_commands.debug_vis(visualizer, self.scene["robot"])
 
     def step(
         self,

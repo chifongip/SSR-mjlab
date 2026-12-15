@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
+from mjlab.utils.lab_api.math import matrix_from_quat
 
 from ssr_mjlab.terrains.config import TERRAIN_TYPE_TO_ID
+
+if TYPE_CHECKING:
+    from mjlab.entity import Entity
+    from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 _SLOPE_ID = TERRAIN_TYPE_TO_ID["slope"]
 _STAIRS_ID = TERRAIN_TYPE_TO_ID["stairs"]
@@ -37,12 +44,20 @@ class SsrCommandManager:
         resample_interval_s: float = 10.0,
         heading_gain: float = 1.0,
         zero_cmd_prob: float = 0.05,
+        debug_vis_enabled: bool = True,
+        viz_z_offset: float = 1.4,
+        viz_scale: float = 0.5,
+        viz_width: float = 0.015,
     ):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.resample_interval_s = resample_interval_s
         self.heading_gain = heading_gain
         self.zero_cmd_prob = zero_cmd_prob
+        self.debug_vis_enabled = debug_vis_enabled
+        self.viz_z_offset = viz_z_offset
+        self.viz_scale = viz_scale
+        self.viz_width = viz_width
 
         self.world_fwd_speed = torch.zeros(num_envs, device=self.device)
         self.target_heading = torch.zeros(num_envs, device=self.device)
@@ -157,3 +172,44 @@ class SsrCommandManager:
 
         self.commands.copy_(torch.where(omnidirectional_mask.unsqueeze(-1), self.omni_cmd, cmd_s1))
         return self.commands
+
+    def debug_vis(self, visualizer: DebugVisualizer, robot: Entity) -> None:
+        """Draw target command and actual base velocity arrows (matching MJLab/CReF convention)."""
+        if not self.debug_vis_enabled:
+            return
+        env_indices = visualizer.get_env_indices(self.num_envs)
+        if not env_indices:
+            return
+
+        cmds = self.commands.detach().cpu().numpy()
+        base_pos_ws = robot.data.root_link_pos_w.detach().cpu().numpy()
+        base_mat_ws = matrix_from_quat(robot.data.root_link_quat_w).detach().cpu().numpy()
+        lin_vel_bs = robot.data.root_link_lin_vel_b.detach().cpu().numpy()
+        ang_vel_bs = robot.data.root_link_ang_vel_b.detach().cpu().numpy()
+
+        scale = self.viz_scale
+        origin_b = np.array([0.0, 0.0, self.viz_z_offset], dtype=np.float64) * scale
+
+        for batch in env_indices:
+            base_pos_w = base_pos_ws[batch]
+            if np.linalg.norm(base_pos_w) < 1e-6:
+                continue
+
+            base_mat_w = base_mat_ws[batch]
+            cmd = cmds[batch]
+            lin_vel_b = lin_vel_bs[batch]
+            ang_vel_b = ang_vel_bs[batch]
+
+            origin_w = base_pos_w + base_mat_w @ origin_b
+            arrows = (
+                # Target linear velocity (blue) & target angular velocity (green)
+                (np.array([cmd[0], cmd[1], 0.0], dtype=np.float64), (0.2, 0.2, 0.6, 0.6)),
+                (np.array([0.0, 0.0, cmd[2]], dtype=np.float64), (0.2, 0.6, 0.2, 0.6)),
+                # Current linear velocity (cyan) & current angular velocity (light green)
+                (np.array([lin_vel_b[0], lin_vel_b[1], 0.0], dtype=np.float64), (0.0, 0.6, 1.0, 0.7)),
+                (np.array([0.0, 0.0, ang_vel_b[2]], dtype=np.float64), (0.0, 1.0, 0.4, 0.7)),
+            )
+            for vec_b, color in arrows:
+                end_w = origin_w + base_mat_w @ (vec_b * scale)
+                if np.linalg.norm(end_w - origin_w) >= 1e-6:
+                    visualizer.add_arrow(origin_w, end_w, color=color, width=self.viz_width)
