@@ -14,9 +14,7 @@ from ssr_mjlab.models.equivariant_layers import (
 )
 from ssr_mjlab.models.symmetry import reorganize_proprio_history, symmetric_concat
 
-# Predictable proprioceptive state dimensions in o^p_{t+1}: [omega(3), g(3), cmd(3), q(21), dq(21)].
-# Excludes the trailing 21-dim stochastic action a_t which is unknown when encoding o^p_{t-h+1:t}.
-PRED_PROPRIO_DIM: int = 51
+PROPRIO_DIM: int = 72
 
 
 def _mlp(in_dim: int, hidden_dims: tuple[int, ...], out_dim: int) -> nn.Sequential:
@@ -57,7 +55,7 @@ class EquivariantEncoder(nn.Module):
         # Training-only decoders (DreamWaQ [40] expanding ELU architecture)
         self.decoder_b = _mlp(16, (128, 256), 180)
         self.decoder_f = _mlp(16, (64, 128), 100)
-        self.decoder_p = _mlp(16, (64, 128), PRED_PROPRIO_DIM)
+        self.decoder_p = _mlp(16, (64, 128), PROPRIO_DIM)
 
     def encode_step(
         self,
@@ -126,7 +124,7 @@ class EquivariantEncoder(nn.Module):
         return z_seq, final_h, mu_p, logvar_p
 
     def decode(self, z_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Decode (pred_hb [...,180], pred_hf [...,100], pred_next_proprio_state [...,51])."""
+        """Decode (pred_hb [...,180], pred_hf [...,100], pred_next_proprio [...,72])."""
         z_f = z_hat[..., 0:16]
         z_b = z_hat[..., 16:32]
         z_p = z_hat[..., 32:48]
@@ -148,19 +146,18 @@ class EquivariantEncoder(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Exact Table 9 hybrid prediction + ELBO-normalized VAE KL losses."""
         pred_hb, pred_hf, pred_np = self.decode(z_hat)
-        target_state = target_next_proprio[..., :PRED_PROPRIO_DIM]
         loss_hb = F.mse_loss(pred_hb, target_hb)
         loss_hf = F.mse_loss(pred_hf, target_hf)
-        loss_np = F.mse_loss(pred_np, target_state)
+        loss_np = F.mse_loss(pred_np, target_next_proprio)
         loss_kl = -0.5 * torch.sum(
             1.0 + logvar_p - mu_p.pow(2) - logvar_p.exp(), dim=-1
         ).mean()
-        # Normalize KL by predicted state dimensionality to match F.mse_loss mean reduction (ELBO consistency)
+        # Normalize KL by proprioception dim (72) to match F.mse_loss mean reduction (ELBO consistency)
         total = (
             hb_coef * loss_hb
             + hf_coef * loss_hf
             + proprio_coef * loss_np
-            + kl_coef * (loss_kl / float(PRED_PROPRIO_DIM))
+            + kl_coef * (loss_kl / float(PROPRIO_DIM))
         )
         stats = {
             "loss_hb": float(loss_hb.item()),
