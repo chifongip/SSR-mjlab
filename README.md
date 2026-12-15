@@ -28,12 +28,15 @@ MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid 
 ## Training & Evaluation
 
 ```bash
-# Local smoke test (single GPU)
+# Local smoke test (single GPU; saves under runs/ssr_x2_ultra/<YYYY-MM-DD_HH-MM-SS>/)
 ./mjlab-env.sh run python scripts/train.py --num-envs 64 --max-iterations 50 --no-broadphase
 
 # Full training on 4x NVIDIA RTX 6000 Ada Pro (4096 total envs = 1024 envs/GPU)
 ./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
-  --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_4gpu
+  --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_4gpu --run-name main
+
+# Monitor TensorBoard across timestamped runs
+tensorboard --logdir runs/ssr_x2_4gpu
 
 # Export inference ONNX (EquivariantEncoder + VelocityEstimator + MoEActor)
 ./mjlab-env.sh run python scripts/export_onnx.py \

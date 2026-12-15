@@ -55,7 +55,10 @@ class SsrTrainCfg:
 
     # Checkpointing & logging
     log_dir: str = "runs/ssr_x2_ultra"
+    run_name: str = ""
     save_interval: int = 200
+    log_interval: int = 1
+    print_minimal: bool = False
     use_wandb: bool = False
     wandb_project: str = "ssr-mjlab"
     seed: int = 1

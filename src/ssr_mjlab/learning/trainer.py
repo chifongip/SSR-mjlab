@@ -14,6 +14,7 @@ from ssr_mjlab.learning.distributed import (
     all_reduce_mean,
     broadcast_module,
 )
+from ssr_mjlab.learning.logger import SsrLogger
 from ssr_mjlab.learning.ppo_ssr import SsrPPO
 from ssr_mjlab.learning.storage import RolloutStorage
 from ssr_mjlab.models.amp import MotionClipDataset
@@ -62,17 +63,20 @@ class SsrTrainer:
         )
 
         self.log_dir = Path(cfg.log_dir)
-        self.writer: SummaryWriter | None = None
-        self._wandb_run = None
+        self.logger = SsrLogger(
+            log_dir=self.log_dir,
+            cfg=cfg,
+            env_cfg=getattr(env, "cfg", None),
+            num_envs=env.num_envs,
+            dist_ctx=dist_ctx,
+            device=self.device,
+        )
         if dist_ctx.is_main:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-            self.writer = SummaryWriter(log_dir=str(self.log_dir))
-            if cfg.use_wandb:
-                import wandb
+            self.logger.init_logging_writer()
 
-                self._wandb_run = wandb.init(
-                    project=cfg.wandb_project, config=vars(cfg)
-                )
+    @property
+    def writer(self) -> SummaryWriter | None:
+        return self.logger.writer
 
     def _build_actor_obs(
         self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = True
@@ -94,129 +98,160 @@ class SsrTrainer:
         history: list[dict[str, float]] = []
 
         start_iter = self.iteration
-        for it in range(start_iter, start_iter + target_iters):
-            t0 = time.perf_counter()
-            self.storage.clear(gru_h)
+        total_iter = start_iter + target_iters
+        try:
+            for it in range(start_iter, total_iter):
+                t_collect_start = time.perf_counter()
+                self.storage.clear(gru_h)
 
-            for _ in range(self.cfg.num_steps_per_iter):
-                with torch.no_grad():
-                    actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=True)
-                    actions, log_probs, means = self.ppo.actor.act(actor_obs)
-                    stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
-                    priv = obs["privileged"]
-                    v_l, v_f, v_s = self.ppo.critics(priv)
-                    mu_b, sigma = self.ppo.foothold(priv, actions)
-
-                next_obs, rewards, dones, extras = self.env.step(
-                    actions, imagined_mu_b=mu_b, imagined_sigma=sigma
-                )
-                next_proprio = extras["final_obs"]["proprio"]
-
-                boot_mask = extras["time_outs"]
-                bv_l = v_l.clone()
-                bv_f = v_f.clone()
-                bv_s = v_s.clone()
-                if boot_mask.any():
+                for _ in range(self.cfg.num_steps_per_iter):
                     with torch.no_grad():
-                        tb_l, tb_f, tb_s = self.ppo.critics(
-                            extras["final_obs"]["privileged"][boot_mask]
-                        )
-                    bv_l[boot_mask] = tb_l
-                    bv_f[boot_mask] = tb_f
-                    bv_s[boot_mask] = tb_s
+                        actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=True)
+                        actions, log_probs, means = self.ppo.actor.act(actor_obs)
+                        stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
+                        priv = obs["privileged"]
+                        v_l, v_f, v_s = self.ppo.critics(priv)
+                        mu_b, sigma = self.ppo.foothold(priv, actions)
 
-                self.storage.add(
-                    proprio=obs["proprio"],
-                    next_proprio=next_proprio,
-                    proprio_history=obs["proprio_history"],
-                    depth=obs["depth"],
-                    privileged=priv,
-                    actor_obs=actor_obs,
-                    actions=actions,
-                    old_log_probs=log_probs,
-                    old_means=means,
-                    old_stds=stds,
-                    values_l=v_l,
-                    values_f=v_f,
-                    values_s=v_s,
-                    boot_values_l=bv_l,
-                    boot_values_f=bv_f,
-                    boot_values_s=bv_s,
-                    rewards_l=rewards["locomotion"],
-                    rewards_f=rewards["foothold"],
-                    rewards_s=rewards["style"],
-                    dones=dones,
-                    time_outs=extras["time_outs"],
-                    root_pos_w=extras["pre_reset_root_pos_w"],
-                    root_quat_w=extras["pre_reset_root_quat_w"],
-                    foot_sole_pos_w=extras["pre_reset_foot_sole_pos_w"],
-                    foot_contacts=extras["pre_reset_foot_contact"],
-                    amp_obs=extras["final_obs"]["amp_obs"],
-                    terrain_types=extras["final_obs"]["terrain_type"],
+                    next_obs, rewards, dones, extras = self.env.step(
+                        actions, imagined_mu_b=mu_b, imagined_sigma=sigma
+                    )
+                    next_proprio = extras["final_obs"]["proprio"]
+                    self.logger.process_env_step(rewards, dones, extras)
+
+                    boot_mask = extras["time_outs"]
+                    bv_l = v_l.clone()
+                    bv_f = v_f.clone()
+                    bv_s = v_s.clone()
+                    if boot_mask.any():
+                        with torch.no_grad():
+                            tb_l, tb_f, tb_s = self.ppo.critics(
+                                extras["final_obs"]["privileged"][boot_mask]
+                            )
+                        bv_l[boot_mask] = tb_l
+                        bv_f[boot_mask] = tb_f
+                        bv_s[boot_mask] = tb_s
+
+                    self.storage.add(
+                        proprio=obs["proprio"],
+                        next_proprio=next_proprio,
+                        proprio_history=obs["proprio_history"],
+                        depth=obs["depth"],
+                        privileged=priv,
+                        actor_obs=actor_obs,
+                        actions=actions,
+                        old_log_probs=log_probs,
+                        old_means=means,
+                        old_stds=stds,
+                        values_l=v_l,
+                        values_f=v_f,
+                        values_s=v_s,
+                        boot_values_l=bv_l,
+                        boot_values_f=bv_f,
+                        boot_values_s=bv_s,
+                        rewards_l=rewards["locomotion"],
+                        rewards_f=rewards["foothold"],
+                        rewards_s=rewards["style"],
+                        dones=dones,
+                        time_outs=extras["time_outs"],
+                        root_pos_w=extras["pre_reset_root_pos_w"],
+                        root_quat_w=extras["pre_reset_root_quat_w"],
+                        foot_sole_pos_w=extras["pre_reset_foot_sole_pos_w"],
+                        foot_contacts=extras["pre_reset_foot_contact"],
+                        amp_obs=extras["final_obs"]["amp_obs"],
+                        terrain_types=extras["final_obs"]["terrain_type"],
+                    )
+
+                    gru_h = torch.where(dones.unsqueeze(-1), torch.zeros_like(next_h), next_h)
+                    obs = next_obs
+
+                with torch.no_grad():
+                    last_v_l, last_v_f, last_v_s = self.ppo.critics(obs["privileged"])
+
+                # Cross-rank Foothold activation check: permanently enabled once global mean level > 2
+                global_mean_level = all_reduce_mean(
+                    self.env.ssr_curriculum.mean_terrain_level, self.dist_ctx
+                )
+                foothold_active = self.env.ssr_curriculum.update_foothold_gate(
+                    global_mean_level
                 )
 
-                gru_h = torch.where(dones.unsqueeze(-1), torch.zeros_like(next_h), next_h)
-                obs = next_obs
+                self.storage.compute_future_foothold_targets()
+                w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
+                self.storage.compute_returns_and_advantages(
+                    last_v_l,
+                    last_v_f,
+                    last_v_s,
+                    gamma=self.cfg.gamma,
+                    gae_lambda=self.cfg.gae_lambda,
+                    w_l=self.cfg.w_locomotion,
+                    w_f=self.cfg.w_foothold,
+                    w_s=w_s,
+                )
+                t_learn_start = time.perf_counter()
+                collect_time = t_learn_start - t_collect_start
 
-            with torch.no_grad():
-                last_v_l, last_v_f, last_v_s = self.ppo.critics(obs["privileged"])
+                loss_dict = self.ppo.update(self.storage)
+                learn_time = time.perf_counter() - t_learn_start
+                elapsed = collect_time + learn_time
+                steps_total = (
+                    self.cfg.num_steps_per_iter
+                    * self.env.num_envs
+                    * self.dist_ctx.world_size
+                )
 
-            # Cross-rank Foothold activation check: permanently enabled once global mean level > 2
-            global_mean_level = all_reduce_mean(
-                self.env.ssr_curriculum.mean_terrain_level, self.dist_ctx
-            )
-            foothold_active = self.env.ssr_curriculum.update_foothold_gate(
-                global_mean_level
-            )
+                mean_r_l = all_reduce_mean(
+                    float(self.storage.rewards_l.mean().item()), self.dist_ctx
+                )
+                mean_r_f = all_reduce_mean(
+                    float(self.storage.rewards_f.mean().item()), self.dist_ctx
+                )
+                mean_r_s = all_reduce_mean(
+                    float(self.storage.rewards_s.mean().item()), self.dist_ctx
+                )
 
-            self.storage.compute_future_foothold_targets()
-            w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
-            self.storage.compute_returns_and_advantages(
-                last_v_l,
-                last_v_f,
-                last_v_s,
-                gamma=self.cfg.gamma,
-                gae_lambda=self.cfg.gae_lambda,
-                w_l=self.cfg.w_locomotion,
-                w_f=self.cfg.w_foothold,
-                w_s=w_s,
-            )
+                metrics = dict(loss_dict)
+                metrics["mean_reward_l"] = mean_r_l
+                metrics["mean_reward_f"] = mean_r_f
+                metrics["mean_reward_s"] = mean_r_s
+                metrics["global_mean_terrain_level"] = global_mean_level
+                metrics["foothold_active"] = float(foothold_active)
+                metrics["collect_time"] = float(collect_time)
+                metrics["learn_time"] = float(learn_time)
+                metrics["fps"] = float(steps_total / max(elapsed, 1e-6))
 
-            metrics = self.ppo.update(self.storage)
-            elapsed = time.perf_counter() - t0
-            steps_total = (
-                self.cfg.num_steps_per_iter
-                * self.env.num_envs
-                * self.dist_ctx.world_size
-            )
-            metrics["mean_reward_l"] = all_reduce_mean(
-                float(self.storage.rewards_l.mean().item()), self.dist_ctx
-            )
-            metrics["mean_reward_f"] = all_reduce_mean(
-                float(self.storage.rewards_f.mean().item()), self.dist_ctx
-            )
-            metrics["mean_reward_s"] = all_reduce_mean(
-                float(self.storage.rewards_s.mean().item()), self.dist_ctx
-            )
-            metrics["global_mean_terrain_level"] = global_mean_level
-            metrics["foothold_active"] = float(foothold_active)
-            metrics["fps"] = float(steps_total / max(elapsed, 1e-6))
+                self.iteration = it + 1
+                history.append(metrics)
 
-            self.iteration = it + 1
-            history.append(metrics)
+                curriculum_stats = self.env.ssr_curriculum.get_curriculum_stats(
+                    global_mean_level=global_mean_level
+                )
+                self.logger.log(
+                    it=self.iteration,
+                    start_it=start_iter,
+                    total_it=total_iter,
+                    collect_time=collect_time,
+                    learn_time=learn_time,
+                    loss_dict=loss_dict,
+                    learning_rate=self.ppo.ppo_lr,
+                    action_std=self.ppo.actor.get_std(),
+                    step_rewards={
+                        "locomotion": mean_r_l,
+                        "foothold": mean_r_f,
+                        "style": mean_r_s,
+                    },
+                    curriculum_stats=curriculum_stats,
+                )
 
-            if self.writer is not None:
-                for k, v in metrics.items():
-                    self.writer.add_scalar(f"ssr/{k}", v, self.iteration)
-            if self._wandb_run is not None:
-                self._wandb_run.log(metrics, step=self.iteration)
-
-            if self.dist_ctx.is_main and (
-                self.iteration % self.cfg.save_interval == 0
-                or self.iteration == start_iter + target_iters
-            ):
-                ckpt_path = self.log_dir / f"model_{self.iteration:06d}.pt"
-                self.save_checkpoint(ckpt_path)
+                if self.dist_ctx.is_main and (
+                    self.iteration % self.cfg.save_interval == 0
+                    or self.iteration == total_iter
+                ):
+                    ckpt_path = self.log_dir / f"model_{self.iteration:06d}.pt"
+                    self.save_checkpoint(ckpt_path)
+        except BaseException:
+            self.logger.abort()
+            raise
 
         return history
 
@@ -284,7 +319,4 @@ class SsrTrainer:
             broadcast_module(self.ppo.amp, self.dist_ctx)
 
     def close(self) -> None:
-        if self.writer is not None:
-            self.writer.close()
-        if self._wandb_run is not None:
-            self._wandb_run.finish()
+        self.logger.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from ssr_mjlab.terrains.config import TERRAIN_TYPES
 from ssr_mjlab.terrains.heights import TerrainHeightField
 
 
@@ -64,6 +65,33 @@ class SsrCurriculum:
     @property
     def mean_terrain_level(self) -> float:
         return float(self.terrain_levels.float().mean().item())
+
+    def get_curriculum_stats(
+        self, global_mean_level: float | None = None
+    ) -> dict[str, float]:
+        """Return structured curriculum statistics matching CReF-mjlab / MJLab logging."""
+        levels = self.terrain_levels.float()
+        max_level_idx = self.num_rows - 1
+        stats: dict[str, float] = {
+            "terrain_levels/mean": (
+                float(global_mean_level)
+                if global_mean_level is not None
+                else float(levels.mean().item())
+            ),
+            "terrain_levels/max": float(levels.max().item()),
+            "terrain_levels/max_level_frac": float(
+                ((self.terrain_levels >= max_level_idx) | self.cleared_max_level)
+                .float()
+                .mean()
+                .item()
+            ),
+            "foothold_active": float(self.foothold_active),
+        }
+        for tid, name in enumerate(TERRAIN_TYPES):
+            mask = self.terrain_types == tid
+            if mask.any():
+                stats[f"terrain_levels/{name}"] = float(levels[mask].mean().item())
+        return stats
 
     def update_foothold_gate(self, global_mean_level: float) -> bool:
         """Permanently activate imagined foothold guidance once global_mean_level > 2."""

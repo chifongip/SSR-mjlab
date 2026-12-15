@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from ssr_mjlab.learning import SsrTrainCfg, SsrTrainer
+from ssr_mjlab.learning import SsrTrainCfg, SsrTrainer, resolve_run_log_dir
 from ssr_mjlab.learning.distributed import cleanup_distributed, init_distributed
 from ssr_mjlab.models.amp import MotionClipDataset, make_synthetic_amp_dataset
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
@@ -32,8 +32,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--use-amp", type=_str_to_bool, default=False, help="Enable 5-terrain AMP (default: false).")
     parser.add_argument("--amp-dataset-dir", type=Path, default=None, help="Directory with <terrain>/*.npz motion clips.")
     parser.add_argument("--synthetic-amp", action="store_true", help="Use synthetic AMP clips for testing.")
-    parser.add_argument("--log-dir", type=Path, default=Path("runs/ssr_x2_ultra"))
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path("runs/ssr_x2_ultra"),
+        help="Base experiment directory; a timestamped subdirectory (YYYY-MM-DD_HH-MM-SS[_<run_name>]) is created inside.",
+    )
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default="",
+        help="Optional suffix appended to the timestamped run directory.",
+    )
     parser.add_argument("--save-interval", type=int, default=200)
+    parser.add_argument(
+        "--log-interval",
+        type=int,
+        default=1,
+        help="Console logging interval in iterations (TensorBoard logs every iteration).",
+    )
+    parser.add_argument(
+        "--print-minimal",
+        action="store_true",
+        help="Omit per-term reward and termination lines from console output (still written to TensorBoard).",
+    )
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint path to resume training.")
     parser.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging on rank 0.")
     parser.add_argument("--seed", type=int, default=1)
@@ -86,14 +108,19 @@ def main() -> None:
                     "--use-amp true requires --amp-dataset-dir <path> or --synthetic-amp"
                 )
 
+        run_log_dir = resolve_run_log_dir(args.log_dir, args.run_name, dist_ctx)
+
         train_cfg = SsrTrainCfg(
             num_envs=envs_per_rank * dist_ctx.world_size,
             num_steps_per_iter=args.num_steps,
             max_iterations=args.max_iterations,
             use_amp=args.use_amp,
             amp_dataset_dir=str(args.amp_dataset_dir) if args.amp_dataset_dir else None,
-            log_dir=str(args.log_dir),
+            log_dir=str(run_log_dir),
+            run_name=args.run_name,
             save_interval=args.save_interval,
+            log_interval=args.log_interval,
+            print_minimal=args.print_minimal,
             use_wandb=args.wandb,
             seed=args.seed,
         )
@@ -104,8 +131,9 @@ def main() -> None:
 
         if dist_ctx.is_main:
             print(
+                f"[INFO] Logging experiment in directory: {run_log_dir}\n"
                 f"[train] world_size={dist_ctx.world_size}, envs_per_rank={envs_per_rank}, "
-                f"use_amp={args.use_amp}, device={dist_ctx.device}, log_dir={args.log_dir}"
+                f"use_amp={args.use_amp}, device={dist_ctx.device}"
             )
         target_iters = (
             max(0, args.max_iterations - trainer.iteration)
