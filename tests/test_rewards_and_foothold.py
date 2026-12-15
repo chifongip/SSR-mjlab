@@ -320,6 +320,87 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         finally:
             env.close()
 
+    def test_extreme_action_clipping_and_single_support_antichatter(self) -> None:
+        from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP, OBS_CLIP
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=9)
+        cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            spatial_broadphase=False,
+            seed=2,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            # 1. Extreme unclipped actions (+/-1e6) must stay bounded in proprio, privileged, and rewards
+            env.ssr_commands.set_fixed_command(0.8, 0.0)
+            env.reset()
+            huge_pos = torch.full((4, NUM_ACTIONS), 1e6, device=device)
+            huge_neg = torch.full((4, NUM_ACTIONS), -1e6, device=device)
+            for act in (huge_pos, huge_neg, huge_pos):
+                obs, rewards, _, extras = env.step(act)
+                self.assertTrue(torch.isfinite(obs["proprio"]).all())
+                self.assertTrue(torch.isfinite(obs["privileged"]).all())
+                self.assertLessEqual(float(obs["proprio"].abs().max().item()), OBS_CLIP + 1e-5)
+                self.assertLessEqual(float(obs["privileged"].abs().max().item()), OBS_CLIP + 1e-5)
+                # prev_action slice in proprio [51:72] must be clipped to ACTION_CLIP
+                self.assertLessEqual(
+                    float(obs["proprio"][:, 51:72].abs().max().item()), ACTION_CLIP + 1e-5
+                )
+                self.assertTrue(torch.isfinite(rewards["locomotion"]).all())
+                # Max possible action_rate with clip=100 is -0.12 * (2*100)^2 = -4800
+                self.assertGreaterEqual(float(extras["reward_terms"]["action_rate"]), -5000.0)
+                self.assertGreaterEqual(float(extras["reward_terms"]["smoothness"]), -10000.0)
+
+            # 2. single_support 2-step OR filter & max_stance_s anti-stalling guard
+            env.reset()
+            env.ssr_commands.set_fixed_command(0.8, 0.0)
+            env.ssr_commands.update(
+                0.0,
+                env.scene["robot"].data.root_link_quat_w,
+                env.ssr_curriculum.terrain_types,
+                env.ssr_curriculum.cleared_max_level,
+            )
+            env.ssr_rewards.reset(torch.arange(4, device=device))
+
+            # Establish double-support stance
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t0 = env.ssr_rewards.compute_locomotion(env)
+            self.assertEqual(float(t0["single_support"][0].item()), 0.0)
+
+            # Single-step micro-unload (1 control step = 20 ms) must NOT trigger single_support
+            env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
+            _, t1 = env.ssr_rewards.compute_locomotion(env)
+            self.assertEqual(float(t1["single_support"][0].item()), 0.0)
+
+            # Second consecutive step off ground (>= 40 ms) DOES trigger single_support
+            env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
+            _, t2 = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t2["single_support"][0].item()), 0.2, places=5)
+
+            # Prolonged single-foot hovering past max_stance_s (1.2 s = 60 steps) + 0.2 s window expires -> 0.0
+            for _ in range(75):
+                env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
+                _, t_late = env.ssr_rewards.compute_locomotion(env)
+            self.assertEqual(float(t_late["single_support"][0].item()), 0.0)
+
+            # Zero-command standing still earns full 0.2 single_support regardless of stance duration
+            env.ssr_commands.set_fixed_command(0.0, 0.0)
+            env.ssr_commands.update(
+                0.0,
+                env.scene["robot"].data.root_link_quat_w,
+                env.ssr_curriculum.terrain_types,
+                env.ssr_curriculum.cleared_max_level,
+            )
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_zero = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_zero["single_support"][0].item()), 0.2, places=5)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

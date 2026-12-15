@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +24,7 @@ from ssr_mjlab.models.symmetry import (
     mirror_proprio,
     mirror_velocity,
 )
+from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP
 
 
 def _mirror_std(std: torch.Tensor) -> torch.Tensor:
@@ -164,6 +166,14 @@ class SsrPPO:
             loss_ent = -entropy.mean()
             total_ppo = loss_surr + cfg.value_loss_coef * loss_v + cfg.entropy_coef * loss_ent
 
+            if all_reduce_mean(0.0 if torch.isfinite(total_ppo) else 1.0, self.dist_ctx) > 0.0:
+                warnings.warn(
+                    "Non-finite PPO loss detected; skipping optimizer step for this mini-batch.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
             self.opt_ppo.zero_grad()
             total_ppo.backward()
             all_reduce_grads(self.actor, self.dist_ctx)
@@ -217,6 +227,14 @@ class SsrPPO:
             )
             total_enc = loss_enc + cfg.vel_mse_coef * loss_vel
 
+            if all_reduce_mean(0.0 if torch.isfinite(total_enc) else 1.0, self.dist_ctx) > 0.0:
+                warnings.warn(
+                    "Non-finite encoder/estimator loss detected; skipping optimizer step.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
             self.opt_encoder_est.zero_grad()
             total_enc.backward()
             all_reduce_grads(self.encoder, self.dist_ctx)
@@ -248,10 +266,19 @@ class SsrPPO:
         # 3. Foothold Imagination Model update (always trained, even before global level > 2)
         fi_updates = 0
         for batch in storage.mini_batch_generator(cfg.num_mini_batches, num_epochs=1):
-            mu, sigma = self.foothold(batch["privileged"], batch["actions"])
+            mu, sigma = self.foothold(
+                batch["privileged"], batch["actions"].clamp(-ACTION_CLIP, ACTION_CLIP)
+            )
             loss_fi = gaussian_nll_loss(
                 mu, sigma, batch["foothold_targets"], batch["foothold_valid"]
             )
+            if all_reduce_mean(0.0 if torch.isfinite(loss_fi) else 1.0, self.dist_ctx) > 0.0:
+                warnings.warn(
+                    "Non-finite foothold loss detected; skipping optimizer step.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
             self.opt_foothold.zero_grad()
             loss_fi.backward()
             all_reduce_grads(self.foothold, self.dist_ctx)

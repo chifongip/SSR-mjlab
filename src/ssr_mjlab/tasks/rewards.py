@@ -54,10 +54,18 @@ def build_gaussian_quadrature_5x5(
 class SsrRewardComputer:
     """Computes r^l_t (20 terms), r^f_t (support deficiency), and optional r^s_t (AMP)."""
 
-    def __init__(self, num_envs: int, device: torch.device | str, step_dt: float = STEP_DT):
+    def __init__(
+        self,
+        num_envs: int,
+        device: torch.device | str,
+        step_dt: float = STEP_DT,
+        *,
+        max_stance_s: float = 1.2,
+    ):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.step_dt = step_dt
+        self.max_stance_s = float(max_stance_s)
 
         self.q_lower = torch.tensor(JOINT_POS_LOWER, dtype=torch.float32, device=self.device)
         self.q_upper = torch.tensor(JOINT_POS_UPPER, dtype=torch.float32, device=self.device)
@@ -65,9 +73,10 @@ class SsrRewardComputer:
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
+        self._stance_time = torch.zeros(num_envs, 2, device=self.device)
         window_steps = max(1, round(0.2 / step_dt))  # 10 steps for 0.2 s
-        self._contact_count_hist = torch.zeros(
-            num_envs, window_steps, dtype=torch.int64, device=self.device
+        self._single_support_hist = torch.zeros(
+            num_envs, window_steps, dtype=torch.bool, device=self.device
         )
 
         self._quad_offsets, self._quad_weights = build_gaussian_quadrature_5x5(self.device)
@@ -77,7 +86,8 @@ class SsrRewardComputer:
             return
         self.feet_air_time[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
-        self._contact_count_hist[env_ids] = 0
+        self._stance_time[env_ids] = 0.0
+        self._single_support_hist[env_ids] = False
 
     def compute_locomotion(self, env) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Evaluate all 20 locomotion reward terms from SSR Tables 6 & 7 (unscaled by dt)."""
@@ -99,7 +109,7 @@ class SsrRewardComputer:
         z_ref = torch.where(is_gap, env.ssr_curriculum.gap_ref_z, z_ground)
         h_b = root_pos_w[:, 2] - z_ref
 
-        a_t = jctrl.raw_action
+        a_t = jctrl.clipped_actions
         a_t1 = jctrl.prev_action
         a_t2 = jctrl.prev_prev_action
 
@@ -123,12 +133,22 @@ class SsrRewardComputer:
         rel_feet_b = quat_apply_inverse(root_quat_w, rel_feet_w)
         d_y = rel_feet_b[:, 1].abs()
 
-        # Contact history for single_support over [t - 0.2 s, t]
-        ncon = contacts.sum(dim=-1).to(torch.int64)
-        self._contact_count_hist[:, :-1] = self._contact_count_hist[:, 1:].clone()
-        self._contact_count_hist[:, -1] = ncon
-        has_single_support = (self._contact_count_hist == 1).any(dim=-1)
+        # 2-step OR contact filter + max_stance_s anti-stalling guard (aligned with CReF-mjlab)
+        # Blocks 1-step micro-unloads and prolonged single-leg hovering/pivoting without alternation.
+        filtered_contacts = contacts | self.prev_contacts
         is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
+        is_moving = ~is_zero_cmd
+        active_contact = filtered_contacts & is_moving.unsqueeze(-1)
+        self._stance_time = torch.where(
+            active_contact,
+            self._stance_time + self.step_dt,
+            torch.zeros_like(self._stance_time),
+        )
+        stance_ok = (self._stance_time <= self.max_stance_s + 1e-6).all(dim=-1)
+        single_contact = (filtered_contacts.sum(dim=-1) == 1) & stance_ok
+        self._single_support_hist[:, :-1] = self._single_support_hist[:, 1:].clone()
+        self._single_support_hist[:, -1] = single_contact
+        has_single_support = self._single_support_hist.any(dim=-1)
 
         # Update air time BEFORE computing next step's prev_contacts
         # (Use accumulated air time right at touchdown for first_contact penalty)

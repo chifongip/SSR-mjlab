@@ -67,7 +67,10 @@ class SsrEnv(ManagerBasedRlEnv):
         )
         self.ssr_commands = SsrCommandManager(self.num_envs, device=self.device)
         self.ssr_rewards = SsrRewardComputer(
-            self.num_envs, device=self.device, step_dt=self.step_dt
+            self.num_envs,
+            device=self.device,
+            step_dt=self.step_dt,
+            max_stance_s=self.cfg.single_support_max_stance_s,
         )
         self.proprio_history = RollingFrameHistory(
             self.num_envs, self.cfg.proprio_history_len, 72, device=self.device
@@ -125,9 +128,14 @@ class SsrEnv(ManagerBasedRlEnv):
         # Negate to get ground reaction force on feet in world frame
         forces = -foot_sensor.data.force[:, self._foot_sensor_order, :]
         self.foot_contact_forces_w.copy_(forces)
-        # Normal / vertical reaction > threshold marks stance contact (suppresses micro-chatter)
+        # Aggregate peak vertical reaction across physics substeps to filter 1-substep solver dips
+        force_hist = foot_sensor.data.force_history
+        if force_hist is not None:
+            fz_peak = (-force_hist[:, :, self._foot_sensor_order, 2]).amax(dim=1)
+        else:
+            fz_peak = forces[:, :, 2]
         self.foot_contacts_binary.copy_(
-            forces[:, :, 2] > self.cfg.foot_contact_force_threshold_n
+            fz_peak > self.cfg.foot_contact_force_threshold_n
         )
 
     def _render_depth(self) -> torch.Tensor:

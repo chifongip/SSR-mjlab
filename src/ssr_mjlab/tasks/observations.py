@@ -7,6 +7,7 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 
 from ssr_mjlab.robots.x2_ultra.config import (
     NUM_ACTIONS,
+    OBS_CLIP,
     OBS_SCALE_ANG_VEL,
     OBS_SCALE_CMD,
     OBS_SCALE_DOF_POS,
@@ -56,8 +57,10 @@ def compute_proprio(env) -> torch.Tensor:
     cmd = env.ssr_commands.commands * _cmd_scale_tensor(omega_b)  # [N, 3]
     q = (robot.data.joint_pos[:, jids] - joint_ctrl.standing_pos) * OBS_SCALE_DOF_POS  # [N, 21]
     dq = robot.data.joint_vel[:, jids] * OBS_SCALE_DOF_VEL  # [N, 21]
-    prev_act = joint_ctrl.raw_action * OBS_SCALE_PREV_ACTION  # [N, 21]
-    return torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1)
+    prev_act = joint_ctrl.clipped_actions * OBS_SCALE_PREV_ACTION  # [N, 21]
+    return torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1).clamp(
+        -OBS_CLIP, OBS_CLIP
+    )
 
 
 def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
@@ -85,7 +88,9 @@ def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
         env.num_envs, -1
     )  # [N, 100]
 
-    return torch.cat([proprio, v_b, v_f_b, c, p_h_b, p_f_b, h_b, h_f], dim=-1)
+    return torch.cat([proprio, v_b, v_f_b, c, p_h_b, p_f_b, h_b, h_f], dim=-1).clamp(
+        -OBS_CLIP, OBS_CLIP
+    )
 
 
 def compute_amp_frame(env, proprio: torch.Tensor, privileged: torch.Tensor) -> torch.Tensor:

@@ -98,11 +98,12 @@ class SsrJointControl(ActionTerm):
         return self._raw_actions
 
     def process_actions(self, actions: torch.Tensor) -> None:
-        self.prev_prev_action.copy_(self.prev_action)
-        self.prev_action.copy_(self._raw_actions)
-        self._raw_actions.copy_(actions)
         clip = self.cfg.action_clip
-        self.clipped_actions.copy_(actions.clamp(-clip, clip))
+        clipped = actions.clamp(-clip, clip)
+        self.prev_prev_action.copy_(self.prev_action)
+        self.prev_action.copy_(self.clipped_actions)
+        self._raw_actions.copy_(actions)
+        self.clipped_actions.copy_(clipped)
         if self.cfg.randomize_delay or self.cfg.delay_range[0] > 0:
             self._action_queue[:, 1:] = self._action_queue[:, :-1].clone()
             self._action_queue[:, 0] = self.clipped_actions

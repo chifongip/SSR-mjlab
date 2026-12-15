@@ -20,6 +20,7 @@ from ssr_mjlab.learning.logger import SsrLogger
 from ssr_mjlab.learning.ppo_ssr import SsrPPO
 from ssr_mjlab.learning.storage import RolloutStorage
 from ssr_mjlab.models.amp import MotionClipDataset
+from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP
 from ssr_mjlab.terrains.config import TERRAIN_TYPES
 
 
@@ -114,7 +115,9 @@ class SsrTrainer:
                         stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
                         priv = obs["privileged"]
                         v_l, v_f, v_s = self.ppo.critics(priv)
-                        mu_b, sigma = self.ppo.foothold(priv, actions)
+                        mu_b, sigma = self.ppo.foothold(
+                            priv, actions.clamp(-ACTION_CLIP, ACTION_CLIP)
+                        )
                         robot = self.env.scene["robot"]
                         root_pos_t = robot.data.root_link_pos_w.clone()
                         root_quat_t = robot.data.root_link_quat_w.clone()
