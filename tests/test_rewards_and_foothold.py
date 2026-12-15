@@ -232,6 +232,48 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         finally:
             env.close()
 
+    def test_env01_cvel_dirty_with_reset_and_env02_pre_reset_torques_and_env03_zero_cmd(self) -> None:
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=5)
+        cfg = make_ssr_env_cfg(
+            num_envs=4, terrain_cfg=tcfg, enable_depth=False, enable_dr=False, spatial_broadphase=False, seed=0
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            env.reset()
+            # ENV-01: trigger _cvel_dirty AND force env 0 reset on the same step
+            env.episode_length_buf[0] = env.max_episode_length - 1
+            env._cvel_dirty = True
+            obs, _, dones, extras = env.step(torch.zeros(4, 21, device=device))
+            self.assertTrue(bool(dones[0].item()))
+            self.assertFalse(bool(dones[1].item()))
+            # Active env 1 must have matching proprio and proprio_history[:, -1]
+            self.assertTrue(torch.allclose(obs["proprio"][1], obs["proprio_history"][1, -1], atol=1e-6))
+            # ENV-02: pre_reset_torques must be populated in extras
+            self.assertIn("pre_reset_torques", extras)
+            self.assertEqual(extras["pre_reset_torques"].shape, (4, 21))
+
+            # ENV-03: zero-command episode (integrated == 0.0) must NOT demote
+            env.ssr_curriculum.curriculum_enabled = True
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["stairs"]
+            env.ssr_curriculum.terrain_levels[:] = 1
+            env.ssr_curriculum.cleared_max_level[:] = False
+            env.ssr_curriculum._refresh_tile_cache()
+            env.ssr_curriculum.spawn_x[:] = 0.0
+            env.ssr_curriculum.expected_dist[:] = 0.0
+            env_ids = torch.tensor([0, 1], device=device)
+            env.ssr_curriculum.update_on_reset(
+                env_ids,
+                torch.tensor([0.0, 0.0], device=device),
+                torch.tensor([0.0, 0.0], device=device),
+                torch.tensor([10.0, 10.0], device=device),
+                tile_length=8.0,
+            )
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[0].item()), 1)
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[1].item()), 1)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

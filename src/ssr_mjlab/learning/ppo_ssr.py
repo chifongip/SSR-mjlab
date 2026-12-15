@@ -124,8 +124,6 @@ class SsrPPO:
             priv_aug = torch.cat([priv_orig, priv_mirr], dim=0)
             act_aug = torch.cat([act_orig, act_mirr], dim=0)
             old_logp_aug = torch.cat([logp_orig, logp_mirr], dim=0)
-            old_mean_aug = torch.cat([mean_orig, mean_mirr], dim=0)
-            old_std_aug = torch.cat([std_orig, std_mirr], dim=0)
             adv_aug = batch["advantages"].repeat(2)
             ret_l_aug = batch["returns_l"].repeat(2)
             ret_f_aug = batch["returns_f"].repeat(2)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import torch
+import torch.distributed as dist
 from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 
 from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
@@ -247,6 +248,19 @@ class RolloutStorage:
         self.returns_s.copy_(ret_s)
 
         def _norm(x: torch.Tensor) -> torch.Tensor:
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                total_cnt = torch.tensor(
+                    [float(x.numel())], device=x.device, dtype=torch.float64
+                )
+                dist.all_reduce(total_cnt, op=dist.ReduceOp.SUM)
+                local_sum = x.sum().to(torch.float64)
+                dist.all_reduce(local_sum, op=dist.ReduceOp.SUM)
+                mean = (local_sum / total_cnt.clamp(min=1.0)).to(x.dtype)
+                local_var_sum = ((x - mean) ** 2).sum().to(torch.float64)
+                dist.all_reduce(local_var_sum, op=dist.ReduceOp.SUM)
+                denom = (total_cnt - 1.0).clamp(min=1.0)
+                std = torch.sqrt(local_var_sum / denom).to(x.dtype)
+                return (x - mean) / (std + 1e-8)
             return (x - x.mean()) / (x.std() + 1e-8)
 
         combined = w_l * _norm(adv_l) + w_f * _norm(adv_f)

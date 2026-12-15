@@ -116,6 +116,112 @@ def _ddp_amp_worker(rank: int, world_size: int, port: int, out_queue) -> None:
         cleanup_distributed(ctx)
 
 
+def _ddp_storage_and_ckpt_worker(
+    rank: int, world_size: int, port: int, ckpt_path_str: str, out_queue
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
+
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    ctx = DistContext(
+        rank=rank, local_rank=0, world_size=world_size, is_distributed=True, device="cpu"
+    )
+    try:
+        # DDP-06: global advantage normalization across ranks
+        storage = RolloutStorage(num_steps=2, num_envs=2, device="cpu")
+        storage.clear(torch.zeros(2, 256))
+        rew_val = 0.0 if rank == 0 else 2.0
+        for _ in range(2):
+            storage.add(
+                proprio=torch.zeros(2, 72),
+                next_proprio=torch.zeros(2, 72),
+                proprio_history=torch.zeros(2, 5, 72),
+                depth=torch.zeros(2, 1, 36, 36),
+                privileged=torch.zeros(2, 375),
+                actor_obs=torch.zeros(2, 123),
+                actions=torch.zeros(2, 21),
+                old_log_probs=torch.zeros(2),
+                old_means=torch.zeros(2, 21),
+                old_stds=torch.ones(2, 21),
+                values_l=torch.zeros(2),
+                values_f=torch.zeros(2),
+                values_s=torch.zeros(2),
+                rewards_l=torch.full((2,), rew_val),
+                rewards_f=torch.zeros(2),
+                rewards_s=torch.zeros(2),
+                dones=torch.zeros(2, dtype=torch.bool),
+                time_outs=torch.zeros(2, dtype=torch.bool),
+                root_pos_w=torch.zeros(2, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(2, 4),
+                foot_sole_pos_w=torch.zeros(2, 2, 3),
+                foot_contacts=torch.zeros(2, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(2, 315),
+                terrain_types=torch.zeros(2, dtype=torch.long),
+            )
+        storage.compute_returns_and_advantages(
+            torch.zeros(2), torch.zeros(2), torch.zeros(2),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+        adv_mean = float(storage.advantages.mean().item())
+
+        # DDP-02 & DDP-05: full curriculum gather + per-rank slice restore + tot_timesteps/tot_time
+        cur = type(
+            "MockCur",
+            (),
+            {
+                "terrain_levels": torch.arange(rank * 4, (rank + 1) * 4, dtype=torch.long),
+                "cleared_max_level": torch.tensor(
+                    [rank == 1, False, rank == 0, True], dtype=torch.bool
+                ),
+                "foothold_active": True,
+                "terrain_types": torch.zeros(4, dtype=torch.long),
+                "num_rows": 20,
+                "num_envs": 4,
+                "_refresh_tile_cache": lambda self: None,
+            },
+        )()
+        mock_cfg = type(
+            "MockCfg",
+            (),
+            {"depth_cfg": type("MockDepth", (), {"height": 36, "width": 36})()},
+        )()
+        mock_env = type("MockEnv", (), {"num_envs": 4, "ssr_curriculum": cur, "cfg": mock_cfg})()
+        tcfg = SsrTrainCfg(
+            num_envs=4, num_steps_per_iter=2, use_amp=False, log_dir=str(Path(ckpt_path_str).parent)
+        )
+        trainer = SsrTrainer(mock_env, tcfg, ctx)
+        trainer.iteration = 3
+        trainer.logger.tot_timesteps = 42
+        trainer.logger.tot_time = 3.5
+        ckpt_path = Path(ckpt_path_str)
+        trainer.save_checkpoint(ckpt_path)
+        torch.distributed.barrier()
+
+        cur.terrain_levels.zero_()
+        cur.cleared_max_level.zero_()
+        cur.foothold_active = False
+        trainer.logger.tot_timesteps = 0
+        trainer.logger.tot_time = 0.0
+        trainer.load_checkpoint(ckpt_path)
+        trainer.close()
+
+        out_queue.put(
+            (
+                rank,
+                adv_mean,
+                cur.terrain_levels.tolist(),
+                cur.cleared_max_level.tolist(),
+                trainer.logger.tot_timesteps,
+                trainer.logger.tot_time,
+            )
+        )
+    finally:
+        cleanup_distributed(ctx)
+
+
 class TestEnvAndTrainerSmoke(unittest.TestCase):
     def test_backward_future_foothold_labeling_respects_episode_boundaries(self) -> None:
         storage = RolloutStorage(num_steps=6, num_envs=1, device="cpu")
@@ -352,6 +458,26 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         metrics = ppo.update(storage)
         # Adaptive KL on original half must NOT crush ppo_lr to min_lr=1e-5
         self.assertGreater(metrics["ppo_lr"], 1e-4)
+
+    def test_ddp_2rank_checkpoint_curriculum_tot_steps_and_global_adv_norm(self) -> None:
+        port = _find_free_port()
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = str(Path(tmp) / "ddp_ckpt.pt")
+            manager = mp.Manager()
+            q = manager.Queue()
+            mp.spawn(_ddp_storage_and_ckpt_worker, args=(2, port, ckpt_path, q), nprocs=2, join=True)
+            res = sorted([q.get(timeout=30), q.get(timeout=30)], key=lambda x: x[0])
+            (_, adv0, lvl0, clr0, ts0, tt0), (_, adv1, lvl1, clr1, ts1, tt1) = res
+            self.assertLess(adv0, -0.5)
+            self.assertGreater(adv1, 0.5)
+            self.assertEqual(lvl0, [0, 1, 2, 3])
+            self.assertEqual(lvl1, [4, 5, 6, 7])
+            self.assertEqual(clr0, [False, False, True, True])
+            self.assertEqual(clr1, [True, False, False, True])
+            self.assertEqual(ts0, 42)
+            self.assertEqual(ts1, 42)
+            self.assertAlmostEqual(tt0, 3.5, delta=1e-6)
+            self.assertAlmostEqual(tt1, 3.5, delta=1e-6)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ import torch
 from ssr_mjlab.learning.metrics import EvalMetricsAccumulator
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
-from ssr_mjlab.models.symmetry import mirror_latent, mirror_proprio
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
 from ssr_mjlab.terrains import SsrTerrainCfg
 
@@ -19,7 +18,7 @@ from ssr_mjlab.terrains import SsrTerrainCfg
 def evaluate_policy(
     *,
     checkpoint: Path | None,
-    num_envs: int = 20,
+    num_envs: int = 100,
     steps: int = 1000,
     forward_speed: float = 1.0,
     num_levels: int = 20,
@@ -81,28 +80,15 @@ def evaluate_policy(
                 actor_obs = torch.cat([obs["proprio"], v_hat, z_hat], dim=-1)
                 action_mean = actor.act_inference(actor_obs)
 
-                # Evaluate mirrored input action for Motion Symmetry Ratio (MSR)
-                actor_obs_m = torch.cat(
-                    [
-                        mirror_proprio(obs["proprio"]),
-                        estimator(mirror_proprio(obs["proprio_history"])),
-                        mirror_latent(z_hat),
-                    ],
-                    dim=-1,
-                )
-                mirrored_mean = actor.act_inference(actor_obs_m)
-
             next_obs, _, dones, extras = env.step(action_mean)
             acc.record_step(
                 env=env,
-                torques=jctrl.torques,
+                torques=extras.get("pre_reset_torques", jctrl.torques),
                 dof_vel=extras["pre_reset_dof_vel"],
-                action_mean=action_mean,
-                mirrored_action_mean=mirrored_mean,
                 dones=dones,
                 terminated=env.reset_terminated,
                 time_outs=extras["time_outs"],
-                terrain_types=obs["terrain_type"],
+                terrain_types=extras["final_obs"]["terrain_type"],
                 foot_pos_w=extras["pre_reset_foot_sole_pos_w"],
                 foot_quat_w=extras["pre_reset_foot_site_quat_w"],
                 foot_contacts=extras["pre_reset_foot_contact"],
@@ -118,7 +104,7 @@ def evaluate_policy(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate SSR policy across all 5 terrains.")
     parser.add_argument("--checkpoint", type=Path, default=None)
-    parser.add_argument("--num-envs", type=int, default=20)
+    parser.add_argument("--num-envs", type=int, default=100)
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--forward-speed", type=float, default=1.0)
     parser.add_argument("--num-levels", type=int, default=20)

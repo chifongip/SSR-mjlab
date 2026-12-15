@@ -20,8 +20,8 @@ from eval import evaluate_policy  # noqa: E402
 class _MockHeightField:
     def compute_support_deficiency(self, points_xy, foot_yaw, sole_z=None, eps_h=0.03):
         out = torch.zeros(points_xy.shape[:-1], device=points_xy.device)
-        out[..., 0] = 0.05  # safe foothold (< 0.1)
-        out[..., 1] = 0.25  # unsafe foothold (>= 0.1)
+        out[..., 0] = 0.20  # safe foothold (< 0.25, support ratio 0.80 > 0.75)
+        out[..., 1] = 0.30  # unsafe foothold (>= 0.25, support ratio 0.70)
         return out
 
 
@@ -54,18 +54,12 @@ class TestMetricsEval(unittest.TestCase):
         env = _MockEnv("cpu")
         torques = torch.ones(2, 21) * 10.0
         dof_vel = torch.ones(2, 21) * 2.0  # power per step = 21 * 20 = 420 W
-        act = torch.zeros(2, 21)
-        act[:, 0] = 1.0  # right_hip_pitch
-        act_m = torch.zeros(2, 21)
-        act_m[:, 6] = 1.0  # left_hip_pitch -> M_a(act_m) == act -> MSR == 1.0
 
         # Step 1: 1 timeout success on terrain 0, 1 termination failure on terrain 1
         acc.record_step(
             env=env,
             torques=torques,
             dof_vel=dof_vel,
-            action_mean=act,
-            mirrored_action_mean=act_m,
             dones=torch.tensor([True, True]),
             terminated=torch.tensor([False, True]),
             time_outs=torch.tensor([True, False]),
@@ -75,10 +69,17 @@ class TestMetricsEval(unittest.TestCase):
         overall = summary["overall"]
         self.assertEqual(overall["episodes"], 2)
         self.assertAlmostEqual(overall["SR"], 0.5, delta=1e-6)
-        self.assertAlmostEqual(overall["SFR"], 0.5, delta=1e-6)  # 1 of 2 feet < 0.1
-        self.assertAlmostEqual(overall["MSR"], 1.0, delta=1e-5)
+        self.assertAlmostEqual(overall["SFR"], 0.5, delta=1e-6)  # 1 of 2 feet < 0.25
+        self.assertAlmostEqual(overall["MSR"], 0.75, delta=1e-5)  # mean(1 - [0.20, 0.30])
         self.assertAlmostEqual(overall["AP"], 420.0, delta=1e-4)
         self.assertAlmostEqual(overall["PFCF"], 375.0, delta=1e-4)  # mean(300, 450)
+        for tname in ("slope", "stairs"):
+            pt = summary["per_terrain"][tname]
+            for key in ("episodes", "SR", "SFR", "MSR", "AP", "PFCF"):
+                self.assertIn(key, pt)
+            self.assertAlmostEqual(pt["SFR"], 0.5, delta=1e-6)
+            self.assertAlmostEqual(pt["MSR"], 0.75, delta=1e-5)
+            self.assertAlmostEqual(pt["AP"], 420.0, delta=1e-4)
 
     def test_evaluate_policy_live_smoke(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -98,7 +99,8 @@ class TestMetricsEval(unittest.TestCase):
         self.assertIn("AP", overall)
         self.assertIn("PFCF", overall)
         self.assertGreaterEqual(overall["AP"], 0.0)
-        self.assertGreater(overall["MSR"], 0.0)
+        self.assertGreaterEqual(overall["MSR"], 0.0)
+        self.assertLessEqual(overall["MSR"], 1.0)
 
     def test_evaluate_policy_pre_reset_pfcf_and_zero_stance_sfr(self) -> None:
         acc = EvalMetricsAccumulator(num_envs=1, device="cpu")

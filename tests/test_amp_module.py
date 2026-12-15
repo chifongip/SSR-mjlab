@@ -77,6 +77,44 @@ class TestAmpModule(unittest.TestCase):
         self.assertEqual(sampled.device.type, torch.device(target_dev).type)
         self.assertEqual(sampled.shape, (3, 315))
 
+    def test_amp_4_vs_5_terrain_grad_scale_invariance_and_empty_npz(self) -> None:
+        from pathlib import Path
+        import tempfile
+        import numpy as np
+        from ssr_mjlab.models.amp import MotionClipDataset
+
+        torch.manual_seed(7)
+        amp = TerrainMultiDiscriminatorAMP()
+        ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, seed=0, device="cpu")
+        t_all = torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)
+        t_sub = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+        pol_all = torch.randn(5, 315)
+        exp_all = ds.sample(t_all)
+
+        amp.zero_grad()
+        loss_all, _ = amp.compute_discriminator_loss(exp_all, pol_all, t_all, gp_coef=0.0)
+        loss_all.backward()
+        g0_all = amp.discriminators[0][0].weight.grad.detach().clone()
+
+        amp.zero_grad()
+        loss_sub, _ = amp.compute_discriminator_loss(exp_all[:4], pol_all[:4], t_sub, gp_coef=0.0)
+        loss_sub.backward()
+        g0_sub = amp.discriminators[0][0].weight.grad.detach().clone()
+        self.assertTrue(torch.allclose(g0_all, g0_sub, atol=1e-6))
+
+        # MOD-02: empty .npz in directory must not raise IndexError
+        from ssr_mjlab.terrains.config import TERRAIN_TYPES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, tname in enumerate(TERRAIN_TYPES):
+                tdir = Path(tmp) / tname
+                tdir.mkdir()
+                if idx == 0:
+                    np.savez(tdir / "empty.npz")
+                np.savez(tdir / "valid.npz", amp_obs=np.zeros((10, 63), dtype=np.float32))
+            loaded = MotionClipDataset.from_directory(Path(tmp), device="cpu")
+            self.assertEqual(int(loaded._terrain_counts[0].item()), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
+import warnings
 
 import torch
+import torch.distributed as dist
 from torch.utils.tensorboard import SummaryWriter
 
 from ssr_mjlab.learning.config import SsrTrainCfg
@@ -18,6 +20,7 @@ from ssr_mjlab.learning.logger import SsrLogger
 from ssr_mjlab.learning.ppo_ssr import SsrPPO
 from ssr_mjlab.learning.storage import RolloutStorage
 from ssr_mjlab.models.amp import MotionClipDataset
+from ssr_mjlab.terrains.config import TERRAIN_TYPES
 
 
 class SsrTrainer:
@@ -223,9 +226,7 @@ class SsrTrainer:
                 self.iteration = it + 1
                 history.append(metrics)
 
-                curriculum_stats = self.env.ssr_curriculum.get_curriculum_stats(
-                    global_mean_level=global_mean_level
-                )
+                curriculum_stats = self._gather_global_curriculum_stats(global_mean_level)
                 self.logger.log(
                     it=self.iteration,
                     start_it=start_iter,
@@ -243,7 +244,7 @@ class SsrTrainer:
                     curriculum_stats=curriculum_stats,
                 )
 
-                if self.dist_ctx.is_main and (
+                if (
                     self.iteration % self.cfg.save_interval == 0
                     or self.iteration == total_iter
                 ):
@@ -255,15 +256,98 @@ class SsrTrainer:
 
         return history
 
+    def _gather_global_curriculum_stats(self, global_mean_level: float) -> dict[str, float]:
+        """Aggregate curriculum statistics across all DDP ranks without collective mismatch."""
+        cur = self.env.ssr_curriculum
+        if not (
+            self.dist_ctx.is_distributed
+            and self.dist_ctx.world_size > 1
+            and dist.is_initialized()
+        ):
+            return cur.get_curriculum_stats(global_mean_level=global_mean_level)
+
+        levels = cur.terrain_levels.float()
+        max_level_idx = cur.num_rows - 1
+        local_max = levels.max().reshape(1)
+        dist.all_reduce(local_max, op=dist.ReduceOp.MAX)
+
+        n_t = len(TERRAIN_TYPES)
+        vec = torch.zeros(2 + 2 * n_t, dtype=torch.float64, device=self.device)
+        vec[0] = ((cur.terrain_levels >= max_level_idx) | cur.cleared_max_level).sum().to(torch.float64)
+        vec[1] = float(cur.num_envs)
+        for tid in range(n_t):
+            mask = cur.terrain_types == tid
+            if mask.any():
+                vec[2 + tid] = levels[mask].sum().to(torch.float64)
+                vec[2 + n_t + tid] = float(mask.sum().item())
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+
+        total_envs = max(float(vec[1].item()), 1.0)
+        stats: dict[str, float] = {
+            "terrain_levels/mean": float(global_mean_level),
+            "terrain_levels/max": float(local_max.item()),
+            "terrain_levels/max_level_frac": float(vec[0].item()) / total_envs,
+            "foothold_active": float(cur.foothold_active),
+        }
+        for tid, name in enumerate(TERRAIN_TYPES):
+            cnt = float(vec[2 + n_t + tid].item())
+            if cnt > 0.0:
+                stats[f"terrain_levels/{name}"] = float(vec[2 + tid].item()) / cnt
+        return stats
+
+    def _restore_curriculum_tensor(
+        self, ckpt: dict, key: str, target: torch.Tensor
+    ) -> None:
+        if key not in ckpt:
+            return
+        saved = ckpt[key].to(self.device)
+        n_local = target.shape[0]
+        if saved.shape == target.shape:
+            target.copy_(saved)
+        elif saved.ndim == 1 and saved.shape[0] == n_local * self.dist_ctx.world_size:
+            start = self.dist_ctx.rank * n_local
+            target.copy_(saved[start : start + n_local])
+        elif self.dist_ctx.is_main:
+            warnings.warn(
+                f"Checkpoint '{key}' shape {tuple(saved.shape)} does not match "
+                f"local shape {tuple(target.shape)} (world_size={self.dist_ctx.world_size}); "
+                "keeping initialized curriculum state.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     def save_checkpoint(self, path: Path) -> None:
+        local_levels = self.env.ssr_curriculum.terrain_levels.detach()
+        local_cleared = self.env.ssr_curriculum.cleared_max_level.detach()
+        if (
+            self.dist_ctx.is_distributed
+            and self.dist_ctx.world_size > 1
+            and dist.is_initialized()
+        ):
+            gathered_levels = [
+                torch.empty_like(local_levels) for _ in range(self.dist_ctx.world_size)
+            ]
+            gathered_cleared = [
+                torch.empty_like(local_cleared) for _ in range(self.dist_ctx.world_size)
+            ]
+            dist.all_gather(gathered_levels, local_levels)
+            dist.all_gather(gathered_cleared, local_cleared)
+            all_levels = torch.cat(gathered_levels, dim=0).cpu()
+            all_cleared = torch.cat(gathered_cleared, dim=0).cpu()
+        else:
+            all_levels = local_levels.cpu()
+            all_cleared = local_cleared.cpu()
+
         if not self.dist_ctx.is_main:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "iteration": self.iteration,
+            "tot_timesteps": int(self.logger.tot_timesteps),
+            "tot_time": float(self.logger.tot_time),
             "foothold_active": self.env.ssr_curriculum.foothold_active,
-            "terrain_levels": self.env.ssr_curriculum.terrain_levels.detach().cpu(),
-            "cleared_max_level": self.env.ssr_curriculum.cleared_max_level.detach().cpu(),
+            "terrain_levels": all_levels,
+            "cleared_max_level": all_cleared,
             "encoder": self.ppo.encoder.state_dict(),
             "estimator": self.ppo.estimator.state_dict(),
             "actor": self.ppo.actor.state_dict(),
@@ -282,15 +366,21 @@ class SsrTrainer:
     def load_checkpoint(self, path: Path) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         self.iteration = int(ckpt["iteration"])
+        default_steps = (
+            self.iteration
+            * self.cfg.num_steps_per_iter
+            * self.env.num_envs
+            * self.dist_ctx.world_size
+        )
+        self.logger.tot_timesteps = int(ckpt.get("tot_timesteps", default_steps))
+        self.logger.tot_time = float(ckpt.get("tot_time", 0.0))
         self.env.ssr_curriculum.foothold_active = bool(ckpt.get("foothold_active", False))
-        if "terrain_levels" in ckpt:
-            lvl = ckpt["terrain_levels"].to(self.device)
-            if lvl.shape == self.env.ssr_curriculum.terrain_levels.shape:
-                self.env.ssr_curriculum.terrain_levels.copy_(lvl)
-        if "cleared_max_level" in ckpt:
-            cml = ckpt["cleared_max_level"].to(self.device)
-            if cml.shape == self.env.ssr_curriculum.cleared_max_level.shape:
-                self.env.ssr_curriculum.cleared_max_level.copy_(cml)
+        self._restore_curriculum_tensor(
+            ckpt, "terrain_levels", self.env.ssr_curriculum.terrain_levels
+        )
+        self._restore_curriculum_tensor(
+            ckpt, "cleared_max_level", self.env.ssr_curriculum.cleared_max_level
+        )
         self.env.ssr_curriculum._refresh_tile_cache()
         self.ppo.encoder.load_state_dict(ckpt["encoder"])
         self.ppo.estimator.load_state_dict(ckpt["estimator"])

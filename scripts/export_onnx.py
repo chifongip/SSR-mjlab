@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 from pathlib import Path
+import warnings
 
 import onnx
 import torch
@@ -106,10 +107,12 @@ def export_ssr_onnx(
             if max_err >= 1e-5:
                 raise RuntimeError(f"ONNX Runtime parity error {max_err} >= 1e-5")
         except ImportError:
-            print(
-                "[export_onnx] WARNING: onnxruntime is not installed; "
-                "skipped numerical parity check (ran onnx.checker only)."
+            msg = (
+                "onnxruntime is not installed; ONNX numerical parity check was NOT verified "
+                "(ran onnx.checker.check_model only)."
             )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(f"[export_onnx] WARNING: {msg}")
     return output_path
 
 

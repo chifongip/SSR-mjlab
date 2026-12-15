@@ -152,7 +152,7 @@
   - 4 獨立 Adam 優化器（初設 `lr = 5e-4`）；`gamma = 0.99`, `gae_lambda = 0.95`, `desired_kl = 0.01`, `min_std = 0.2`, `value_loss_coef = 1.0`, `entropy_coef = 0.005`, `num_envs = 4096`, `num_steps_per_iter = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `~20,000 iterations`。
   - 編碼器與估測器混合損失係數：`H^b MSE = 2.0`, `H^f MSE = 1.0`, `o^p_{t+1} MSE = 5.0`, `VAE KL = 1.0`, `Velocity MSE = 2.0`。
   - AMP 損失超參數：`weight_decay = 1e-4`, `w^gp = 20.0`。
-- **評測指標（Sec. 4, Table 2 & Figs. 5–6）**：每類地形 `1,000` 次隨機試次、`20 s`、`1.0 m/s` 前進指令，計算 **Success Rate (SR)**、**Safe Foothold Rate (SFR)**、**Motion Symmetry Ratio (MSR)**、**Average Power (AP)**、**Peak Foot Contact Force (PFCF)**。
+- **評測指標（Sec. 4, Table 2 & Figs. 5–6）**：每類地形 `1,000` 次隨機試次、`20 s`、`1.0 m/s` 前進指令，計算 **Success Rate (SR)**、**Safe Foothold Rate (SFR)**（支撐比 $1 - \rho > 75\%$，即 $\rho < 0.25$）、**Mean Support Ratio (MSR)**（著地足平均支撐比 $\text{mean}(1 - \rho)$）、**Average Power (AP)**、**Peak Foot Contact Force (PFCF)**。
 
 ---
 
@@ -163,7 +163,7 @@
 | **1. 物理模擬後端** | Isaac Gym（PhysX GPU） | **MJLab `1.6.0`**（MuJoCo Warp + `TerrainBroadphase NXN`） | 本專案明確要求以 MJLab 復現；MuJoCo 接觸求解、關節摩擦／阻尼與 Isaac Gym 存在微小引擎差異，但透過相同 50 Hz 週期、Table 14 增益與 Table 10 隨機化維持任務等價性 | 固定架構 |
 | **2. 機器人型號與頭部關節** | **29-DoF AgiBot X2**（21 策略關節 + 8 固定關節） | **31-DoF AgiBot X2 Ultra 排除 2 個頭部關節**（`head_yaw/pitch_joint` 連同頭部 `1.719 kg` 慣量與幾何固定合併至 `torso_link`） | 本專案使用 X2 Ultra 資產且明確指定訓練排除雙頭關節；合併後總自由度、21 個策略關節順序、轉軸方向與質心分布與論文高度一致 | 可透過建構器開關調整是否保留頭部慣量 |
 | **3. AMP 模組啟用狀態** | 以 71 段（521 s）人類動作捕捉＋AMASS 資料集啟用 5 地形 AMP（`w_s=0.2`） | **完整實作並測通全部 AMP 程式碼，但預設 `use_amp=False`**（`w_s=0.0, r^s=0`、略過鑑別器更新） | 論文未公開 AMP 資料集；`use_amp=False` 等同論文 Sec. 4.1 消融實驗 `NoStyle` 設定，不引入未經驗證的假動作先驗 | CLI `--use-amp true --amp-dataset-dir <path>` 隨時啟用 |
-| **4. 碰撞幾何與自遮擋網格分離** | 未公開碰撞幾何簡化細節；Algorithm 1 對地形與連桿網格進行射線查詢 | **物理碰撞**使用參考 [x2_ultra_no_head.xml](x2_ultra_no_head.xml) 的精調膠囊體（保留官方 `x2_ultra.xml` 全部慣量）；**自遮擋**使用官方 STL `<1 mm` 降面網格（`<15k` 三角形） | 官方 STL 總面數達 204 萬面，直接用於 MuJoCo 碰撞與 4,096 環境射線查詢會造成嚴重效能瓶頸與足底尖角卡階梯問題 | `model.py` 可設定幾何模式 |
+| **4. 碰撞幾何與自遮擋網格分離** | 未公開碰撞幾何簡化細節；Algorithm 1 對地形與連桿網格進行射線查詢 | **物理碰撞**使用參考 [x2_ultra_no_head.xml](x2_ultra_no_head.xml) 的精調膠囊體（保留官方 `x2_ultra.xml` 全部慣量）；**自遮擋**使用官方 STL 降面網格（`<15k` 三角形；包絡尺寸誤差 `<1 mm`，最大邊界角點誤差 `7.68 mm` 於 `torso_plus_link.STL`，低於 `±10 mm` 相機隨機化與 `36×36` 深度單像素尺度） | 官方 STL 總面數達 204 萬面，直接用於 MuJoCo 碰撞與 4,096 環境射線查詢會造成嚴重效能瓶頸與足底尖角卡階梯問題 | `model.py` 可設定幾何模式 |
 | **5. 單卡／多卡執行方式** | 單張 RTX 4090 上運行 4096 envs | **預設單卡訓練**，並原生支援 CLI / `torchrun` 多卡 DDP（4× RTX 6000 Ada Pro 預設 `--num-envs 4096` 自動均分為每卡 1024 envs） | 本機與伺服器硬體分工不同；保持總體 rollout batch `4096 × 24` 不變以確保超參數與論文收斂曲線一致 | 可傳入 `--per-gpu-envs` 擴大總批次 |
 
 ---

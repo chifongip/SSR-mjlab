@@ -52,8 +52,6 @@ def gaussian_nll_loss(
     valid_mask: torch.Tensor,  # [B, 2] bool
 ) -> torch.Tensor:
     """Exact SSR Eq. (1): sum_i (||p*_i - mu_i||^2 / (2 sigma_i^2) + 2 log sigma_i) masked."""
-    if not valid_mask.any():
-        return (mu.sum() + sigma.sum()) * 0.0
     sq_err = ((target_xy - mu) ** 2).sum(dim=-1)  # [B, 2]
     nll = sq_err / (2.0 * (sigma ** 2)) + 2.0 * torch.log(sigma)
     masked_nll = torch.where(valid_mask, nll, torch.zeros_like(nll))

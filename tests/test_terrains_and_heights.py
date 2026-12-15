@@ -313,6 +313,20 @@ class TestTerrainsAndHeights(unittest.TestCase):
                     z_mj, z_hf, delta=1e-4, msg=f"col={col} x={xc:.4f} z_mj={z_mj} z_hf={z_hf}"
                 )
 
+    def test_broadphase_suspend_gc_during_capture(self) -> None:
+        import gc
+        from ssr_mjlab.terrains.broadphase import _suspend_gc
+
+        was_enabled = gc.isenabled()
+        gc.enable()
+        try:
+            with _suspend_gc():
+                self.assertFalse(gc.isenabled())
+            self.assertTrue(gc.isenabled())
+        finally:
+            if not was_enabled:
+                gc.disable()
+
 
 if __name__ == "__main__":
     unittest.main()

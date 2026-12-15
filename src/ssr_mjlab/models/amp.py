@@ -118,9 +118,10 @@ class TerrainMultiDiscriminatorAMP(nn.Module):
                 "amp_mean_policy_d": 0.0,
             }
 
-        loss_expert = torch.stack(expert_losses).mean()
-        loss_policy = torch.stack(policy_losses).mean()
-        loss_gp = torch.stack(gp_losses).mean()
+        denom = float(max(self.num_terrains, 1))
+        loss_expert = torch.stack(expert_losses).sum() / denom
+        loss_policy = torch.stack(policy_losses).sum() / denom
+        loss_gp = torch.stack(gp_losses).sum() / denom
         total = loss_expert + loss_policy + loss_gp
 
         stats = {
@@ -163,6 +164,23 @@ class MotionClipDataset:
                 np.stack(windows, axis=0)
             ).to(self.device)
 
+        if not self.windows_by_terrain:
+            raise ValueError("MotionClipDataset requires at least one valid terrain clip")
+        max_tid = max(self.windows_by_terrain.keys())
+        offsets = torch.zeros(max_tid + 1, dtype=torch.long, device=self.device)
+        counts = torch.zeros(max_tid + 1, dtype=torch.long, device=self.device)
+        chunks: list[torch.Tensor] = []
+        cursor = 0
+        for tid in sorted(self.windows_by_terrain.keys()):
+            pool = self.windows_by_terrain[tid]
+            offsets[tid] = cursor
+            counts[tid] = len(pool)
+            chunks.append(pool)
+            cursor += len(pool)
+        self._all_windows = torch.cat(chunks, dim=0)
+        self._terrain_offsets = offsets
+        self._terrain_counts = counts
+
     @classmethod
     def from_directory(
         cls,
@@ -183,7 +201,9 @@ class MotionClipDataset:
             arrs = []
             for npz_path in sorted(tdir.glob("*.npz")):
                 with np.load(npz_path) as data:
-                    key = "frames" if "frames" in data else list(data.keys())[0]
+                    if not data.files:
+                        continue
+                    key = "frames" if "frames" in data else data.files[0]
                     arrs.append(np.asarray(data[key], dtype=np.float32))
             clips[tid] = arrs
         return cls(
@@ -192,24 +212,26 @@ class MotionClipDataset:
 
     def sample(self, terrain_type_ids: torch.Tensor) -> torch.Tensor:
         """Sample one 315-dim window matching each sample's terrain_type_ids[b]."""
+        if terrain_type_ids.numel() == 0:
+            return torch.empty(
+                0,
+                self.history_len * self.frame_dim,
+                device=terrain_type_ids.device,
+                dtype=torch.float32,
+            )
         t_ids = terrain_type_ids.to(self.device)
-        out = torch.zeros(
-            len(t_ids),
-            self.history_len * self.frame_dim,
-            device=self.device,
-            dtype=torch.float32,
-        )
-        covered = torch.zeros(len(t_ids), dtype=torch.bool, device=self.device)
-        for tid, pool in self.windows_by_terrain.items():
-            mask = t_ids == tid
-            if mask.any():
-                idx = torch.randint(0, len(pool), (int(mask.sum()),), device=self.device)
-                out[mask] = pool[idx]
-                covered |= mask
-        if not covered.all():
-            missing = torch.unique(t_ids[~covered]).tolist()
+        safe_ids = t_ids.clamp(0, len(self._terrain_counts) - 1)
+        counts = self._terrain_counts[safe_ids]
+        valid = (t_ids >= 0) & (t_ids < len(self._terrain_counts)) & (counts > 0)
+        if not valid.all():
+            missing = torch.unique(t_ids[~valid]).tolist()
             raise KeyError(f"MotionClipDataset missing clips for terrain ids: {missing}")
-        return out.to(terrain_type_ids.device)
+        offsets = self._terrain_offsets[t_ids]
+        local_idx = (
+            torch.randint(0, 2**31 - 1, (len(t_ids),), device=self.device, dtype=torch.long)
+            % counts
+        )
+        return self._all_windows[offsets + local_idx].to(terrain_type_ids.device)
 
 
 def make_synthetic_amp_dataset(

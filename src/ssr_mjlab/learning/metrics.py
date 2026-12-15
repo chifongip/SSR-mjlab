@@ -1,13 +1,15 @@
-"""SSR evaluation metrics (Table 2, Figs. 5-6): SR, SFR, MSR, AP, PFCF."""
+"""SSR evaluation metrics (Table 1, Table 2, Figs. 5-6): SR, SFR, MSR, AP, PFCF."""
 
 from __future__ import annotations
 
 import torch
 
-from ssr_mjlab.models.symmetry import mirror_action
 from ssr_mjlab.tasks.rewards import SUPPORT_EPS_H
 from ssr_mjlab.terrains.config import TERRAIN_TYPES
 from ssr_mjlab.terrains.heights import _quat_yaw
+
+# Paper Sec. 4.2: Safe Foothold Rate (SFR) requires support ratio (1 - rho) > 75% (rho < 0.25).
+SAFE_FOOTHOLD_RHO_THRESHOLD: float = 0.25
 
 
 class EvalMetricsAccumulator:
@@ -20,10 +22,17 @@ class EvalMetricsAccumulator:
         self.completed: list[dict[str, float | int]] = []
 
         self._safe_stance_count = 0
+        self._support_ratio_sum = 0.0
         self._total_stance_count = 0
-        self._sym_scores: list[float] = []
         self._power_sum = 0.0
         self._power_steps = 0
+
+        num_terrains = len(TERRAIN_TYPES)
+        self._terrain_safe_stance = [0] * num_terrains
+        self._terrain_support_sum = [0.0] * num_terrains
+        self._terrain_total_stance = [0] * num_terrains
+        self._terrain_power_sum = [0.0] * num_terrains
+        self._terrain_power_samples = [0] * num_terrains
 
     def record_step(
         self,
@@ -31,8 +40,6 @@ class EvalMetricsAccumulator:
         env,
         torques: torch.Tensor,  # [N, 21]
         dof_vel: torch.Tensor,  # [N, 21]
-        action_mean: torch.Tensor | None = None,  # [N, 21]
-        mirrored_action_mean: torch.Tensor | None = None,  # [N, 21]
         dones: torch.Tensor,  # [N] bool
         terminated: torch.Tensor,  # [N] bool
         time_outs: torch.Tensor,  # [N] bool
@@ -42,7 +49,7 @@ class EvalMetricsAccumulator:
         foot_contacts: torch.Tensor | None = None,
         foot_forces_w: torch.Tensor | None = None,
     ) -> None:
-        # 1. Safe Foothold Rate (SFR): fraction of stance foot-steps with rho < 0.1
+        # 1. Safe Foothold Rate (SFR, 1 - rho > 0.75) & Mean Support Ratio (MSR, mean(1 - rho))
         foot_pos_w = env.foot_sole_pos_w if foot_pos_w is None else foot_pos_w
         foot_quat_w = (
             env.scene["robot"].data.site_quat_w[:, env.foot_site_ids, :]
@@ -57,24 +64,33 @@ class EvalMetricsAccumulator:
                 foot_pos_w[:, :, :2], foot_yaw, sole_z=foot_pos_w[:, :, 2], eps_h=SUPPORT_EPS_H
             )
             stance_rho = rho[contacts]
-            self._safe_stance_count += int((stance_rho < 0.1).sum().item())
+            self._safe_stance_count += int(
+                (stance_rho < SAFE_FOOTHOLD_RHO_THRESHOLD).sum().item()
+            )
+            self._support_ratio_sum += float((1.0 - stance_rho).sum().item())
             self._total_stance_count += int(stance_rho.numel())
 
-        # 2. Motion Symmetry Ratio (MSR) in [0, 1]: cosine/normalized agreement with M_a(a_m)
-        if action_mean is not None and mirrored_action_mean is not None:
-            m_target = mirror_action(mirrored_action_mean)
-            rel_err = (action_mean - m_target).abs().mean(dim=-1) / (
-                action_mean.abs().mean(dim=-1) + mirrored_action_mean.abs().mean(dim=-1) + 1e-4
-            )
-            msr_batch = (1.0 - rel_err).clamp(0.0, 1.0)
-            self._sym_scores.append(float(msr_batch.mean().item()))
+            for tid in range(len(TERRAIN_TYPES)):
+                t_contacts = contacts & (terrain_types == tid).unsqueeze(-1)
+                if t_contacts.any():
+                    t_rho = rho[t_contacts]
+                    self._terrain_safe_stance[tid] += int(
+                        (t_rho < SAFE_FOOTHOLD_RHO_THRESHOLD).sum().item()
+                    )
+                    self._terrain_support_sum[tid] += float((1.0 - t_rho).sum().item())
+                    self._terrain_total_stance[tid] += int(t_rho.numel())
 
-        # 3. Average Power (AP) in Watts: mean sum_j |tau_j * dq_j|
-        step_power = (torques * dof_vel).abs().sum(dim=-1).mean().item()
-        self._power_sum += float(step_power)
+        # 2. Average Power (AP) in Watts: mean sum_j |tau_j * dq_j|
+        env_power = (torques * dof_vel).abs().sum(dim=-1)
+        self._power_sum += float(env_power.mean().item())
         self._power_steps += 1
+        for tid in range(len(TERRAIN_TYPES)):
+            t_mask = terrain_types == tid
+            if t_mask.any():
+                self._terrain_power_sum[tid] += float(env_power[t_mask].sum().item())
+                self._terrain_power_samples[tid] += int(t_mask.sum().item())
 
-        # 4. Peak Foot Contact Force (PFCF) per episode
+        # 3. Peak Foot Contact Force (PFCF) per episode
         f_z = foot_forces_w[:, :, 2].clamp(min=0.0).max(dim=-1).values
         self.episode_peak_force = torch.maximum(self.episode_peak_force, f_z)
 
@@ -109,15 +125,24 @@ class EvalMetricsAccumulator:
             if self._total_stance_count > 0
             else 0.0
         )
-        msr = sum(self._sym_scores) / len(self._sym_scores) if self._sym_scores else 0.0
+        msr = (
+            self._support_ratio_sum / self._total_stance_count
+            if self._total_stance_count > 0
+            else 0.0
+        )
         ap = self._power_sum / max(self._power_steps, 1)
 
         per_terrain: dict[str, dict[str, float]] = {}
         for tid, tname in enumerate(TERRAIN_TYPES):
             eps = [e for e in self.completed if int(e["terrain_type"]) == tid]
+            t_stance = self._terrain_total_stance[tid]
+            t_samples = self._terrain_power_samples[tid]
             per_terrain[tname] = {
                 "episodes": float(len(eps)),
                 "SR": sum(float(e["success"]) for e in eps) / len(eps) if eps else 0.0,
+                "SFR": self._terrain_safe_stance[tid] / t_stance if t_stance > 0 else 0.0,
+                "MSR": self._terrain_support_sum[tid] / t_stance if t_stance > 0 else 0.0,
+                "AP": self._terrain_power_sum[tid] / t_samples if t_samples > 0 else 0.0,
                 "PFCF": (
                     sum(float(e["peak_force_n"]) for e in eps) / len(eps) if eps else 0.0
                 ),

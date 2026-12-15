@@ -137,10 +137,11 @@ class SsrCurriculum:
 
         integrated = self.expected_dist[env_ids]
         fallback = world_fwd_speed[env_ids].abs() * episode_elapsed_s[env_ids]
-        expected = torch.where(integrated > 0.0, integrated, fallback).clamp(min=1.0)
+        raw_expected = torch.where(integrated > 0.0, integrated, fallback)
+        expected = raw_expected.clamp(min=1.0)
 
         promote = signed_dx > 0.5 * tile_length
-        demote = (signed_dx < 0.5 * expected) & (~promote)
+        demote = (signed_dx < 0.5 * expected) & (~promote) & (raw_expected > 0.5)
 
         levels = self.terrain_levels[env_ids]
         already_cleared = self.cleared_max_level[env_ids]

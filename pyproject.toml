@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Reproduction of SSR (CoRL 2026) on AgiBot X2 Ultra in MJLab"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
-dependencies = ["mjlab==1.6.0; python_version >= '3.11'"]
+dependencies = [
+    "mjlab==1.6.0; python_version >= '3.11'",
+    "onnxruntime",
+]
 
 [project.optional-dependencies]
 cu130 = ["torch>=2.14.0"]

@@ -126,6 +126,9 @@ class SsrDepthCamera:
         # Preallocate GPU I/O tensors (shared zero-copy with Warp)
         n = self.num_envs
         h, w = self.cfg.height, self.cfg.width
+        self._cfg_pos_t = torch.tensor(
+            self.cfg.pos, dtype=torch.float32, device=self.device
+        )
         self._local_pos = torch.zeros(n, 3, dtype=torch.float32, device=self.device)
         self._local_quat_wxyz = torch.zeros(n, 4, dtype=torch.float32, device=self.device)
         self._tan_x = torch.zeros(n, dtype=torch.float32, device=self.device)
@@ -149,7 +152,7 @@ class SsrDepthCamera:
         if len(env_ids) == 0:
             return
         k = len(env_ids)
-        base_pos = torch.tensor(self.cfg.pos, dtype=torch.float32, device=self.device).expand(k, 3)
+        base_pos = self._cfg_pos_t.unsqueeze(0).expand(k, 3)
         pitch_rad = math.radians(self.cfg.pitch_down_deg)
         roll = torch.zeros(k, device=self.device)
         pitch = torch.full((k,), pitch_rad, device=self.device)

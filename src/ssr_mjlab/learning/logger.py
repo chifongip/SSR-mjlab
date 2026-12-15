@@ -159,6 +159,8 @@ class SsrLogger:
         self.cur_reward_f_sum = torch.zeros(num_envs, dtype=torch.float32, device=self.device)
         self.cur_reward_s_sum = torch.zeros(num_envs, dtype=torch.float32, device=self.device)
         self.cur_episode_length = torch.zeros(num_envs, dtype=torch.float32, device=self.device)
+        # Per-iteration completed-episode sums [rew, rew_l, rew_f, rew_s, len, count] for DDP sync
+        self._iter_ep_stats = torch.zeros(6, dtype=torch.float64, device=self.device)
 
         # Per-iteration accumulators for step extras (cleared after each log())
         self._reward_term_sums: dict[str, float] = {}
@@ -199,6 +201,13 @@ class SsrLogger:
                 except Exception:
                     pass
 
+    def _is_ddp_active(self) -> bool:
+        return (
+            self.dist_ctx.is_distributed
+            and self.dist_ctx.world_size > 1
+            and dist.is_initialized()
+        )
+
     def process_env_step(
         self,
         rewards: dict[str, torch.Tensor],
@@ -206,7 +215,8 @@ class SsrLogger:
         extras: dict[str, Any],
     ) -> None:
         """Accumulate per-step rewards, episode lengths, reward terms, and termination reasons."""
-        if self.disable_logs:
+        ddp_active = self._is_ddp_active()
+        if self.disable_logs and not ddp_active:
             return
 
         r_l = rewards["locomotion"]
@@ -225,12 +235,22 @@ class SsrLogger:
         done_mask = dones > 0
         if done_mask.any():
             new_ids = done_mask.nonzero(as_tuple=False).squeeze(-1)
-            self.rewbuffer.extend(self.cur_reward_sum[new_ids].detach().cpu().tolist())
-            self.rew_l_buffer.extend(self.cur_reward_l_sum[new_ids].detach().cpu().tolist())
-            self.rew_f_buffer.extend(self.cur_reward_f_sum[new_ids].detach().cpu().tolist())
-            if self.cfg.use_amp:
-                self.rew_s_buffer.extend(self.cur_reward_s_sum[new_ids].detach().cpu().tolist())
-            self.lenbuffer.extend(self.cur_episode_length[new_ids].detach().cpu().tolist())
+            self._iter_ep_stats[0] += self.cur_reward_sum[new_ids].sum().to(torch.float64)
+            self._iter_ep_stats[1] += self.cur_reward_l_sum[new_ids].sum().to(torch.float64)
+            self._iter_ep_stats[2] += self.cur_reward_f_sum[new_ids].sum().to(torch.float64)
+            self._iter_ep_stats[3] += self.cur_reward_s_sum[new_ids].sum().to(torch.float64)
+            self._iter_ep_stats[4] += self.cur_episode_length[new_ids].sum().to(torch.float64)
+            self._iter_ep_stats[5] += float(new_ids.numel())
+
+            if not ddp_active and not self.disable_logs:
+                self.rewbuffer.extend(self.cur_reward_sum[new_ids].detach().cpu().tolist())
+                self.rew_l_buffer.extend(self.cur_reward_l_sum[new_ids].detach().cpu().tolist())
+                self.rew_f_buffer.extend(self.cur_reward_f_sum[new_ids].detach().cpu().tolist())
+                if self.cfg.use_amp:
+                    self.rew_s_buffer.extend(
+                        self.cur_reward_s_sum[new_ids].detach().cpu().tolist()
+                    )
+                self.lenbuffer.extend(self.cur_episode_length[new_ids].detach().cpu().tolist())
 
             self.cur_reward_sum[new_ids] = 0.0
             self.cur_reward_l_sum[new_ids] = 0.0
@@ -238,24 +258,32 @@ class SsrLogger:
             self.cur_reward_s_sum[new_ids] = 0.0
             self.cur_episode_length[new_ids] = 0.0
 
-            # Accumulate termination reason counts over reset events
-            term_reasons = extras.get("terminations")
-            if isinstance(term_reasons, dict):
-                num_resets = float(new_ids.numel())
-                self._term_total_resets += num_resets
-                for reason_name, reason_mask in term_reasons.items():
-                    count = float((reason_mask & done_mask).sum().item())
-                    self._term_reason_counts[reason_name] = (
-                        self._term_reason_counts.get(reason_name, 0.0) + count
-                    )
+            # Accumulate termination reason counts over reset events (rank 0)
+            if not self.disable_logs:
+                term_reasons = extras.get("terminations")
+                if isinstance(term_reasons, dict):
+                    num_resets = float(new_ids.numel())
+                    self._term_total_resets += num_resets
+                    for reason_name, reason_mask in term_reasons.items():
+                        count = float((reason_mask & done_mask).sum().item())
+                        self._term_reason_counts[reason_name] = (
+                            self._term_reason_counts.get(reason_name, 0.0) + count
+                        )
 
-        # Accumulate per-term locomotion reward breakdown
-        reward_terms = extras.get("reward_terms")
-        if isinstance(reward_terms, dict) and reward_terms:
-            self._reward_term_steps += 1
-            for term_name, term_val in reward_terms.items():
-                val = float(term_val.item()) if isinstance(term_val, torch.Tensor) else float(term_val)
-                self._reward_term_sums[term_name] = self._reward_term_sums.get(term_name, 0.0) + val
+        # Accumulate per-term locomotion reward breakdown (rank 0)
+        if not self.disable_logs:
+            reward_terms = extras.get("reward_terms")
+            if isinstance(reward_terms, dict) and reward_terms:
+                self._reward_term_steps += 1
+                for term_name, term_val in reward_terms.items():
+                    val = (
+                        float(term_val.item())
+                        if isinstance(term_val, torch.Tensor)
+                        else float(term_val)
+                    )
+                    self._reward_term_sums[term_name] = (
+                        self._reward_term_sums.get(term_name, 0.0) + val
+                    )
 
     def log(
         self,
@@ -274,6 +302,19 @@ class SsrLogger:
         pad: int = 40,
     ) -> dict[str, float]:
         """Write structured scalars to TensorBoard/W&B and print a formatted console block."""
+        if self._is_ddp_active():
+            dist.all_reduce(self._iter_ep_stats, op=dist.ReduceOp.SUM)
+            ep_count = float(self._iter_ep_stats[5].item())
+            if not self.disable_logs and ep_count > 0.0:
+                inv_cnt = 1.0 / ep_count
+                self.rewbuffer.append(float(self._iter_ep_stats[0].item()) * inv_cnt)
+                self.rew_l_buffer.append(float(self._iter_ep_stats[1].item()) * inv_cnt)
+                self.rew_f_buffer.append(float(self._iter_ep_stats[2].item()) * inv_cnt)
+                if self.cfg.use_amp:
+                    self.rew_s_buffer.append(float(self._iter_ep_stats[3].item()) * inv_cnt)
+                self.lenbuffer.append(float(self._iter_ep_stats[4].item()) * inv_cnt)
+        self._iter_ep_stats.zero_()
+
         if self.disable_logs:
             return {}
 

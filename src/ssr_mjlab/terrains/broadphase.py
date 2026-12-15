@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import cache
+import gc
 from threading import Lock
 from unittest.mock import patch
 
@@ -12,6 +14,18 @@ import warp as wp
 from mujoco_warp._src import collision_driver
 
 _CAPTURE_LOCK = Lock()
+
+
+@contextmanager
+def _suspend_gc():
+    """Temporarily disable Python GC around CUDA graph capture."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
 
 
 @wp.struct
@@ -311,7 +325,7 @@ class TerrainBroadphase:
                         original(model, data, context, awake_prev)
 
                 with patch.object(collision_driver, "nxn_broadphase", search):
-                    with wp.ScopedCapture() as capture_graph:
+                    with _suspend_gc(), wp.ScopedCapture() as capture_graph:
                         operation(sim.wp_model, sim.wp_data)
                 return capture_graph.graph
 

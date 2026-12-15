@@ -13,6 +13,18 @@ _S_Y = (1.0, -1.0, 1.0)  # linear velocity, projected gravity, position vectors
 _S_W = (-1.0, 1.0, -1.0)  # angular velocity
 _S_U = (1.0, -1.0, -1.0)  # velocity command [vx, vy, wz]
 
+_SIGN_TENSOR_CACHE: dict[tuple[tuple[float, ...], torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _sign_tensor(ref: torch.Tensor, values: tuple[float, ...]) -> torch.Tensor:
+    """Return a cached constant sign tensor matching `ref`'s device and dtype."""
+    key = (values, ref.device, ref.dtype)
+    cached = _SIGN_TENSOR_CACHE.get(key)
+    if cached is None:
+        cached = torch.tensor(values, device=ref.device, dtype=ref.dtype)
+        _SIGN_TENSOR_CACHE[key] = cached
+    return cached
+
 
 def mirror_channels(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Apply primitive channel-group swap M_c([X_L, X_R]) = [X_R, X_L] along `dim`."""
@@ -37,8 +49,8 @@ def symmetric_concat(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 
 def mirror_joint_block(x: torch.Tensor) -> torch.Tensor:
     """Apply F(x) to canonical 21-DoF joint vector [leg_R(6), leg_L(6), waist(1), arm_R(4), arm_L(4)]."""
-    s_leg = x.new_tensor(_S_LEG)
-    s_arm = x.new_tensor(_S_ARM)
+    s_leg = _sign_tensor(x, _S_LEG)
+    s_arm = _sign_tensor(x, _S_ARM)
     leg_r = x[..., 0:6]
     leg_l = x[..., 6:12]
     waist = x[..., 12:13]
@@ -63,14 +75,14 @@ def mirror_action(a: torch.Tensor) -> torch.Tensor:
 
 def mirror_velocity(v: torch.Tensor) -> torch.Tensor:
     """M_v(v) = v * [1, -1, 1]."""
-    return v * v.new_tensor(_S_Y)
+    return v * _sign_tensor(v, _S_Y)
 
 
 def mirror_proprio(o_p: torch.Tensor) -> torch.Tensor:
     """M_p(o^p_t) for single-frame [..., 72] or history [..., h, 72] proprioception."""
-    s_w = o_p.new_tensor(_S_W)
-    s_y = o_p.new_tensor(_S_Y)
-    s_u = o_p.new_tensor(_S_U)
+    s_w = _sign_tensor(o_p, _S_W)
+    s_y = _sign_tensor(o_p, _S_Y)
+    s_u = _sign_tensor(o_p, _S_U)
     omega = o_p[..., 0:3] * s_w
     g = o_p[..., 3:6] * s_y
     u = o_p[..., 6:9] * s_u
@@ -89,11 +101,11 @@ def reorganize_proprio_history(o_p_hist: torch.Tensor) -> torch.Tensor:
     if d != 72:
         raise ValueError(f"Expected 72-dim proprioception, got {d}")
 
-    s_w = o_p_hist.new_tensor(_S_W)
-    s_y = o_p_hist.new_tensor(_S_Y)
-    s_u = o_p_hist.new_tensor(_S_U)
-    s_leg = o_p_hist.new_tensor(_S_LEG)
-    s_arm = o_p_hist.new_tensor(_S_ARM)
+    s_w = _sign_tensor(o_p_hist, _S_W)
+    s_y = _sign_tensor(o_p_hist, _S_Y)
+    s_u = _sign_tensor(o_p_hist, _S_U)
+    s_leg = _sign_tensor(o_p_hist, _S_LEG)
+    s_arm = _sign_tensor(o_p_hist, _S_ARM)
 
     omega = o_p_hist[..., 0:3]
     g = o_p_hist[..., 3:6]
@@ -145,7 +157,7 @@ def mirror_actor_obs(o_a: torch.Tensor) -> torch.Tensor:
 
 def _mirror_lr_3d_pair(x: torch.Tensor) -> torch.Tensor:
     """Swap [right(3), left(3)] and flip lateral y sign."""
-    s_y = x.new_tensor(_S_Y)
+    s_y = _sign_tensor(x, _S_Y)
     r = x[..., 0:3]
     l = x[..., 3:6]
     return torch.cat([l * s_y, r * s_y], dim=-1)
@@ -176,8 +188,8 @@ def mirror_privileged_state(s: torch.Tensor) -> torch.Tensor:
 
 def mirror_amp_frame(f: torch.Tensor) -> torch.Tensor:
     """Mirror 63-dim single AMP frame [g(3), v(3), omega(3), q(21), dq(21), p^h(6), p^f(6)]."""
-    s_y = f.new_tensor(_S_Y)
-    s_w = f.new_tensor(_S_W)
+    s_y = _sign_tensor(f, _S_Y)
+    s_w = _sign_tensor(f, _S_W)
     return torch.cat(
         [
             f[..., 0:3] * s_y,

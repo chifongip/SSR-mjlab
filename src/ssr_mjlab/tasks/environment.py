@@ -337,7 +337,9 @@ class SsrEnv(ManagerBasedRlEnv):
             "style": r_s * self.step_dt,
         }
         self.reward_buf = rewards["locomotion"]
-        self.extras["reward_terms"] = {k: v.mean().item() for k, v in reward_terms.items()}
+        term_keys = list(reward_terms.keys())
+        term_means = torch.stack([reward_terms[k] for k in term_keys]).mean(dim=-1).tolist()
+        self.extras["reward_terms"] = dict(zip(term_keys, term_means))
         self.extras["pre_reset_root_pos_w"] = robot.data.root_link_pos_w.clone()
         self.extras["pre_reset_root_quat_w"] = robot.data.root_link_quat_w.clone()
         self.extras["pre_reset_foot_sole_pos_w"] = self.foot_sole_pos_w.clone()
@@ -347,6 +349,7 @@ class SsrEnv(ManagerBasedRlEnv):
         self.extras["pre_reset_foot_contact"] = self.foot_contacts_binary.clone()
         self.extras["pre_reset_foot_contact_forces_w"] = self.foot_contact_forces_w.clone()
         self.extras["pre_reset_dof_vel"] = robot.data.joint_vel[:, jctrl.joint_ids].clone()
+        self.extras["pre_reset_torques"] = jctrl.torques.clone()
         self.extras["final_obs"] = {
             "proprio": proprio_pre,
             "privileged": priv_pre,
@@ -375,6 +378,7 @@ class SsrEnv(ManagerBasedRlEnv):
             self.scene.write_data_to_sim(env_ids=reset_ids)
 
         if len(reset_ids) > 0 or self._cvel_dirty:
+            was_cvel_dirty = self._cvel_dirty
             if self.terrain_broadphase is not None:
                 self.terrain_broadphase.forward_after_reset()
             else:
@@ -394,13 +398,13 @@ class SsrEnv(ManagerBasedRlEnv):
             proprio_post = compute_proprio(self)
             priv_post = compute_privileged_state(self, proprio_post)
             amp_frame_post = compute_amp_frame(self, proprio_post, priv_post)
-            if len(reset_ids) > 0:
-                self.proprio_history.reset(reset_ids, proprio_post)
-                self.amp_history.reset(reset_ids, amp_frame_post)
-            else:
+            if was_cvel_dirty:
                 # An interval push changed base velocity cvel on active envs; update newest frame
                 self.proprio_history.buffer[:, -1] = proprio_post
                 self.amp_history.buffer[:, -1] = amp_frame_post
+            if len(reset_ids) > 0:
+                self.proprio_history.reset(reset_ids, proprio_post)
+                self.amp_history.reset(reset_ids, amp_frame_post)
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
             proprio_out, priv_out, amp_frame_out = proprio_post, priv_post, amp_frame_post

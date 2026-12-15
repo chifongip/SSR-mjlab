@@ -66,7 +66,7 @@ def ssr_depth_self_occlusion_kernel(
 
         t_l = float(0.0)
         if wp.mesh_query_ray(
-            link_mesh_ids[j], ro_l, rd_l, max_ter_t, t_l, u, v, sign, n, f
+            link_mesh_ids[j], ro_l, rd_l, t_ter, t_l, u, v, sign, n, f
         ):
             if t_l >= 0.0 and t_l < t_occ:
                 t_occ = t_l

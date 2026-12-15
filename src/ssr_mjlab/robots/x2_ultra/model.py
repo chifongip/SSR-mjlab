@@ -275,7 +275,7 @@ def _add_ssr_sites_and_weld_waist(root: ET.Element) -> None:
                 b.remove(j)
 
     # Transfer torso_link directly under waist_yaw_link with waist_pitch_link's offset,
-    # and merge waist_pitch_link's inertial + visuals into torso_link.
+    # and merge waist_pitch_link's inertial + visuals into waist_yaw_link below.
     wp_pos, wp_rot = _element_transform(waist_pitch)
     t_pos, t_rot = _element_transform(torso)
     combined_pos = wp_pos + wp_rot.apply(t_pos)
