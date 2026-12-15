@@ -33,6 +33,7 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     depth_cfg: SsrDepthCameraCfg = field(default_factory=SsrDepthCameraCfg)
     enable_depth: bool = True
     enable_domain_randomization: bool = True
+    enable_proprio_noise: bool = False  # Not listed in Table 10; opt-in sensor noise
     spatial_broadphase: bool = True
     use_amp: bool = False  # Disabled by default until an AMP dataset is attached
     proprio_history_len: int = 5
@@ -52,6 +53,7 @@ def make_ssr_env_cfg(
     terrain_cfg: SsrTerrainCfg | None = None,
     enable_depth: bool = True,
     enable_dr: bool = True,
+    enable_proprio_noise: bool = False,
     use_amp: bool = False,
     spatial_broadphase: bool = True,
     seed: int = 1,
@@ -131,6 +133,7 @@ def make_ssr_env_cfg(
         depth_cfg=dcfg,
         enable_depth=enable_depth,
         enable_domain_randomization=enable_dr,
+        enable_proprio_noise=enable_proprio_noise,
         spatial_broadphase=spatial_broadphase,
         use_amp=use_amp,
     )

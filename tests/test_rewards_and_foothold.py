@@ -355,7 +355,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 self.assertGreaterEqual(float(extras["reward_terms"]["action_rate"]), -5000.0)
                 self.assertGreaterEqual(float(extras["reward_terms"]["smoothness"]), -10000.0)
 
-            # 2. single_support 2-step OR filter & max_stance_s anti-stalling guard
+            # 2. Table 6 single_support 0.2 s (10-step) window & max_stance_s anti-stalling guard
             env.reset()
             env.ssr_commands.set_fixed_command(0.8, 0.0)
             env.ssr_commands.update(
@@ -371,15 +371,18 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             _, t0 = env.ssr_rewards.compute_locomotion(env)
             self.assertEqual(float(t0["single_support"][0].item()), 0.0)
 
-            # Single-step micro-unload (1 control step = 20 ms) must NOT trigger single_support
+            # Single-step liftoff (1 control step = 20 ms) immediately triggers Table 6's 0.2 s window (+0.2)
             env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
             _, t1 = env.ssr_rewards.compute_locomotion(env)
-            self.assertEqual(float(t1["single_support"][0].item()), 0.0)
+            self.assertAlmostEqual(float(t1["single_support"][0].item()), 0.2, places=5)
 
-            # Second consecutive step off ground (>= 40 ms) DOES trigger single_support
-            env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
-            _, t2 = env.ssr_rewards.compute_locomotion(env)
-            self.assertAlmostEqual(float(t2["single_support"][0].item()), 0.2, places=5)
+            # Returning to double-support keeps +0.2 alive for 9 more steps (total 10 steps = 0.2 s), then expires on step 10
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            for _ in range(9):
+                _, t_win = env.ssr_rewards.compute_locomotion(env)
+                self.assertAlmostEqual(float(t_win["single_support"][0].item()), 0.2, places=5)
+            _, t_exp = env.ssr_rewards.compute_locomotion(env)
+            self.assertEqual(float(t_exp["single_support"][0].item()), 0.0)
 
             # Prolonged single-foot hovering past max_stance_s (1.2 s = 60 steps) + 0.2 s window expires -> 0.0
             for _ in range(75):
@@ -400,6 +403,93 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertAlmostEqual(float(t_zero["single_support"][0].item()), 0.2, places=5)
         finally:
             env.close()
+
+
+    def test_slope_backward_spawn_world_x_projection_and_opt_in_proprio_noise(self) -> None:
+        import math
+        from ssr_mjlab.tasks import pin_env_to_tile
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=13)
+
+        # 1. Slope backward spawn on right end pad + Appendix A.2 exact world-X velocity projection
+        cfg_default = make_ssr_env_cfg(
+            num_envs=2,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=True,
+            spatial_broadphase=False,
+            seed=3,
+        )
+        self.assertFalse(cfg_default.enable_proprio_noise)
+        env_default = SsrEnv(cfg_default, device=device)
+        try:
+            col_idx, lvl_idx = pin_env_to_tile(env_default, "slope", 2, speed=0.8, jitter=0.0)
+            x0, x1, _, _ = env_default._generated_terrain.tile_bounds[lvl_idx, col_idx]
+            root_x_fwd = float(env_default.scene["robot"].data.root_link_pos_w[0, 0].item())
+            root_z_fwd = float(env_default.scene["robot"].data.root_link_pos_w[0, 2].item())
+            self.assertAlmostEqual(root_x_fwd, float(x0) + 0.5 * tcfg.start_pad_length, delta=1e-4)
+            self.assertAlmostEqual(root_z_fwd, 0.68, delta=1e-4)
+
+            # Negative Slope command spawns on right end pad (x1 - 0.60) so robot has full tile to back across
+            pin_env_to_tile(env_default, "slope", 2, speed=-0.8, jitter=0.0)
+            root_x_back = float(env_default.scene["robot"].data.root_link_pos_w[0, 0].item())
+            self.assertAlmostEqual(root_x_back, float(x1) - 0.5 * tcfg.end_pad_length, delta=1e-4)
+            self.assertAlmostEqual(
+                float(env_default.ssr_curriculum.spawn_x[0].item()), root_x_back, delta=1e-4
+            )
+
+            # Table 10 default: enable_dr=True without enable_proprio_noise keeps proprio == privileged[:, :72]
+            obs_def = env_default.get_observations()
+            self.assertTrue(torch.equal(obs_def["proprio"], obs_def["privileged"][:, :72]))
+
+            # Appendix A.2: at yaw = 80 deg with fwd = 1.0 m/s, [vx, vy] rotates back to pure world +X (vy_w == 0)
+            yaw_80 = math.radians(80.0)
+            q_80 = torch.tensor(
+                [[math.cos(0.5 * yaw_80), 0.0, 0.0, math.sin(0.5 * yaw_80)]], device=device
+            ).expand(2, 4)
+            env_default.ssr_commands.set_fixed_command(1.0, yaw_80)
+            cmds = env_default.ssr_commands.update(
+                0.0,
+                q_80,
+                env_default.ssr_curriculum.terrain_types,
+                torch.zeros(2, dtype=torch.bool, device=device),
+            )
+            vx_b = float(cmds[0, 0].item())
+            vy_b = float(cmds[0, 1].item())
+            vx_w = vx_b * math.cos(yaw_80) - vy_b * math.sin(yaw_80)
+            vy_w = vx_b * math.sin(yaw_80) + vy_b * math.cos(yaw_80)
+            self.assertAlmostEqual(vx_w, 1.0, delta=1e-5)
+            self.assertAlmostEqual(vy_w, 0.0, delta=1e-5)
+        finally:
+            env_default.close()
+
+        # 2. Opt-in proprioception sensor noise (enable_proprio_noise=True) keeps privileged[:, :72] clean
+        cfg_noisy = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=True,
+            enable_proprio_noise=True,
+            spatial_broadphase=False,
+            seed=4,
+        )
+        env_noisy = SsrEnv(cfg_noisy, device=device)
+        try:
+            obs, _ = env_noisy.reset()
+            diff = (obs["proprio"] - obs["privileged"][:, :72]).abs()
+            self.assertGreater(float(diff[:, 0:6].max().item()), 1e-5)
+            self.assertGreater(float(diff[:, 9:51].max().item()), 1e-5)
+            self.assertEqual(float(diff[:, 6:9].max().item()), 0.0)
+            self.assertEqual(float(diff[:, 51:72].max().item()), 0.0)
+            self.assertTrue(torch.equal(obs["proprio"], obs["proprio_history"][:, -1]))
+
+            env_noisy.episode_length_buf[0] = env_noisy.max_episode_length - 1
+            obs2, _, dones2, _ = env_noisy.step(torch.zeros(4, NUM_ACTIONS, device=device))
+            self.assertTrue(bool(dones2[0].item()))
+            self.assertTrue(torch.equal(obs2["proprio"], obs2["proprio_history"][:, -1]))
+        finally:
+            env_noisy.close()
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ from ssr_mjlab.robots.x2_ultra import (
     CONTROL_DECIMATION,
     DEFAULT_JOINT_POS,
     EXCLUDED_JOINTS,
+    JOINT_FRICTIONLOSS,
+    JOINT_SOFT_LIMIT_FACTOR,
     MIRROR_JOINT_SIGNS,
     NUM_ACTIONS,
     PHYSICS_DT,
@@ -53,6 +55,10 @@ class TestX2UltraRobot(unittest.TestCase):
         self.assertEqual(set(joint_names), set(CANONICAL_JOINT_NAMES))
         for excluded in EXCLUDED_JOINTS:
             self.assertNotIn(excluded, joint_names)
+        # Floating base 6 DoFs have 0 frictionloss; 21 driven joints use JOINT_FRICTIONLOSS
+        self.assertTrue(np.allclose(model.dof_frictionloss[:6], 0.0))
+        self.assertTrue(np.allclose(model.dof_frictionloss[6:], JOINT_FRICTIONLOSS))
+        self.assertAlmostEqual(JOINT_SOFT_LIMIT_FACTOR, 0.98, places=5)
 
     def test_total_mass_conservation(self) -> None:
         source_root = ET.parse(get_x2_source_dir() / "x2_ultra.xml").getroot()

@@ -17,6 +17,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
 
 
 _CMD_SCALE_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_PROPRIO_NOISE_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 
 def _cmd_scale_tensor(ref: torch.Tensor) -> torch.Tensor:
@@ -25,6 +26,23 @@ def _cmd_scale_tensor(ref: torch.Tensor) -> torch.Tensor:
     if cached is None:
         cached = torch.tensor(OBS_SCALE_CMD, device=ref.device, dtype=ref.dtype)
         _CMD_SCALE_CACHE[key] = cached
+    return cached
+
+
+def _proprio_noise_scale_tensor(ref: torch.Tensor) -> torch.Tensor:
+    """Scaled uniform half-range noise per 72-dim proprioception entry (legged_gym convention)."""
+    key = (ref.device, ref.dtype)
+    cached = _PROPRIO_NOISE_CACHE.get(key)
+    if cached is None:
+        vec = torch.zeros(72, device=ref.device, dtype=ref.dtype)
+        vec[0:3] = 0.2 * OBS_SCALE_ANG_VEL  # +/-0.2 rad/s -> +/-0.05
+        vec[3:6] = 0.03  # projected gravity +/-0.03
+        # cmd [6:9] = 0.0
+        vec[9:30] = 0.01 * OBS_SCALE_DOF_POS  # +/-0.01 rad
+        vec[30:51] = 1.5 * OBS_SCALE_DOF_VEL  # +/-1.5 rad/s -> +/-0.075
+        # prev_act [51:72] = 0.0
+        _PROPRIO_NOISE_CACHE[key] = vec
+        cached = vec
     return cached
 
 
@@ -46,8 +64,8 @@ def _world_vels_in_base_frame(
     return quat_apply_inverse(q, vels_w).reshape(root_quat_w.shape[0], -1)
 
 
-def compute_proprio(env) -> torch.Tensor:
-    """Compute scaled, centered current proprioception o^p_t of shape [N, 72]."""
+def compute_proprio_pair(env) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (noisy_or_clean_proprio, clean_proprio) of shape [N, 72]."""
     robot = env.scene["robot"]
     joint_ctrl = env.action_manager.get_term("joint_control")
     jids = joint_ctrl.joint_ids
@@ -58,9 +76,32 @@ def compute_proprio(env) -> torch.Tensor:
     q = (robot.data.joint_pos[:, jids] - joint_ctrl.standing_pos) * OBS_SCALE_DOF_POS  # [N, 21]
     dq = robot.data.joint_vel[:, jids] * OBS_SCALE_DOF_VEL  # [N, 21]
     prev_act = joint_ctrl.clipped_actions * OBS_SCALE_PREV_ACTION  # [N, 21]
-    return torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1).clamp(
+    clean = torch.cat([omega_b, g_b, cmd, q, dq, prev_act], dim=-1).clamp(
         -OBS_CLIP, OBS_CLIP
     )
+    if getattr(env.cfg, "enable_proprio_noise", False):
+        noise_scale = _proprio_noise_scale_tensor(clean)
+        noisy = (
+            clean + torch.empty_like(clean).uniform_(-1.0, 1.0) * noise_scale
+        ).clamp(-OBS_CLIP, OBS_CLIP)
+        return noisy, clean
+    return clean, clean
+
+
+def compute_proprio(env, *, add_noise: bool | None = None) -> torch.Tensor:
+    """Compute scaled, centered current proprioception o^p_t of shape [N, 72]."""
+    noisy, clean = compute_proprio_pair(env)
+    use_noise = (
+        bool(getattr(env.cfg, "enable_proprio_noise", False))
+        if add_noise is None
+        else bool(add_noise)
+    )
+    if use_noise and not getattr(env.cfg, "enable_proprio_noise", False):
+        noise_scale = _proprio_noise_scale_tensor(clean)
+        return (
+            clean + torch.empty_like(clean).uniform_(-1.0, 1.0) * noise_scale
+        ).clamp(-OBS_CLIP, OBS_CLIP)
+    return noisy if use_noise else clean
 
 
 def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:

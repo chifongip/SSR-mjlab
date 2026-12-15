@@ -26,7 +26,7 @@ from ssr_mjlab.tasks.observations import (
     RollingFrameHistory,
     compute_amp_frame,
     compute_privileged_state,
-    compute_proprio,
+    compute_proprio_pair,
 )
 from ssr_mjlab.tasks.rewards import SsrRewardComputer
 from ssr_mjlab.tasks.terminations import compute_terminations
@@ -173,9 +173,9 @@ class SsrEnv(ManagerBasedRlEnv):
 
     def _collect_obs(self, *, push_history: bool) -> dict[str, torch.Tensor]:
         self._update_foot_contacts()
-        proprio = compute_proprio(self)
-        privileged = compute_privileged_state(self, proprio)
-        amp_frame = compute_amp_frame(self, proprio, privileged)
+        proprio, proprio_clean = compute_proprio_pair(self)
+        privileged = compute_privileged_state(self, proprio_clean)
+        amp_frame = compute_amp_frame(self, proprio_clean, privileged)
         depth = self._render_depth()
 
         if push_history:
@@ -196,7 +196,11 @@ class SsrEnv(ManagerBasedRlEnv):
             return
         robot = self.scene["robot"]
         jctrl = self.action_manager.get_term("joint_control")
-        spawns = self.ssr_curriculum.get_spawn_origins(env_ids)
+        spawns = self.ssr_curriculum.get_spawn_origins(
+            env_ids,
+            world_fwd_speed=self.ssr_commands.world_fwd_speed,
+            end_pad_length=self.cfg.terrain_cfg.end_pad_length,
+        )
 
         root_state = torch.zeros(len(env_ids), 13, device=self.device)
         root_state[:, 0] = spawns[:, 0]
@@ -218,15 +222,15 @@ class SsrEnv(ManagerBasedRlEnv):
         super()._reset_idx(env_ids)
         if len(env_ids) == 0:
             return
-        self._place_envs_on_tiles(env_ids)
-        if self.depth_camera is not None:
-            self.depth_camera.reset(env_ids)
-        self.ssr_rewards.reset(env_ids)
         self.ssr_commands.resample(
             env_ids,
             self.ssr_curriculum.terrain_types,
             self.ssr_curriculum.cleared_max_level,
         )
+        self._place_envs_on_tiles(env_ids)
+        if self.depth_camera is not None:
+            self.depth_camera.reset(env_ids)
+        self.ssr_rewards.reset(env_ids)
 
     def reset(self, *, env_ids: torch.Tensor | None = None, **kwargs):
         self.extras["log"] = {}
@@ -254,9 +258,9 @@ class SsrEnv(ManagerBasedRlEnv):
             self.ssr_curriculum.cleared_max_level,
         )
         self._update_foot_contacts()
-        proprio = compute_proprio(self)
-        privileged = compute_privileged_state(self, proprio)
-        amp_frame = compute_amp_frame(self, proprio, privileged)
+        proprio, proprio_clean = compute_proprio_pair(self)
+        privileged = compute_privileged_state(self, proprio_clean)
+        amp_frame = compute_amp_frame(self, proprio_clean, privileged)
         self.proprio_history.reset(ids, proprio)
         self.amp_history.reset(ids, amp_frame)
         depth = self._render_depth()
@@ -336,9 +340,9 @@ class SsrEnv(ManagerBasedRlEnv):
             self, imagined_mu_b=imagined_mu_b, imagined_sigma=imagined_sigma
         )
         # Compute pre-reset observations ONCE BEFORE resets or interval velocity pushes
-        proprio_pre = compute_proprio(self)
-        priv_pre = compute_privileged_state(self, proprio_pre)
-        amp_frame_pre = compute_amp_frame(self, proprio_pre, priv_pre)
+        proprio_pre, proprio_clean_pre = compute_proprio_pair(self)
+        priv_pre = compute_privileged_state(self, proprio_clean_pre)
+        amp_frame_pre = compute_amp_frame(self, proprio_clean_pre, priv_pre)
         p_hist = self.proprio_history.push(proprio_pre)
         a_hist = self.amp_history.push(amp_frame_pre)
         amp_obs_pre = a_hist.reshape(self.num_envs, -1).clone()
@@ -369,7 +373,7 @@ class SsrEnv(ManagerBasedRlEnv):
         self.extras["pre_reset_dof_vel"] = robot.data.joint_vel[:, jctrl.joint_ids].clone()
         self.extras["pre_reset_torques"] = jctrl.torques.clone()
         self.extras["final_obs"] = {
-            "proprio": proprio_pre,
+            "proprio": proprio_clean_pre,
             "privileged": priv_pre,
             "amp_obs": amp_obs_pre,
             "amp_frame": amp_frame_pre,
@@ -413,19 +417,26 @@ class SsrEnv(ManagerBasedRlEnv):
                 )
                 self._update_foot_contacts()
 
-            proprio_post = compute_proprio(self)
-            priv_post = compute_privileged_state(self, proprio_post)
-            amp_frame_post = compute_amp_frame(self, proprio_post, priv_post)
+            proprio_post, proprio_clean_post = compute_proprio_pair(self)
+            priv_post = compute_privileged_state(self, proprio_clean_post)
+            amp_frame_post = compute_amp_frame(self, proprio_clean_post, priv_post)
             if was_cvel_dirty:
                 # An interval push changed base velocity cvel on active envs; update newest frame
                 self.proprio_history.buffer[:, -1] = proprio_post
                 self.amp_history.buffer[:, -1] = amp_frame_post
+                proprio_out, priv_out, amp_frame_out = proprio_post, priv_post, amp_frame_post
+            else:
+                proprio_out = proprio_pre.clone()
+                priv_out = priv_pre.clone()
+                amp_frame_out = amp_frame_pre.clone()
+                proprio_out[reset_ids] = proprio_post[reset_ids]
+                priv_out[reset_ids] = priv_post[reset_ids]
+                amp_frame_out[reset_ids] = amp_frame_post[reset_ids]
             if len(reset_ids) > 0:
                 self.proprio_history.reset(reset_ids, proprio_post)
                 self.amp_history.reset(reset_ids, amp_frame_post)
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
-            proprio_out, priv_out, amp_frame_out = proprio_post, priv_post, amp_frame_post
         else:
             proprio_out, priv_out, amp_frame_out = proprio_pre, priv_pre, amp_frame_pre
 

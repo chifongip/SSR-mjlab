@@ -99,10 +99,28 @@ class SsrCurriculum:
             self.foothold_active = True
         return self.foothold_active
 
-    def get_spawn_origins(self, env_ids: torch.Tensor) -> torch.Tensor:
-        origins = self.hf.tile_origins[
-            self.terrain_levels[env_ids], self.terrain_cols[env_ids]
-        ].clone()
+    def get_spawn_origins(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        world_fwd_speed: torch.Tensor | None = None,
+        end_pad_length: float = 1.2,
+    ) -> torch.Tensor:
+        rows = self.terrain_levels[env_ids]
+        cols = self.terrain_cols[env_ids]
+        origins = self.hf.tile_origins[rows, cols].clone()
+        if world_fwd_speed is not None:
+            is_slope_sub = self.hf.tile_is_slope[rows, cols]
+            back_slope = (
+                is_slope_sub
+                & (~self.cleared_max_level[env_ids])
+                & (world_fwd_speed[env_ids] < 0.0)
+            )
+            if back_slope.any():
+                tx1 = self.hf.tile_bounds[rows, cols, 1]
+                origins[:, 0] = torch.where(
+                    back_slope, tx1 - 0.5 * float(end_pad_length), origins[:, 0]
+                )
         # Small transverse jitter on the 4m wide start pad to avoid identical trajectories
         if self.spawn_y_jitter > 0.0:
             origins[:, 1] += torch.empty(len(env_ids), device=self.device).uniform_(

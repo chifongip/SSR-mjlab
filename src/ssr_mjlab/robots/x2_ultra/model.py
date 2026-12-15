@@ -20,6 +20,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     EXCLUDED_JOINTS,
     FOOT_SOLE_OFFSET,
     JOINT_ARMATURE,
+    JOINT_FRICTIONLOSS,
     JOINT_SOFT_LIMIT_FACTOR,
     WAIST_CAMERA_MOUNT,
 )
@@ -397,6 +398,10 @@ def build_x2_ultra_spec(
         else:
             geom.contype = 0
             geom.conaffinity = 0
+    for jnt in spec.joints:
+        if jnt.type != mujoco.mjtJoint.mjJNT_FREE:
+            jnt.armature = JOINT_ARMATURE
+            jnt.frictionloss = JOINT_FRICTIONLOSS
     return spec
 
 

@@ -133,19 +133,18 @@ class SsrRewardComputer:
         rel_feet_b = quat_apply_inverse(root_quat_w, rel_feet_w)
         d_y = rel_feet_b[:, 1].abs()
 
-        # 2-step OR contact filter + max_stance_s anti-stalling guard (aligned with CReF-mjlab)
-        # Blocks 1-step micro-unloads and prolonged single-leg hovering/pivoting without alternation.
-        filtered_contacts = contacts | self.prev_contacts
+        # Table 6 item 15: single-support indicator over 0.2 s (10-step) window
+        # with max_stance_s anti-stalling guard against prolonged single-leg hovering.
         is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
         is_moving = ~is_zero_cmd
-        active_contact = filtered_contacts & is_moving.unsqueeze(-1)
+        active_contact = contacts & is_moving.unsqueeze(-1)
         self._stance_time = torch.where(
             active_contact,
             self._stance_time + self.step_dt,
             torch.zeros_like(self._stance_time),
         )
         stance_ok = (self._stance_time <= self.max_stance_s + 1e-6).all(dim=-1)
-        single_contact = (filtered_contacts.sum(dim=-1) == 1) & stance_ok
+        single_contact = (contacts.sum(dim=-1) == 1) & stance_ok
         self._single_support_hist[:, :-1] = self._single_support_hist[:, 1:].clone()
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)
