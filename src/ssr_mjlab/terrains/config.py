@@ -132,6 +132,9 @@ class SsrTerrainCfg:
     # Table 3 difficulty ranges (level 0 -> level 19)
     slope_deg_range: tuple[float, float] = (0.0, 20.0)
     slope_roughness_range: tuple[float, float] = (0.01, 0.025)
+    slope_rough_grid_spacing: float = 0.05  # hfield vertex spacing (m)
+    slope_rough_noise_scale: float = 0.10  # coarse noise spacing (m), >= grid_spacing
+    slope_rough_edge_taper: float = 0.15  # X-boundary fade to 0 at start/end pad seams (m)
     stairs_length_range: tuple[float, float] = (0.40, 0.25)  # harder = shorter tread
     stairs_height_range: tuple[float, float] = (0.05, 0.20)
     discrete_height_range: tuple[float, float] = (0.05, 0.20)
@@ -147,6 +150,19 @@ class SsrTerrainCfg:
                 f"with positive sum, got {self.terrain_proportions}"
             )
         self.terrain_proportions = props
+        if self.slope_rough_grid_spacing <= 0.0:
+            raise ValueError(
+                f"slope_rough_grid_spacing must be > 0, got {self.slope_rough_grid_spacing}"
+            )
+        if self.slope_rough_noise_scale < self.slope_rough_grid_spacing:
+            raise ValueError(
+                f"slope_rough_noise_scale ({self.slope_rough_noise_scale}) must be >= "
+                f"slope_rough_grid_spacing ({self.slope_rough_grid_spacing})"
+            )
+        if self.slope_rough_edge_taper < 0.0:
+            raise ValueError(
+                f"slope_rough_edge_taper must be >= 0, got {self.slope_rough_edge_taper}"
+            )
 
     @property
     def num_rows(self) -> int:

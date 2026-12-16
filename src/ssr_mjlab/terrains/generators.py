@@ -228,6 +228,102 @@ def _build_smooth_slope(
     return wedge_idx
 
 
+def _sample_rough_noise(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    mid0: float,
+    mid1: float,
+    ty0: float,
+    ty1: float,
+    amp: float,
+    noise_scale: float,
+    edge_taper: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Sample bounded [-amp, +amp] continuous terrain noise with seamless X-boundary taper."""
+    nrow = len(ys)
+    ncol = len(xs)
+    if amp <= 0.0:
+        return np.zeros((nrow, ncol), dtype=np.float64)
+
+    span_x = mid1 - mid0
+    span_y = ty1 - ty0
+    dx = span_x / max(1, ncol - 1)
+    dy = span_y / max(1, nrow - 1)
+
+    if noise_scale <= max(dx, dy) + 1e-9:
+        noise = rng.uniform(-amp, amp, size=(nrow, ncol))
+    else:
+        cn_x = max(2, int(round(span_x / noise_scale)) + 1)
+        cn_y = max(2, int(round(span_y / noise_scale)) + 1)
+        coarse = rng.uniform(-amp, amp, size=(cn_y, cn_x))
+
+        ux = np.clip((xs - mid0) / max(span_x, 1e-9) * (cn_x - 1), 0.0, cn_x - 1 - 1e-12)
+        uy = np.clip((ys - ty0) / max(span_y, 1e-9) * (cn_y - 1), 0.0, cn_y - 1 - 1e-12)
+        ix = np.floor(ux).astype(np.int64)
+        iy = np.floor(uy).astype(np.int64)
+        wx = (ux - ix)[None, :]
+        wy = (uy - iy)[:, None]
+
+        c00 = coarse[iy[:, None], ix[None, :]]
+        c10 = coarse[iy[:, None], ix[None, :] + 1]
+        c01 = coarse[iy[:, None] + 1, ix[None, :]]
+        c11 = coarse[iy[:, None] + 1, ix[None, :] + 1]
+        noise = (1.0 - wy) * ((1.0 - wx) * c00 + wx * c10) + wy * (
+            (1.0 - wx) * c01 + wx * c11
+        )
+
+    if edge_taper > 0.0:
+        taper_x = np.clip(np.minimum(xs - mid0, mid1 - xs) / edge_taper, 0.0, 1.0)
+        noise = noise * taper_x[None, :]
+    return noise
+
+
+def _rasterize_hfield(
+    grid: np.ndarray,
+    ox: float,
+    oy: float,
+    res: float,
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z_verts: np.ndarray,
+) -> None:
+    """Rasterize a MuJoCo hfield (nrow, ncol) into `grid` using exact (0,0)-(1,1) triangulation."""
+    nx, ny = grid.shape
+    ix0 = max(0, int(np.ceil((x0 - ox) / res - 0.5 - 1e-9)))
+    ix1 = min(nx, int(np.floor((x1 - ox) / res - 0.5 + 1e-9)) + 1)
+    iy0 = max(0, int(np.ceil((y0 - oy) / res - 0.5 - 1e-9)))
+    iy1 = min(ny, int(np.floor((y1 - oy) / res - 0.5 + 1e-9)) + 1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return
+
+    nrow, ncol = z_verts.shape
+    dx = (x1 - x0) / max(1, ncol - 1)
+    dy = (y1 - y0) / max(1, nrow - 1)
+
+    xc = ox + (np.arange(ix0, ix1, dtype=np.float64) + 0.5) * res
+    yc = oy + (np.arange(iy0, iy1, dtype=np.float64) + 0.5) * res
+    fx = np.clip((xc - x0) / dx, 0.0, ncol - 1 - 1e-9)
+    fy = np.clip((yc - y0) / dy, 0.0, nrow - 1 - 1e-9)
+    c = np.floor(fx).astype(np.int64)
+    r = np.floor(fy).astype(np.int64)
+    u = (fx - c)[:, None]
+    v = (fy - r)[None, :]
+
+    h00 = z_verts[r[None, :], c[:, None]]
+    h10 = z_verts[r[None, :], c[:, None] + 1]
+    h01 = z_verts[r[None, :] + 1, c[:, None]]
+    h11 = z_verts[r[None, :] + 1, c[:, None] + 1]
+    z_tri = np.where(
+        u >= v,
+        h00 + u * (h10 - h00) + v * (h11 - h10),
+        h00 + v * (h01 - h00) + u * (h11 - h01),
+    )
+    grid[ix0:ix1, iy0:iy1] = z_tri.astype(np.float32)
+
+
 def _build_rough_slope(
     spec: mujoco.MjSpec,
     body: mujoco.MjsBody,
@@ -241,63 +337,61 @@ def _build_rough_slope(
     ty1: float,
     crest_z: float,
     amp: float,
+    grid_spacing: float,
+    noise_scale: float,
+    edge_taper: float,
     rgba: tuple[float, float, float, float],
     friction: float,
     rng: np.random.Generator,
-    wedge_idx: int,
-) -> int:
-    # Grid-aligned convex 8-vertex tilted wedge patches on ramps and boxes on crest (multiples of 0.025 m).
-    ramp_len = 2.0
-    r1_end = mid0 + ramp_len
-    r2_start = mid1 - ramp_len
-    z_bot = min(0.0, crest_z) - amp - 0.35
+    hfield_name: str,
+) -> None:
+    """Build a continuous rough slope using a native MuJoCo mjGEOM_HFIELD."""
+    span_x = mid1 - mid0
+    span_y = ty1 - ty0
+    ncol = max(2, int(round(span_x / grid_spacing)) + 1)
+    nrow = max(2, int(round(span_y / grid_spacing)) + 1)
+    xs = np.linspace(mid0, mid1, ncol, dtype=np.float64)
+    ys = np.linspace(ty0, ty1, nrow, dtype=np.float64)
 
-    n_ramp_x = 5  # 2.0 / 5 = 0.40 m (16 * 0.025 m)
-    n_crest_x = 4  # 1.3 / 4 = 0.325 m (13 * 0.025 m)
-    n_y = 8  # 4.0 / 8 = 0.50 m (20 * 0.025 m)
-    dy = (ty1 - ty0) / n_y
-    ramp_dx = ramp_len / n_ramp_x
-    flat_slope = abs(crest_z) < 1e-4
+    ramp_len = min(2.0, 0.5 * span_x)
+    t_in = np.clip((xs - mid0) / max(ramp_len, 1e-6), 0.0, 1.0)
+    t_out = np.clip((mid1 - xs) / max(ramp_len, 1e-6), 0.0, 1.0)
+    z_profile = crest_z * np.minimum(t_in, t_out)
 
-    def _emit_ramp_section(x_start: float, z_start: float, z_end: float) -> None:
-        nonlocal wedge_idx
-        for ix in range(n_ramp_x):
-            bx0 = x_start + ix * ramp_dx
-            bx1 = bx0 + ramp_dx
-            bz0 = _lerp(z_start, z_end, ix / n_ramp_x)
-            bz1 = _lerp(z_start, z_end, (ix + 1) / n_ramp_x)
-            for iy in range(n_y):
-                by0 = ty0 + iy * dy
-                by1 = by0 + dy
-                dz = float(rng.uniform(-amp, amp))
-                z0, z1 = bz0 + dz, bz1 + dz
-                if flat_slope:
-                    _add_box_geom(body, bx0, bx1, by0, by1, z_bot, z0, rgba, friction)
-                    _rasterize_box(height_grid, ox, oy, res, bx0, bx1, by0, by1, z0, overwrite=True)
-                else:
-                    _add_wedge_mesh(
-                        spec, body, f"ssr_slope_{wedge_idx}", bx0, bx1, by0, by1, z_bot, z0, z1, rgba, friction
-                    )
-                    wedge_idx += 1
-                    _rasterize_ramp_x(
-                        height_grid, ox, oy, res, bx0, bx1, by0, by1, z0, z1, overwrite=True
-                    )
+    noise = _sample_rough_noise(
+        xs, ys, mid0, mid1, ty0, ty1, amp, noise_scale, edge_taper, rng
+    )
+    z_world = z_profile[None, :] + noise
 
-    _emit_ramp_section(mid0, 0.0, crest_z)
+    z_min = float(z_world.min())
+    z_max = float(z_world.max())
+    z_diff = z_max - z_min
+    if z_diff <= 1e-6:
+        z_span = 1e-3
+        z_norm_f32 = np.zeros((nrow, ncol), dtype=np.float32)
+    else:
+        z_span = z_diff
+        z_norm_f32 = np.clip((z_world - z_min) / z_span, 0.0, 1.0).astype(np.float32)
 
-    crest_dx = (r2_start - r1_end) / n_crest_x
-    for ix in range(n_crest_x):
-        bx0 = r1_end + ix * crest_dx
-        bx1 = bx0 + crest_dx
-        for iy in range(n_y):
-            by0 = ty0 + iy * dy
-            by1 = by0 + dy
-            z_top = crest_z + float(rng.uniform(-amp, amp))
-            _add_box_geom(body, bx0, bx1, by0, by1, z_bot, z_top, rgba, friction)
-            _rasterize_box(height_grid, ox, oy, res, bx0, bx1, by0, by1, z_top, overwrite=True)
-
-    _emit_ramp_section(r2_start, crest_z, 0.0)
-    return wedge_idx
+    spec.add_hfield(
+        name=hfield_name,
+        nrow=nrow,
+        ncol=ncol,
+        size=[0.5 * span_x, 0.5 * span_y, z_span, 0.35],
+        userdata=z_norm_f32.ravel().tolist(),
+    )
+    body.add_geom(
+        type=mujoco.mjtGeom.mjGEOM_HFIELD,
+        hfieldname=hfield_name,
+        pos=[0.5 * (mid0 + mid1), 0.5 * (ty0 + ty1), z_min],
+        rgba=list(rgba),
+        contype=0,
+        conaffinity=1,
+        group=TERRAIN_GEOM_GROUP,
+        friction=[friction, 0.005, 0.0001],
+    )
+    z_verts = z_min + z_norm_f32.astype(np.float64) * z_span
+    _rasterize_hfield(height_grid, ox, oy, res, mid0, mid1, ty0, ty1, z_verts)
 
 
 def _build_stairs(
@@ -457,7 +551,7 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
                     cfg.slope_roughness_range[1],
                     difficulty,
                 )
-                wedge_idx = _build_rough_slope(
+                _build_rough_slope(
                     spec,
                     terrain_body,
                     height_grid,
@@ -470,10 +564,13 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
                     ty1,
                     crest_z,
                     amp,
+                    cfg.slope_rough_grid_spacing,
+                    cfg.slope_rough_noise_scale,
+                    cfg.slope_rough_edge_taper,
                     rgba,
                     cfg.friction,
                     rng,
-                    wedge_idx,
+                    f"ssr_rough_slope_r{row}",
                 )
 
             elif col_name in ("stairs_up", "stairs_down"):
@@ -578,6 +675,51 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
     )
 
 
+def _hfield_to_trimesh(mj_model: mujoco.MjModel, geom_idx: int) -> trimesh.Trimesh:
+    """Convert a MuJoCo mjGEOM_HFIELD into a local-frame solid trimesh matching mj_ray."""
+    hid = int(mj_model.geom_dataid[geom_idx])
+    nrow = int(mj_model.hfield_nrow[hid])
+    ncol = int(mj_model.hfield_ncol[hid])
+    sx, sy, sz, base = [float(v) for v in mj_model.hfield_size[hid]]
+    adr = int(mj_model.hfield_adr[hid])
+    hdata = mj_model.hfield_data[adr : adr + nrow * ncol].reshape(nrow, ncol)
+
+    x_arr = np.linspace(-sx, sx, ncol, dtype=np.float64)
+    y_arr = np.linspace(-sy, sy, nrow, dtype=np.float64)
+    xx, yy = np.meshgrid(x_arr, y_arr)
+    zz = hdata.astype(np.float64) * sz
+    top_verts = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
+
+    ri, ci = np.mgrid[: nrow - 1, : ncol - 1]
+    i0 = (ri * ncol + ci).ravel()
+    top_faces = np.column_stack(
+        [i0, i0 + 1, i0 + ncol + 1, i0, i0 + ncol + 1, i0 + ncol]
+    ).reshape(-1, 3)
+
+    # Close the 4 perimeter skirts down to z = -base with outward-facing CCW triangles.
+    edge_bot = np.arange(0, ncol, dtype=np.int32)
+    edge_right = np.arange(nrow, dtype=np.int32) * ncol + (ncol - 1)
+    edge_top = (nrow - 1) * ncol + np.arange(ncol - 1, -1, -1, dtype=np.int32)
+    edge_left = np.arange(nrow - 1, -1, -1, dtype=np.int32) * ncol
+    ring_top = np.concatenate([edge_bot[:-1], edge_right[:-1], edge_top[:-1], edge_left[:-1]])
+
+    n_top = nrow * ncol
+    p_len = len(ring_top)
+    bot_verts = top_verts[ring_top].copy()
+    bot_verts[:, 2] = -base
+    ring_bot = n_top + np.arange(p_len, dtype=np.int32)
+
+    t0 = ring_top
+    t1 = np.roll(ring_top, -1)
+    b0 = ring_bot
+    b1 = np.roll(ring_bot, -1)
+    skirt_faces = np.column_stack([t0, b0, b1, t0, b1, t1]).reshape(-1, 3)
+
+    vertices = np.vstack([top_verts, bot_verts])
+    faces = np.vstack([top_faces, skirt_faces])
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
 def build_terrain_trimesh(mj_model: mujoco.MjModel) -> trimesh.Trimesh:
     """Concatenate all static terrain geoms into one world-space triangle mesh for Warp ray-casting."""
     data = mujoco.MjData(mj_model)
@@ -597,6 +739,8 @@ def build_terrain_trimesh(mj_model: mujoco.MjModel) -> trimesh.Trimesh:
                 faces=mj_model.mesh_face[fadr : fadr + fnum],
                 process=False,
             )
+        elif gtype == mujoco.mjtGeom.mjGEOM_HFIELD:
+            mesh = _hfield_to_trimesh(mj_model, int(idx))
         else:
             raise ValueError(f"Unsupported terrain geom type {gtype} at geom {idx}")
         tf = np.eye(4)

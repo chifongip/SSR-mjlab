@@ -48,7 +48,11 @@ class TestTerrainsAndHeights(unittest.TestCase):
         model = spec.compile()
         self.assertEqual(gen.tile_origins.shape, (NUM_LEVELS, len(TERRAIN_COLUMNS), 3))
         self.assertEqual(gen.column_names, TERRAIN_COLUMNS)
+        self.assertEqual(
+            int(np.sum(model.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD)), NUM_LEVELS
+        )
         self.assertGreater(model.ngeom, 200)
+        self.assertLess(model.ngeom, 3000)
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         hf = TerrainHeightField(gen, device=device)
@@ -72,6 +76,23 @@ class TestTerrainsAndHeights(unittest.TestCase):
                 self.assertAlmostEqual(float(z.item()), expected_z, delta=1e-3)
             elif col_name == "slope_rough":
                 self.assertTrue(bool(gen.tile_is_slope[19, col]))
+                # Start/end boundary taper must join flat pads flush at z = 0
+                q_seams = torch.tensor(
+                    [
+                        [x0 + cfg.start_pad_length + 0.005, ymid],
+                        [x1 - cfg.end_pad_length - 0.005, ymid],
+                    ],
+                    device=device,
+                    dtype=torch.float32,
+                )
+                self.assertTrue(
+                    torch.allclose(
+                        hf.sample_world(q_seams),
+                        torch.zeros(2, device=device),
+                        atol=5e-3,
+                    ),
+                    "slope_rough seam at start/end pad is not flush with z=0",
+                )
                 xs_crest = np.linspace(x0 + 3.55, x0 + 4.75, 10)
                 ys_crest = np.linspace(y0 + 0.25, y1 - 0.25, 8)
                 gx, gy = np.meshgrid(xs_crest, ys_crest, indexing="ij")
@@ -133,11 +154,17 @@ class TestTerrainsAndHeights(unittest.TestCase):
         }
         self.assertEqual(len(sem5), len(TERRAIN_TYPES))
 
-        # 4. Invalid proportions raise ValueError
+        # 4. Invalid proportions or rough-slope hfield parameters raise ValueError
         with self.assertRaises(ValueError):
             assign_terrain_columns(10, (0.5, 0.5))
         with self.assertRaises(ValueError):
             SsrTerrainCfg(terrain_proportions=(0.0,) * 7)
+        with self.assertRaises(ValueError):
+            SsrTerrainCfg(slope_rough_grid_spacing=0.0)
+        with self.assertRaises(ValueError):
+            SsrTerrainCfg(slope_rough_grid_spacing=0.10, slope_rough_noise_scale=0.05)
+        with self.assertRaises(ValueError):
+            SsrTerrainCfg(slope_rough_edge_taper=-0.05)
 
     def test_base_and_foot_heightmaps_and_support_deficiency(self) -> None:
         cfg = SsrTerrainCfg(num_levels=4, seed=7)
@@ -366,31 +393,139 @@ class TestTerrainsAndHeights(unittest.TestCase):
             cols = (TERRAIN_COLUMN_TO_ID["slope_rough"],) if row == 0 else tuple(range(len(TERRAIN_COLUMNS)))
             for col in cols:
                 x0, x1, y0, y1 = gen.tile_bounds[row, col]
-                y_off = 0.5 * (y0 + y1) + 0.11  # avoid exact patch seam at tile midline
-                for x in np.linspace(x0 + 0.1, x1 - 0.1, 40):
-                    ix = int(np.floor((x - ox) / res))
-                    iy = int(np.floor((y_off - oy) / res))
-                    xc = ox + (ix + 0.5) * res
-                    yc = oy + (iy + 0.5) * res
-                    dist = mujoco.mj_ray(
-                        m,
-                        d,
-                        np.array([xc, yc, 5.0]),
-                        np.array([0.0, 0.0, -1.0]),
-                        geomgroup,
-                        1,
-                        -1,
-                        geomid,
-                    )
-                    self.assertGreater(dist, 0.0)
-                    z_mj = 5.0 - dist
-                    z_hf = float(gen.height_grid[ix, iy])
-                    self.assertAlmostEqual(
-                        z_mj,
-                        z_hf,
-                        delta=1e-4,
-                        msg=f"row={row} col={col} x={xc:.4f} z_mj={z_mj} z_hf={z_hf}",
-                    )
+                # Test multiple y-offsets on slope_rough to cover both u >= v and u < v hfield triangles
+                y_offsets = (
+                    (0.5 * (y0 + y1) + 0.11, 0.5 * (y0 + y1) + 0.135)
+                    if col == TERRAIN_COLUMN_TO_ID["slope_rough"]
+                    else (0.5 * (y0 + y1) + 0.11,)
+                )
+                for y_off in y_offsets:
+                    for x in np.linspace(x0 + 0.1, x1 - 0.1, 40):
+                        ix = int(np.floor((x - ox) / res))
+                        iy = int(np.floor((y_off - oy) / res))
+                        xc = ox + (ix + 0.5) * res
+                        yc = oy + (iy + 0.5) * res
+                        dist = mujoco.mj_ray(
+                            m,
+                            d,
+                            np.array([xc, yc, 5.0]),
+                            np.array([0.0, 0.0, -1.0]),
+                            geomgroup,
+                            1,
+                            -1,
+                            geomid,
+                        )
+                        self.assertGreater(dist, 0.0)
+                        z_mj = 5.0 - dist
+                        z_hf = float(gen.height_grid[ix, iy])
+                        self.assertAlmostEqual(
+                            z_mj,
+                            z_hf,
+                            delta=1e-4,
+                            msg=f"row={row} col={col} x={xc:.4f} y={yc:.4f} z_mj={z_mj} z_hf={z_hf}",
+                        )
+
+    def test_rough_slope_hfield_contact_and_warp_depth(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for rough slope hfield contact & Warp depth test")
+
+        from mjlab.utils.lab_api.math import quat_apply, quat_mul
+        from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg, pin_env_to_tile
+        from ssr_mjlab.terrains.config import TERRAIN_GEOM_GROUP
+
+        tcfg = SsrTerrainCfg(num_levels=20, seed=42)
+        env_cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=True,
+            enable_dr=False,
+            use_amp=False,
+            spatial_broadphase=True,
+            seed=42,
+        )
+        env = SsrEnv(env_cfg, device="cuda:0")
+        try:
+            self.assertIsNotNone(env.terrain_broadphase)
+            self.assertIsNotNone(env.depth_camera)
+            col_idx, lvl_idx = pin_env_to_tile(env, "slope_rough", 19, jitter=0.0)
+            x0, _, y0, y1 = env._generated_terrain.tile_bounds[lvl_idx, col_idx]
+            ymid = float(0.5 * (y0 + y1))
+
+            # Place all 4 envs directly over the rough downhill ramp (x0 + 2.3 m)
+            spawn_x = float(x0) + tcfg.start_pad_length + 0.8
+            z_ground = float(
+                env.heightfield.sample_world(
+                    torch.tensor([[spawn_x, ymid]], device=env.device)
+                ).item()
+            )
+            root_state = torch.zeros(4, 13, device=env.device)
+            root_state[:, 0] = spawn_x
+            root_state[:, 1] = ymid
+            root_state[:, 2] = z_ground + 0.68
+            root_state[:, 3] = 1.0
+            env.scene["robot"].write_root_state_to_sim(root_state)
+            env.scene.write_data_to_sim()
+            env.terrain_broadphase.forward_after_reset()
+            env.scene.update(dt=0.0)
+
+            # 1. Verify Warp depth camera matches MuJoCo mj_ray on the hfield along center pixel
+            cam = env.depth_camera
+            assert cam is not None
+            norm_d, occ = cam.render(add_self_occlusion_noise=False)
+            self.assertTrue(torch.isfinite(norm_d).all())
+            self.assertGreater(float(cam.last_depth_m[0].std().item()), 1e-2)
+
+            body_pos = env.scene["robot"].data.body_link_pos_w
+            body_quat = env.scene["robot"].data.body_link_quat_w
+            mount_pos = body_pos[0:1, cam._mount_body_id, :]
+            mount_quat = body_quat[0:1, cam._mount_body_id, :]
+            cam_pos = (mount_pos + quat_apply(mount_quat, cam._local_pos[0:1]))[0]
+            cam_quat = quat_mul(mount_quat, cam._local_quat_wxyz[0:1])[0]
+            h, w = cam.cfg.height, cam.cfg.width
+            ph, pw = h // 2, w // 2
+            tx = (1.0 - 2.0 * (pw + 0.5) / w) * float(cam._tan_x[0].item())
+            tz = (1.0 - 2.0 * (ph + 0.5) / h) * float(cam._tan_y[0].item())
+            local_dir = torch.tensor([[1.0, tx, tz]], device=env.device, dtype=torch.float32)
+            local_dir = local_dir / torch.linalg.norm(local_dir, dim=-1, keepdim=True)
+            world_dir = quat_apply(cam_quat.unsqueeze(0), local_dir)[0].cpu().numpy().astype(np.float64)
+
+            mj_m = env.sim.mj_model
+            mj_d = mujoco.MjData(mj_m)
+            mujoco.mj_forward(mj_m, mj_d)
+            geomgroup = np.zeros(6, dtype=np.uint8)
+            geomgroup[TERRAIN_GEOM_GROUP] = 1
+            geomid = np.array([-1], dtype=np.int32)
+            dist = mujoco.mj_ray(
+                mj_m,
+                mj_d,
+                cam_pos.cpu().numpy().astype(np.float64),
+                world_dir,
+                geomgroup,
+                1,
+                -1,
+                geomid,
+            )
+            self.assertGreater(dist, 0.0)
+            self.assertEqual(int(mj_m.geom_type[int(geomid[0])]), int(mujoco.mjtGeom.mjGEOM_HFIELD))
+            c_proj = 1.0 / np.sqrt(1.0 + tx * tx + tz * tz)
+            expected_z_depth = float(np.clip(c_proj * dist, cam.cfg.depth_min_m, cam.cfg.depth_max_m))
+            warp_z_depth = float(cam.last_depth_m[0, ph, pw].item())
+            self.assertAlmostEqual(warp_z_depth, expected_z_depth, delta=5e-3)
+
+            # 2. Step on the rough hfield and verify real foot contacts without contact buffer overflow
+            act = torch.zeros(4, NUM_ACTIONS, device=env.device)
+            max_contact_force = 0.0
+            max_nacon = 0
+            for _ in range(15):
+                obs, _, _, extras = env.step(act)
+                self.assertTrue(torch.isfinite(obs["proprio"]).all())
+                cforce = torch.linalg.norm(extras["pre_reset_foot_contact_forces_w"], dim=-1)
+                max_contact_force = max(max_contact_force, float(cforce.max().item()))
+                max_nacon = max(max_nacon, int(env.sim.wp_data.nacon.numpy()[0]))
+            self.assertGreater(max_contact_force, 1.0, "Expected real foot contact on rough hfield")
+            self.assertLess(max_nacon, int(env.sim.wp_data.naconmax))
+        finally:
+            env.close()
 
     def test_broadphase_suspend_gc_during_capture(self) -> None:
         import gc
