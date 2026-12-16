@@ -30,6 +30,27 @@ TARGET_AIR_TIME: float = 0.4
 MIN_FEET_DISTANCE_Y: float = 0.22
 SUPPORT_EPS_H: float = 0.03
 
+# Conditional No-AMP proxy guidance constants (active ONLY when use_amp=False)
+BIPED_AIR_TIME_MIN: float = 0.08  # 4 control steps @ 50 Hz: filters 20-60 ms micro-shuffling
+BIPED_MAX_STANCE_TIME: float = 0.50  # prevents flamingo / single-leg marching exploits
+NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.30
+NO_AMP_LIN_VEL_FINE_WEIGHT: float = 0.50
+NO_AMP_SIGMA_V_FINE: float = 0.05
+
+# Canonical upper-body joints: waist_yaw (12), right arm (13..16), left arm (17..20)
+# Mirror pairs (13,17), (14,18), (15,19), (16,20) share identical weights for exact C2 symmetry.
+UPPER_BODY_INDICES: tuple[int, ...] = (12, 13, 14, 15, 16, 17, 18, 19, 20)
+UPPER_BODY_POSE_WEIGHTS: tuple[float, ...] = (
+    2.0,  # waist_yaw (stabilizes waist_yaw_link depth camera)
+    0.4, 0.8, 0.8, 0.8,  # right arm: shoulder_pitch (softer for natural swing), roll, yaw, elbow
+    0.4, 0.8, 0.8, 0.8,  # left arm
+)
+UPPER_BODY_VEL_WEIGHTS: tuple[float, ...] = (
+    0.04,  # waist_yaw velocity damping (suppresses 4+ rad/s reaction-wheel oscillation)
+    0.005, 0.005, 0.005, 0.005,  # right arm velocity damping
+    0.005, 0.005, 0.005, 0.005,  # left arm velocity damping
+)
+
 # Exact Table 6 advantage weights across the three critics
 ADVANTAGE_WEIGHTS: dict[str, float] = {
     "locomotion": 1.0,
@@ -59,20 +80,33 @@ class SsrRewardComputer:
         num_envs: int,
         device: torch.device | str,
         step_dt: float = STEP_DT,
+        *,
+        use_amp: bool = False,
     ):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.step_dt = step_dt
+        self.use_amp = bool(use_amp)
 
         self.q_lower = torch.tensor(JOINT_POS_LOWER, dtype=torch.float32, device=self.device)
         self.q_upper = torch.tensor(JOINT_POS_UPPER, dtype=torch.float32, device=self.device)
         self.dq_max = torch.tensor(JOINT_VELOCITY_LIMITS, dtype=torch.float32, device=self.device)
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
+        self.feet_stance_time = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
+        self.last_rho_stance = torch.zeros(num_envs, 2, device=self.device)
         window_steps = max(1, round(0.2 / step_dt))  # 10 steps for 0.2 s
         self._single_support_hist = torch.zeros(
             num_envs, window_steps, dtype=torch.bool, device=self.device
+        )
+
+        self._upper_idx = torch.tensor(UPPER_BODY_INDICES, dtype=torch.long, device=self.device)
+        self._upper_pose_w = torch.tensor(
+            UPPER_BODY_POSE_WEIGHTS, dtype=torch.float32, device=self.device
+        )
+        self._upper_vel_w = torch.tensor(
+            UPPER_BODY_VEL_WEIGHTS, dtype=torch.float32, device=self.device
         )
 
         self._quad_offsets, self._quad_weights = build_gaussian_quadrature_5x5(self.device)
@@ -81,7 +115,9 @@ class SsrRewardComputer:
         if len(env_ids) == 0:
             return
         self.feet_air_time[env_ids] = 0.0
+        self.feet_stance_time[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
+        self.last_rho_stance[env_ids] = 0.0
         self._single_support_hist[env_ids] = False
 
     def compute_locomotion(self, env) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -138,11 +174,14 @@ class SsrRewardComputer:
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)
 
-        # Update air time BEFORE computing next step's prev_contacts
-        # Penalize short shuffling air time (< TARGET_AIR_TIME) on touchdown when moving
-        is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
-        air_deficit = (
-            (TARGET_AIR_TIME - self.feet_air_time).clamp(min=0.0) * first_contact * is_moving
+        # Compute current-step air & stance durations (preserving pre-step air_time for first_contact)
+        cur_air_time = torch.where(
+            contacts, torch.zeros_like(self.feet_air_time), self.feet_air_time + self.step_dt
+        )
+        cur_stance_time = torch.where(
+            contacts,
+            self.feet_stance_time + self.step_dt,
+            torch.zeros_like(self.feet_stance_time),
         )
 
         terms: dict[str, torch.Tensor] = {}
@@ -184,7 +223,29 @@ class SsrRewardComputer:
         terms["contact_slippage"] = -0.2 * (
             (foot_vel_w[:, :, :2] ** 2).sum(dim=-1) * c_float
         ).sum(dim=-1)
-        terms["feet_air_time"] = -2.0 * air_deficit.sum(dim=-1)
+        if self.use_amp:
+            # Pure SSR Table 6: penalize overly long swing air time (> 0.4 s) at touchdown
+            air_excess = (self.feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
+            terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
+        else:
+            # No-AMP positive bipedal alternating gait window: integral = w * clip(t_air - 0.08, 0, 0.32)
+            # Peaks uniquely at t_air = 0.40 s while blocking shuffling, flamingo, single-leg march, and hops.
+            swing_air_t = torch.where(
+                ~contacts, cur_air_time, torch.zeros_like(cur_air_time)
+            ).sum(dim=-1)
+            stance_t = torch.where(
+                contacts, cur_stance_time, torch.zeros_like(cur_stance_time)
+            ).sum(dim=-1)
+            valid_biped_swing = (
+                single_contact
+                & (~is_zero_cmd)
+                & (swing_air_t > BIPED_AIR_TIME_MIN)
+                & (swing_air_t < TARGET_AIR_TIME)
+                & (stance_t < BIPED_MAX_STANCE_TIME)
+            )
+            terms["feet_air_time"] = NO_AMP_FEET_AIR_TIME_WEIGHT * valid_biped_swing.to(
+                torch.float32
+            )
         f_xy = foot_force_w[:, :, :2].norm(dim=-1)
         f_z = foot_force_w[:, :, 2].abs()
         terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
@@ -192,10 +253,23 @@ class SsrRewardComputer:
             (d_y - MIN_FEET_DISTANCE_Y).clamp(max=0.0) / SIGMA_D
         )
 
-        # Advance per-foot air timers
-        self.feet_air_time = torch.where(
-            contacts, torch.zeros_like(self.feet_air_time), self.feet_air_time + self.step_dt
-        )
+        if not self.use_amp:
+            # Conditional No-AMP proxy guidance (strictly C2 mirror-invariant; preserves Table 14 gains)
+            terms["no_amp_lin_vel_fine"] = NO_AMP_LIN_VEL_FINE_WEIGHT * torch.exp(
+                -((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / NO_AMP_SIGMA_V_FINE
+            )
+            q_upper_err = q[:, self._upper_idx] - jctrl.standing_pos[self._upper_idx]
+            dq_upper = dq[:, self._upper_idx]
+            terms["no_amp_upper_body_pose"] = -(
+                self._upper_pose_w * (q_upper_err ** 2)
+            ).sum(dim=-1)
+            terms["no_amp_upper_body_vel"] = -(
+                self._upper_vel_w * (dq_upper ** 2)
+            ).sum(dim=-1)
+
+        # Advance per-foot air and stance timers
+        self.feet_air_time = cur_air_time
+        self.feet_stance_time = cur_stance_time
         self.prev_contacts.copy_(contacts)
 
         total_l = torch.stack(list(terms.values()), dim=0).sum(dim=0)
@@ -206,6 +280,8 @@ class SsrRewardComputer:
         env,
         imagined_mu_b: torch.Tensor | None = None,
         imagined_sigma: torch.Tensor | None = None,
+        imagined_root_pos_w: torch.Tensor | None = None,
+        imagined_root_quat_w: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute Eq. (3) foothold support-deficiency reward r^f_t (unscaled by dt)."""
         robot = env.scene["robot"]
@@ -222,19 +298,22 @@ class SsrRewardComputer:
         rho_stance = env.heightfield.compute_support_deficiency(
             foot_pos_w[:, :, :2], foot_yaw, sole_z=foot_pos_w[:, :, 2], eps_h=SUPPORT_EPS_H
         )  # [N, 2]
+        self.last_rho_stance.copy_(rho_stance)
 
         if (
             env.ssr_curriculum.foothold_active
             and imagined_mu_b is not None
             and imagined_sigma is not None
         ):
-            # Convert imagined foothold centers from yaw-aligned horizontal base frame to world XY
+            # Convert imagined foothold centers from step-t yaw-aligned horizontal base frame to world XY
+            ref_root_pos = root_pos_w if imagined_root_pos_w is None else imagined_root_pos_w
+            ref_root_quat = root_quat_w if imagined_root_quat_w is None else imagined_root_quat_w
             mu_3d_b = torch.zeros(
                 env.num_envs, 2, 3, device=self.device, dtype=torch.float32
             )
             mu_3d_b[:, :, :2] = imagined_mu_b
-            q_rep = yaw_quat(root_quat_w).unsqueeze(1).expand(-1, 2, -1)
-            mu_w = root_pos_w[:, :2].unsqueeze(1) + quat_apply(q_rep, mu_3d_b)[:, :, :2]
+            q_rep = yaw_quat(ref_root_quat).unsqueeze(1).expand(-1, 2, -1)
+            mu_w = ref_root_pos[:, :2].unsqueeze(1) + quat_apply(q_rep, mu_3d_b)[:, :, :2]
 
             # 5x5 deterministic Gaussian quadrature over q_{i,t} = N(mu, sigma^2 I)
             # offsets: [25, 2], weights: [25]

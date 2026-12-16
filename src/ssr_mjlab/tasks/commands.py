@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import matrix_from_quat
 
+from ssr_mjlab.tasks.rewards import ZERO_CMD_EPS
 from ssr_mjlab.terrains.config import TERRAIN_TYPE_TO_ID
 
 if TYPE_CHECKING:
@@ -110,19 +111,20 @@ class SsrCommandManager:
 
         if slope_m.any():
             n = int(slope_m.sum())
+            mag = torch.empty(n, device=self.device).uniform_(ZERO_CMD_EPS, 1.0)
             if slope_sign_lock is not None:
                 sign = torch.where(slope_sign_lock[env_ids][slope_m] < 0.0, -1.0, 1.0)
-                fwd[slope_m] = torch.empty(n, device=self.device).uniform_(0.0, 1.0) * sign
             else:
-                fwd[slope_m] = torch.empty(n, device=self.device).uniform_(-1.0, 1.0)
+                sign = torch.where(torch.rand(n, device=self.device) < 0.5, -1.0, 1.0)
+            fwd[slope_m] = mag * sign
             head_deg[slope_m] = torch.empty(n, device=self.device).uniform_(-80.0, 80.0)
         if stairs_disc_m.any():
             n = int(stairs_disc_m.sum())
-            fwd[stairs_disc_m] = torch.empty(n, device=self.device).uniform_(0.0, 1.2)
+            fwd[stairs_disc_m] = torch.empty(n, device=self.device).uniform_(ZERO_CMD_EPS, 1.2)
             head_deg[stairs_disc_m] = torch.empty(n, device=self.device).uniform_(-30.0, 30.0)
         if gap_plat_m.any():
             n = int(gap_plat_m.sum())
-            fwd[gap_plat_m] = torch.empty(n, device=self.device).uniform_(0.0, 1.2)
+            fwd[gap_plat_m] = torch.empty(n, device=self.device).uniform_(ZERO_CMD_EPS, 1.2)
             head_deg[gap_plat_m] = torch.empty(n, device=self.device).uniform_(-15.0, 15.0)
 
         if self.fixed_mode:
@@ -146,10 +148,10 @@ class SsrCommandManager:
         omni_vx = torch.empty(k, device=self.device).uniform_(-1.0, 1.0)
         omni_vy = torch.empty(k, device=self.device).uniform_(-0.4, 0.4)
         omni_wz = torch.empty(k, device=self.device).uniform_(-1.2, 1.2)
-        omni_vx[stand_m] = 0.0
-        omni_vy[stand_m] = 0.0
-        omni_wz[stand_m] = 0.0
-        self.omni_cmd[env_ids] = torch.stack([omni_vx, omni_vy, omni_wz], dim=-1)
+        omni_cmd = torch.stack([omni_vx, omni_vy, omni_wz], dim=-1)
+        omni_stand = stand_m | (omni_cmd.norm(dim=-1) <= ZERO_CMD_EPS)
+        omni_cmd[omni_stand] = 0.0
+        self.omni_cmd[env_ids] = omni_cmd
         self.timer_s[env_ids] = 0.0
 
     def update(

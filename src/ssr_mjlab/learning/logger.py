@@ -28,6 +28,8 @@ import yaml
 import ssr_mjlab
 from ssr_mjlab.learning.config import SsrTrainCfg
 from ssr_mjlab.learning.distributed import DistContext
+from ssr_mjlab.learning.metrics import SAFE_FOOTHOLD_RHO_THRESHOLD
+from ssr_mjlab.terrains.config import TERRAIN_TYPE_TO_ID, TERRAIN_TYPES
 
 # Map SsrPPO flat loss keys to structured TensorBoard ``Loss/<name>`` tags.
 _LOSS_KEY_MAP: dict[str, str] = {
@@ -166,6 +168,12 @@ class SsrLogger:
         self.cur_episode_length = torch.zeros(num_envs, dtype=torch.float32, device=self.device)
         # Per-iteration completed-episode sums [rew, rew_l, rew_f, rew_s, len, count] for DDP sync
         self._iter_ep_stats = torch.zeros(6, dtype=torch.float64, device=self.device)
+        # Per-iteration stance foothold sums [num_terrains, 3]: (safe_cnt, support_sum, total_cnt)
+        self._iter_foothold_stats = torch.zeros(
+            len(TERRAIN_TYPES), 3, dtype=torch.float64, device=self.device
+        )
+        # Per-iteration imagined foothold sigma accumulator: [sum_mean_sigma, count]
+        self._iter_foothold_sigma = torch.zeros(2, dtype=torch.float64, device=self.device)
 
         # Per-iteration accumulators for step extras (cleared after each log())
         self._reward_term_sums: dict[str, float] = {}
@@ -278,6 +286,38 @@ class SsrLogger:
                             self._term_reason_counts.get(reason_name, 0.0) + count
                         )
 
+        # Accumulate per-terrain stance foothold SFR/MSR and imagined sigma (zero GPU-CPU sync)
+        rho_stance = extras.get("foothold_stance_rho")
+        contacts = extras.get("pre_reset_foot_contact")
+        final_obs = extras.get("final_obs")
+        if (
+            isinstance(rho_stance, torch.Tensor)
+            and isinstance(contacts, torch.Tensor)
+            and isinstance(final_obs, dict)
+            and isinstance(final_obs.get("terrain_type"), torch.Tensor)
+        ):
+            t_types = final_obs["terrain_type"].to(device=self.device, dtype=torch.long)
+            rho_dev = rho_stance.to(device=self.device)
+            c_bool = contacts.to(device=self.device, dtype=torch.bool)
+            safe_env = (
+                ((rho_dev < SAFE_FOOTHOLD_RHO_THRESHOLD) & c_bool)
+                .to(torch.float64)
+                .sum(dim=-1)
+            )
+            supp_env = (
+                ((1.0 - rho_dev) * c_bool.to(rho_dev.dtype))
+                .to(torch.float64)
+                .sum(dim=-1)
+            )
+            cnt_env = c_bool.to(torch.float64).sum(dim=-1)
+            self._iter_foothold_stats[:, 0].index_add_(0, t_types, safe_env)
+            self._iter_foothold_stats[:, 1].index_add_(0, t_types, supp_env)
+            self._iter_foothold_stats[:, 2].index_add_(0, t_types, cnt_env)
+        sigma_mean = extras.get("foothold_imagined_sigma_mean")
+        if sigma_mean is not None:
+            self._iter_foothold_sigma[0] += float(sigma_mean)
+            self._iter_foothold_sigma[1] += 1.0
+
         # Accumulate per-term locomotion reward breakdown (rank 0)
         if not self.disable_logs:
             reward_terms = extras.get("reward_terms")
@@ -312,6 +352,8 @@ class SsrLogger:
         """Write structured scalars to TensorBoard/W&B and print a formatted console block."""
         if self._is_ddp_active():
             dist.all_reduce(self._iter_ep_stats, op=dist.ReduceOp.SUM)
+            dist.all_reduce(self._iter_foothold_stats, op=dist.ReduceOp.SUM)
+            dist.all_reduce(self._iter_foothold_sigma, op=dist.ReduceOp.SUM)
             ep_count = float(self._iter_ep_stats[5].item())
             if not self.disable_logs and ep_count > 0.0:
                 inv_cnt = 1.0 / ep_count
@@ -321,7 +363,11 @@ class SsrLogger:
                 if self.cfg.use_amp:
                     self.rew_s_buffer.append(float(self._iter_ep_stats[3].item()) * inv_cnt)
                 self.lenbuffer.append(float(self._iter_ep_stats[4].item()) * inv_cnt)
+        foothold_stats_cpu = self._iter_foothold_stats.detach().cpu().clone()
+        foothold_sigma_cpu = self._iter_foothold_sigma.detach().cpu().clone()
         self._iter_ep_stats.zero_()
+        self._iter_foothold_stats.zero_()
+        self._iter_foothold_sigma.zero_()
 
         if self.disable_logs:
             return {}
@@ -377,9 +423,38 @@ class SsrLogger:
             loss_entries.append((clean_key, float(val)))
         scalars["Loss/learning_rate"] = float(learning_rate)
 
-        # 5. Policy/*
+        # 5. Policy/* & Foothold/*
         mean_std = float(action_std.mean().item())
         scalars["Policy/mean_std"] = mean_std
+        if action_std.numel() >= 21:
+            scalars["Policy/leg_std_mean"] = float(action_std[:12].mean().item())
+            scalars["Policy/waist_std"] = float(action_std[12].item())
+            scalars["Policy/arm_std_mean"] = float(action_std[13:21].mean().item())
+
+        slope_id = TERRAIN_TYPE_TO_ID["slope"]
+        ns_safe = 0.0
+        ns_supp = 0.0
+        ns_cnt = 0.0
+        for tid, tname in enumerate(TERRAIN_TYPES):
+            if tid == slope_id:
+                continue
+            cnt = float(foothold_stats_cpu[tid, 2].item())
+            if cnt > 0.0:
+                safe = float(foothold_stats_cpu[tid, 0].item())
+                supp = float(foothold_stats_cpu[tid, 1].item())
+                scalars[f"Foothold/SFR_{tname}"] = safe / cnt
+                scalars[f"Foothold/MSR_{tname}"] = supp / cnt
+                ns_safe += safe
+                ns_supp += supp
+                ns_cnt += cnt
+        if ns_cnt > 0.0:
+            scalars["Foothold/SFR_non_slope"] = ns_safe / ns_cnt
+            scalars["Foothold/MSR_non_slope"] = ns_supp / ns_cnt
+        sigma_steps = float(foothold_sigma_cpu[1].item())
+        if sigma_steps > 0.0:
+            scalars["Foothold/imagined_sigma_mean"] = (
+                float(foothold_sigma_cpu[0].item()) / sigma_steps
+            )
 
         # 6. Perf/*
         scalars["Perf/total_fps"] = float(fps)

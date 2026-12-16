@@ -77,9 +77,37 @@ class TestSsrLogger(unittest.TestCase):
                         "time_out": torch.tensor([step == 2, False, False, False]),
                         "illegal_contact": torch.tensor([False, step == 3, False, False]),
                     },
+                    "foothold_stance_rho": torch.tensor(
+                        [
+                            [0.0, 0.0],  # env 0: slope (excluded from non-slope SFR/MSR)
+                            [0.10, 0.40],  # env 1: stairs (1 safe, 1 unsafe; mean support 0.75)
+                            [0.20, 0.20],  # env 2: discrete (2 safe; mean support 0.80)
+                            [0.50, 0.50],  # env 3: gap (airborne -> ignored)
+                        ]
+                    ),
+                    "pre_reset_foot_contact": torch.tensor(
+                        [
+                            [True, True],
+                            [True, True],
+                            [True, True],
+                            [False, False],
+                        ],
+                        dtype=torch.bool,
+                    ),
+                    "final_obs": {
+                        "terrain_type": torch.tensor([0, 1, 2, 3], dtype=torch.long),
+                    },
+                    "foothold_imagined_sigma_mean": 0.03,
                 }
                 logger.process_env_step(rewards, dones, extras)
 
+            std_vec = torch.cat(
+                [
+                    torch.full((12,), 0.30),
+                    torch.tensor([0.22]),
+                    torch.full((8,), 0.60),
+                ]
+            )
             buf = io.StringIO()
             with redirect_stdout(buf):
                 scalars = logger.log(
@@ -99,7 +127,7 @@ class TestSsrLogger(unittest.TestCase):
                         "ppo_lr": 5e-4,
                     },
                     learning_rate=5e-4,
-                    action_std=torch.ones(21),
+                    action_std=std_vec,
                     step_rewards={"locomotion": 0.5, "foothold": 0.2, "style": 0.0},
                     curriculum_stats={
                         "terrain_levels/mean": 1.5,
@@ -134,6 +162,16 @@ class TestSsrLogger(unittest.TestCase):
                 "Loss/foothold_nll",
                 "Loss/learning_rate",
                 "Policy/mean_std",
+                "Policy/leg_std_mean",
+                "Policy/waist_std",
+                "Policy/arm_std_mean",
+                "Foothold/SFR_stairs",
+                "Foothold/MSR_stairs",
+                "Foothold/SFR_discrete",
+                "Foothold/MSR_discrete",
+                "Foothold/SFR_non_slope",
+                "Foothold/MSR_non_slope",
+                "Foothold/imagined_sigma_mean",
                 "Perf/total_fps",
                 "Perf/collection_time",
                 "Perf/learning_time",
@@ -150,6 +188,18 @@ class TestSsrLogger(unittest.TestCase):
             self.assertAlmostEqual(scalars["Episode_Termination/time_out"], 0.5, places=5)
             self.assertAlmostEqual(scalars["Episode_Termination/illegal_contact"], 0.5, places=5)
             self.assertAlmostEqual(scalars["Train/mean_episode_length"], 3.5, places=5)
+            self.assertAlmostEqual(scalars["Policy/leg_std_mean"], 0.30, places=5)
+            self.assertAlmostEqual(scalars["Policy/waist_std"], 0.22, places=5)
+            self.assertAlmostEqual(scalars["Policy/arm_std_mean"], 0.60, places=5)
+            self.assertAlmostEqual(scalars["Foothold/SFR_stairs"], 0.50, places=5)
+            self.assertAlmostEqual(scalars["Foothold/MSR_stairs"], 0.75, places=5)
+            self.assertAlmostEqual(scalars["Foothold/SFR_discrete"], 1.00, places=5)
+            self.assertAlmostEqual(scalars["Foothold/MSR_discrete"], 0.80, places=5)
+            self.assertAlmostEqual(scalars["Foothold/SFR_non_slope"], 0.75, places=5)
+            self.assertAlmostEqual(scalars["Foothold/MSR_non_slope"], 0.775, places=5)
+            self.assertAlmostEqual(scalars["Foothold/imagined_sigma_mean"], 0.03, places=5)
+            self.assertNotIn("Foothold/SFR_gap", scalars)  # zero contacts -> cleanly omitted, no NaN
+            self.assertNotIn("Foothold/SFR_slope", scalars)  # slope excluded from foothold safety metrics
 
             # Verify TensorBoard event file actually contains the tags + wall-clock curves
             ea = EventAccumulator(str(log_dir))

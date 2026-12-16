@@ -53,6 +53,7 @@ class TerrainHeightField:
         self.tile_gap_ref_z = torch.from_numpy(generated.tile_gap_ref_z).to(self.device)
         self.world_bounds = generated.world_bounds
         self._atlas_x0 = float(generated.tile_bounds[0, 0, 0])
+        self._atlas_x1 = float(generated.tile_bounds[-1, 0, 1])
         self._atlas_y0 = float(generated.tile_bounds[0, 0, 2])
         self._tile_length = float(generated.tile_bounds[0, 0, 1] - generated.tile_bounds[0, 0, 0])
         self._tile_width = float(generated.tile_bounds[0, 0, 3] - generated.tile_bounds[0, 0, 2])
@@ -75,6 +76,11 @@ class TerrainHeightField:
             FOOT_PATCH_SHAPE[1],
             self.device,
         )  # [50, 2]
+
+    @property
+    def atlas_x1(self) -> float:
+        """World +X boundary of the highest-difficulty terrain row."""
+        return self._atlas_x1
 
     def query_tile_metadata(
         self, xy: torch.Tensor

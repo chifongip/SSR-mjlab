@@ -121,7 +121,7 @@ class SsrTerrainCfg:
     tile_width: float = TILE_WIDTH
     num_levels: int = NUM_LEVELS
     terrain_proportions: tuple[float, ...] = DEFAULT_TERRAIN_PROPORTIONS
-    border_width: float = 2.0
+    border_width: float = 15.0
     height_resolution: float = HEIGHT_RESOLUTION
     start_pad_length: float = 1.5
     end_pad_length: float = 1.2
@@ -162,6 +162,10 @@ class SsrTerrainCfg:
         if self.slope_rough_edge_taper < 0.0:
             raise ValueError(
                 f"slope_rough_edge_taper must be >= 0, got {self.slope_rough_edge_taper}"
+            )
+        if self.border_width < 0.0:
+            raise ValueError(
+                f"border_width must be >= 0, got {self.border_width}"
             )
 
     @property

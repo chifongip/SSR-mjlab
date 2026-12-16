@@ -42,6 +42,7 @@ class SsrCurriculum:
             0, init_hi, (num_envs,), device=self.device, dtype=torch.long
         )
         self.cleared_max_level = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+        self.exited_terrain = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
         self.spawn_x = torch.zeros(num_envs, device=self.device)
         self.spawn_dir = torch.ones(num_envs, device=self.device)
         self.expected_dist = torch.zeros(num_envs, device=self.device)
@@ -58,6 +59,12 @@ class SsrCurriculum:
         self.terrain_types.copy_(t_type)
         self.is_slope.copy_(is_slope)
         self.gap_ref_z.copy_(gap_ref_z)
+        self.exited_terrain.copy_(root_xy[:, 0] >= self.hf.atlas_x1)
+
+    @property
+    def omnidirectional_mask(self) -> torch.Tensor:
+        """Stage-2 Table 5 mask: active only after exiting terrain region or cleared on slope."""
+        return self.exited_terrain | (self.cleared_max_level & self.is_slope)
 
     def accumulate_expected_distance(self, world_fwd_speed: torch.Tensor, dt: float) -> None:
         """Integrate commanded speed over time so mid-episode resamples do not skew demotion."""
@@ -129,11 +136,7 @@ class SsrCurriculum:
         self.spawn_dir[env_ids] = 1.0
         if world_fwd_speed is not None:
             is_slope_sub = self.hf.tile_is_slope[rows, cols]
-            back_slope = (
-                is_slope_sub
-                & (~self.cleared_max_level[env_ids])
-                & (world_fwd_speed[env_ids] < 0.0)
-            )
+            back_slope = is_slope_sub & (world_fwd_speed[env_ids] < 0.0)
             if back_slope.any():
                 tx1 = self.hf.tile_bounds[rows, cols, 1]
                 origins[:, 0] = torch.where(
@@ -147,6 +150,7 @@ class SsrCurriculum:
             )
         self.spawn_x[env_ids] = origins[:, 0]
         self.expected_dist[env_ids] = 0.0
+        self.exited_terrain[env_ids] = False
         return origins
 
     def update_on_reset(
@@ -168,7 +172,7 @@ class SsrCurriculum:
         raw_expected = torch.where(integrated > 0.0, integrated, fallback)
         expected = raw_expected.clamp(min=1.0)
 
-        promote = signed_dx > 0.5 * tile_length
+        promote = (signed_dx > 0.5 * tile_length) | self.exited_terrain[env_ids]
         demote = (signed_dx < 0.5 * expected) & (~promote) & (raw_expected > 0.5)
 
         levels = self.terrain_levels[env_ids]

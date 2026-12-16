@@ -71,6 +71,7 @@ class SsrEnv(ManagerBasedRlEnv):
             self.num_envs,
             device=self.device,
             step_dt=self.step_dt,
+            use_amp=self.cfg.use_amp,
         )
         self.proprio_history = RollingFrameHistory(
             self.num_envs, self.cfg.proprio_history_len, 72, device=self.device
@@ -197,9 +198,14 @@ class SsrEnv(ManagerBasedRlEnv):
             return
         robot = self.scene["robot"]
         jctrl = self.action_manager.get_term("joint_control")
+        eff_fwd = torch.where(
+            self.ssr_curriculum.omnidirectional_mask,
+            self.ssr_commands.omni_cmd[:, 0],
+            self.ssr_commands.world_fwd_speed,
+        )
         spawns = self.ssr_curriculum.get_spawn_origins(
             env_ids,
-            world_fwd_speed=self.ssr_commands.world_fwd_speed,
+            world_fwd_speed=eff_fwd,
             end_pad_length=self.cfg.terrain_cfg.end_pad_length,
         )
 
@@ -223,10 +229,11 @@ class SsrEnv(ManagerBasedRlEnv):
         super()._reset_idx(env_ids)
         if len(env_ids) == 0:
             return
+        self.ssr_curriculum.exited_terrain[env_ids] = False
         self.ssr_commands.resample(
             env_ids,
             self.ssr_curriculum.terrain_types,
-            self.ssr_curriculum.cleared_max_level,
+            self.ssr_curriculum.omnidirectional_mask,
         )
         self._place_envs_on_tiles(env_ids)
         if self.depth_camera is not None:
@@ -256,7 +263,7 @@ class SsrEnv(ManagerBasedRlEnv):
             0.0,
             self.scene["robot"].data.root_link_quat_w,
             self.ssr_curriculum.terrain_types,
-            self.ssr_curriculum.cleared_max_level,
+            self.ssr_curriculum.omnidirectional_mask,
         )
         self._update_foot_contacts()
         proprio, proprio_clean = compute_proprio_pair(self)
@@ -293,6 +300,11 @@ class SsrEnv(ManagerBasedRlEnv):
         imagined_sigma: torch.Tensor | None = None,
     ):
         self.extras["log"] = {}
+        robot = self.scene["robot"]
+        # Capture pre-step (step t) root pose to align imagined foothold projections with storage targets
+        pre_step_root_pos_w = robot.data.root_link_pos_w.clone()
+        pre_step_root_quat_w = robot.data.root_link_quat_w.clone()
+
         self.action_manager.process_action(action.to(self.device))
         for _ in range(self.cfg.decimation):
             self._sim_step_counter += 1
@@ -305,7 +317,6 @@ class SsrEnv(ManagerBasedRlEnv):
         self.common_step_counter += 1
         self.sim.forward()
 
-        robot = self.scene["robot"]
         jctrl = self.action_manager.get_term("joint_control")
         self.ssr_curriculum.update_live_tile_metadata(robot.data.root_link_pos_w[:, :2])
         self.ssr_curriculum.accumulate_expected_distance(
@@ -315,7 +326,7 @@ class SsrEnv(ManagerBasedRlEnv):
             self.step_dt,
             robot.data.root_link_quat_w,
             self.ssr_curriculum.terrain_types,
-            self.ssr_curriculum.cleared_max_level,
+            self.ssr_curriculum.omnidirectional_mask,
             slope_sign_lock=self.ssr_curriculum.spawn_dir,
         )
         self._update_foot_contacts()
@@ -339,7 +350,11 @@ class SsrEnv(ManagerBasedRlEnv):
         # Three reward groups: locomotion r^l, foothold r^f, AMP style r^s
         r_l, reward_terms = self.ssr_rewards.compute_locomotion(self)
         r_f = self.ssr_rewards.compute_foothold(
-            self, imagined_mu_b=imagined_mu_b, imagined_sigma=imagined_sigma
+            self,
+            imagined_mu_b=imagined_mu_b,
+            imagined_sigma=imagined_sigma,
+            imagined_root_pos_w=pre_step_root_pos_w,
+            imagined_root_quat_w=pre_step_root_quat_w,
         )
         # Compute pre-reset observations ONCE BEFORE resets or interval velocity pushes
         proprio_pre, proprio_clean_pre = compute_proprio_pair(self)
@@ -372,6 +387,9 @@ class SsrEnv(ManagerBasedRlEnv):
         ].clone()
         self.extras["pre_reset_foot_contact"] = self.foot_contacts_binary.clone()
         self.extras["pre_reset_foot_contact_forces_w"] = self.foot_contact_forces_w.clone()
+        self.extras["foothold_stance_rho"] = self.ssr_rewards.last_rho_stance.clone()
+        if imagined_sigma is not None:
+            self.extras["foothold_imagined_sigma_mean"] = float(imagined_sigma.mean().item())
         self.extras["pre_reset_dof_vel"] = robot.data.joint_vel[:, jctrl.joint_ids].clone()
         self.extras["pre_reset_torques"] = jctrl.torques.clone()
         self.extras["final_obs"] = {
@@ -415,7 +433,7 @@ class SsrEnv(ManagerBasedRlEnv):
                     0.0,
                     robot.data.root_link_quat_w,
                     self.ssr_curriculum.terrain_types,
-                    self.ssr_curriculum.cleared_max_level,
+                    self.ssr_curriculum.omnidirectional_mask,
                 )
                 self._update_foot_contacts()
 
