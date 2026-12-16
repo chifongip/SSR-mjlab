@@ -222,6 +222,86 @@ def _ddp_storage_and_ckpt_worker(
         cleanup_distributed(ctx)
 
 
+def _ddp_foothold_asymmetric_valid_worker(rank: int, world_size: int, port: int, out_queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
+
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    ctx = DistContext(
+        rank=rank, local_rank=0, world_size=world_size, is_distributed=True, device="cpu"
+    )
+    try:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        torch.manual_seed(77 + rank)
+        cfg = SsrTrainCfg(
+            num_envs=4,
+            num_steps_per_iter=4,
+            num_learning_epochs=1,
+            num_encoder_epochs=1,
+            num_mini_batches=2,
+            use_amp=False,
+        )
+        ppo = SsrPPO(cfg, ctx)
+        for mod in (ppo.encoder, ppo.estimator, ppo.actor, ppo.critics, ppo.foothold):
+            broadcast_module(mod, ctx)
+
+        storage = RolloutStorage(num_steps=4, num_envs=4, device="cpu")
+        storage.clear(torch.zeros(4, 256))
+        for step in range(4):
+            obs_a = torch.randn(4, 123)
+            priv = torch.zeros(4, 375)
+            # Rank 1 has all feet in stance (no swing frames -> foothold_valid all False);
+            # Rank 0 has swing frames at steps 0..2 landing at step 3.
+            if rank == 1:
+                priv[:, 81:83] = 1.0
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(priv)
+            storage.add(
+                proprio=torch.randn(4, 72),
+                next_proprio=torch.randn(4, 72),
+                proprio_history=torch.randn(4, 5, 72),
+                depth=torch.rand(4, 1, 36, 36),
+                privileged=priv,
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.randn(4),
+                rewards_f=torch.zeros(4),
+                rewards_s=torch.zeros(4),
+                dones=torch.zeros(4, dtype=torch.bool),
+                time_outs=torch.zeros(4, dtype=torch.bool),
+                root_pos_w=torch.zeros(4, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(4, 4),
+                foot_sole_pos_w=torch.full((4, 2, 3), 0.15),
+                foot_contacts=torch.full((4, 2), step == 3 or rank == 1, dtype=torch.bool),
+                amp_obs=torch.zeros(4, 315),
+                terrain_types=torch.zeros(4, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        assert (rank == 0 and bool(storage.foothold_valid.any().item())) or (
+            rank == 1 and not bool(storage.foothold_valid.any().item())
+        )
+        storage.compute_returns_and_advantages(
+            torch.zeros(4), torch.zeros(4), torch.zeros(4),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+        ppo.update(storage)
+        out_queue.put((rank, ppo.foothold.net[0].weight.detach().clone()))
+    finally:
+        cleanup_distributed(ctx)
+
+
 class TestEnvAndTrainerSmoke(unittest.TestCase):
     def test_backward_future_foothold_labeling_respects_episode_boundaries(self) -> None:
         storage = RolloutStorage(num_steps=6, num_envs=1, device="cpu")
@@ -247,16 +327,22 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         storage.foot_sole_pos_w[1, 0, 0] = torch.tensor([0.4, -0.1, 0.0])
         storage.foot_contacts[4, 0, 1] = True
         storage.foot_sole_pos_w[4, 0, 1] = torch.tensor([2.0, 0.2, 0.0])
+        # Mark stance frames at state s_t: right foot already in stance at t=1, left foot at t=4
+        storage.privileged[1, 0, 81] = 1.0
+        storage.privileged[4, 0, 82] = 1.0
 
         storage.compute_future_foothold_targets()
 
-        # t=0 right foot sees t=1 right touchdown at (0.4, -0.1)
+        # t=0 right foot (swing at s_0) sees t=1 right touchdown at (0.4, -0.1)
         self.assertTrue(bool(storage.foothold_valid[0, 0, 0].item()))
         self.assertTrue(
             torch.allclose(
                 storage.foothold_targets[0, 0, 0], torch.tensor([0.4, -0.1]), atol=1e-5
             )
         )
+        # Stance frames at s_t must be excluded from foothold supervision (no stance identity copy!)
+        self.assertFalse(bool(storage.foothold_valid[1, 0, 0].item()))
+        self.assertFalse(bool(storage.foothold_valid[4, 0, 1].item()))
         # t=2 had done=True and no contact at t=2 -> left/right foothold_valid must be False (no leak from t=4!)
         self.assertFalse(bool(storage.foothold_valid[2, 0, 1].item()))
         self.assertFalse(bool(storage.foothold_valid[2, 0, 0].item()))
@@ -598,6 +684,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
 
         # 2. Pure data augmentation (symmetry_loss_coef=0.0) logs detached symmetry metrics &
         #    standard rsl_rl symmetric adaptive KL recovers cleanly after downward steps
+        self.assertEqual(default_cfg.num_encoder_epochs, 2)
         m1 = ppo.update(storage)
         self.assertGreaterEqual(m1["ppo_lr"], cfg.min_lr - 1e-12)
         self.assertLessEqual(m1["ppo_lr"], cfg.max_lr + 1e-9)
@@ -686,6 +773,103 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 self.assertTrue(torch.equal(h1, h2))
             finally:
                 trainer.close()
+
+    def test_ppo_old_logp_mirr_prevents_ratio_explosion_and_per_epoch_kl_schedule(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        torch.manual_seed(99)
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=3,
+            num_encoder_epochs=1,
+            num_mini_batches=4,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            symmetry_loss_coef=0.0,
+            use_amp=False,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        ppo = SsrPPO(cfg, ctx)
+
+        # Force strongly asymmetric actor output bias (preserving normal out_gain=0.01 Jacobian scale)
+        with torch.no_grad():
+            for exp in ppo.actor.experts:
+                exp[-1].bias.fill_(2.0)
+
+        storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+        storage.clear(torch.zeros(8, 256))
+        for step in range(4):
+            obs_a = torch.randn(8, 123)
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                # Inject an outlier tail action whose mirrored action lands right on mean(M_o o),
+                # so logp_mirr >> logp_orig (under naive logp_orig.repeat(2), ratio > 1e6 on adv < 0!)
+                if step == 0:
+                    from ssr_mjlab.models.symmetry import mirror_action, mirror_actor_obs
+
+                    mean_m = ppo.actor.act_inference(mirror_actor_obs(obs_a))
+                    act[0] = mirror_action(mean_m[0])
+                    logp_all, _, _, _, _ = ppo.actor.evaluate_with_gate(obs_a, act)
+                    logp = logp_all
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(torch.randn(8, 375))
+            storage.add(
+                proprio=torch.randn(8, 72),
+                next_proprio=torch.randn(8, 72),
+                proprio_history=torch.randn(8, 5, 72),
+                depth=torch.rand(8, 1, 36, 36),
+                privileged=torch.randn(8, 375),
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.full((8,), -1.0) if step == 0 else torch.randn(8),
+                rewards_f=torch.zeros(8),
+                rewards_s=torch.zeros(8),
+                dones=torch.zeros(8, dtype=torch.bool),
+                time_outs=torch.zeros(8, dtype=torch.bool),
+                root_pos_w=torch.zeros(8, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                foot_sole_pos_w=torch.zeros(8, 2, 3),
+                foot_contacts=torch.ones(8, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(8, 315),
+                terrain_types=torch.zeros(8, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        storage.compute_returns_and_advantages(
+            torch.zeros(8), torch.zeros(8), torch.zeros(8),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+
+        # Count adaptive KL adjustments: must happen ONCE per epoch (3), not per mini-batch (12)
+        lr_calls: list[float] = []
+        orig_adj = ppo._adjust_learning_rate
+
+        def _counting_adj(kl_val: float) -> None:
+            lr_calls.append(kl_val)
+            orig_adj(kl_val)
+
+        ppo._adjust_learning_rate = _counting_adj  # type: ignore[method-assign]
+        metrics = ppo.update(storage)
+        self.assertEqual(len(lr_calls), cfg.num_learning_epochs)
+        # With old_log_probs_mirr, epoch 0 starts at ratio==1.0 on both halves even for outlier tail actions
+        self.assertLess(abs(metrics["loss_surrogate"]), 1.0)
+        self.assertLess(metrics["kl_mean"], 0.1)
+        self.assertTrue(torch.isfinite(torch.tensor(metrics["loss_surrogate"])))
+
+    def test_ddp_2rank_foothold_zero_valid_swing_no_deadlock(self) -> None:
+        port = _find_free_port()
+        manager = mp.Manager()
+        q = manager.Queue()
+        mp.spawn(_ddp_foothold_asymmetric_valid_worker, args=(2, port, q), nprocs=2, join=True)
+        _, w0 = q.get(timeout=30)
+        _, w1 = q.get(timeout=30)
+        self.assertTrue(torch.allclose(w0, w1, atol=1e-6))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ from ssr_mjlab.models.symmetry import (
     mirror_actor_obs,
     mirror_amp_history,
     mirror_channels,
+    mirror_foothold_targets,
+    mirror_foothold_valid,
     mirror_image_2d,
     mirror_joint_block,
     mirror_latent,
@@ -55,6 +57,15 @@ class TestSymmetryAndEquivariance(unittest.TestCase):
 
         img = torch.randn(b, 1, 36, 36)
         self.assertTrue(torch.equal(mirror_image_2d(mirror_image_2d(img)), img))
+
+        ft = torch.randn(b, 2, 2)
+        ft_m = mirror_foothold_targets(ft)
+        self.assertTrue(torch.equal(mirror_foothold_targets(ft_m), ft))
+        self.assertTrue(torch.allclose(ft_m[:, 0, 0], ft[:, 1, 0]))
+        self.assertTrue(torch.allclose(ft_m[:, 0, 1], -ft[:, 1, 1]))
+        fv = torch.randint(0, 2, (b, 2), dtype=torch.bool)
+        self.assertTrue(torch.equal(mirror_foothold_valid(mirror_foothold_valid(fv)), fv))
+        self.assertTrue(torch.equal(mirror_foothold_valid(fv)[:, 0], fv[:, 1]))
 
         # Test T(M_p(o_p_hist)) == M_c(T(o_p_hist))
         op_hist = torch.randn(b, 5, 72)

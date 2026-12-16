@@ -32,6 +32,7 @@ class SsrCurriculum:
         )
         self.cleared_max_level = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
         self.spawn_x = torch.zeros(num_envs, device=self.device)
+        self.spawn_dir = torch.ones(num_envs, device=self.device)
         self.expected_dist = torch.zeros(num_envs, device=self.device)
 
         # Permanently enabled once global mean terrain level > 2 (SSR Sec. 3.2)
@@ -109,6 +110,7 @@ class SsrCurriculum:
         rows = self.terrain_levels[env_ids]
         cols = self.terrain_cols[env_ids]
         origins = self.hf.tile_origins[rows, cols].clone()
+        self.spawn_dir[env_ids] = 1.0
         if world_fwd_speed is not None:
             is_slope_sub = self.hf.tile_is_slope[rows, cols]
             back_slope = (
@@ -121,6 +123,7 @@ class SsrCurriculum:
                 origins[:, 0] = torch.where(
                     back_slope, tx1 - 0.5 * float(end_pad_length), origins[:, 0]
                 )
+            self.spawn_dir[env_ids] = torch.where(back_slope, -1.0, 1.0)
         # Small transverse jitter on the 4m wide start pad to avoid identical trajectories
         if self.spawn_y_jitter > 0.0:
             origins[:, 1] += torch.empty(len(env_ids), device=self.device).uniform_(
@@ -140,18 +143,9 @@ class SsrCurriculum:
     ) -> None:
         if not self.curriculum_enabled or len(env_ids) == 0:
             return
-        # Signed progress along commanded traversal direction prevents backward (-X) promotions.
-        spawn_t = self.hf.tile_terrain_type[
-            self.terrain_levels[env_ids], self.terrain_cols[env_ids]
-        ]
-        spawn_slope = self.hf.tile_is_slope[
-            self.terrain_levels[env_ids], self.terrain_cols[env_ids]
-        ]
-        del spawn_t
+        # Signed progress along the episode's initial traversal direction (spawn_dir).
         raw_dx = root_x[env_ids] - self.spawn_x[env_ids]
-        signed_dx = torch.where(
-            spawn_slope & (world_fwd_speed[env_ids] < 0.0), -raw_dx, raw_dx
-        )
+        signed_dx = self.spawn_dir[env_ids] * raw_dx
 
         integrated = self.expected_dist[env_ids]
         fallback = world_fwd_speed[env_ids].abs() * episode_elapsed_s[env_ids]

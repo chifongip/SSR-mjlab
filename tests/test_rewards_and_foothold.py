@@ -188,7 +188,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             root_state = torch.zeros(2, 13, device=device)
             root_state[:, 0] = gap1_center_x
             root_state[:, 1] = float(ymid)
-            root_state[:, 2] = 0.68
+            root_state[:, 2] = 0.64
             root_state[:, 3] = 1.0
             env.scene["robot"].write_root_state_to_sim(root_state)
             env.scene.write_data_to_sim()
@@ -351,9 +351,9 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                     float(obs["proprio"][:, 51:72].abs().max().item()), ACTION_CLIP + 1e-5
                 )
                 self.assertTrue(torch.isfinite(rewards["locomotion"]).all())
-                # Max possible action_rate with clip=100 is -0.12 * (2*100)^2 = -4800
-                self.assertGreaterEqual(float(extras["reward_terms"]["action_rate"]), -5000.0)
-                self.assertGreaterEqual(float(extras["reward_terms"]["smoothness"]), -10000.0)
+                # Max possible action_rate with ACTION_CLIP=10 is -0.12 * (2*10)^2 = -48.0
+                self.assertGreaterEqual(float(extras["reward_terms"]["action_rate"]), -50.0)
+                self.assertGreaterEqual(float(extras["reward_terms"]["smoothness"]), -100.0)
 
             # 2. mjlab ContactSensor force_history [B, N=2, H=4, 3] single-foot contact parsing
             env.reset()
@@ -516,6 +516,170 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertTrue(torch.equal(obs2["proprio"], obs2["proprio_history"][:, -1]))
         finally:
             env_noisy.close()
+
+    def test_air_time_deficit_contact_threshold_dual_foot_zref_slope_lock_and_height_scale(self) -> None:
+        import math
+        from ssr_mjlab.models.symmetry import mirror_privileged_state
+        from ssr_mjlab.robots.x2_ultra.config import OBS_SCALE_HEIGHT
+        from ssr_mjlab.tasks import pin_env_to_tile
+        from ssr_mjlab.tasks.rewards import SIGMA_H, TARGET_BASE_HEIGHT
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(cols_per_type=2, num_levels=6, seed=17)
+        cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            spatial_broadphase=False,
+            seed=17,
+        )
+        self.assertAlmostEqual(cfg.foot_contact_force_threshold_n, 1.0, places=6)
+        self.assertAlmostEqual(TARGET_BASE_HEIGHT, 0.64, places=6)
+        env = SsrEnv(cfg, device=device)
+        try:
+            env.reset()
+
+            # 1. Foot contact threshold == 1.0 N (5 N is contact, 0.5 N is swing)
+            fh = env.scene["foot_contacts"].data.force_history
+            assert fh is not None
+            r_idx = int(env._foot_sensor_order[0].item())
+            l_idx = int(env._foot_sensor_order[1].item())
+            fh.zero_()
+            fh[:, r_idx, 0, 2] = -5.0
+            fh[:, l_idx, 0, 2] = -0.5
+            env._update_foot_contacts()
+            self.assertTrue(
+                torch.equal(
+                    env.foot_contacts_binary,
+                    torch.tensor([True, False], device=device).expand(4, 2),
+                )
+            )
+
+            # 2. feet_air_time penalizes deficit (< 0.4 s) when moving, zero at >= 0.4 s or standing
+            env.ssr_commands.set_fixed_command(0.8, 0.0)
+            env.ssr_commands.update(
+                0.0,
+                env.scene["robot"].data.root_link_quat_w,
+                env.ssr_curriculum.terrain_types,
+                env.ssr_curriculum.cleared_max_level,
+            )
+            env.ssr_rewards.reset(torch.arange(4, device=device))
+            env.ssr_rewards.prev_contacts[:] = torch.tensor([False, True], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.04, 0.0], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_short = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_short["feet_air_time"][0].item()), -2.0 * 0.36, places=4)
+
+            env.ssr_rewards.prev_contacts[:] = torch.tensor([False, True], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.42, 0.0], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_long = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_long["feet_air_time"][0].item()), 0.0, places=5)
+
+            env.ssr_commands.set_fixed_command(0.0, 0.0)
+            env.ssr_commands.update(
+                0.0,
+                env.scene["robot"].data.root_link_quat_w,
+                env.ssr_curriculum.terrain_types,
+                env.ssr_curriculum.cleared_max_level,
+            )
+            env.ssr_rewards.prev_contacts[:] = torch.tensor([False, True], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.04, 0.0], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_zero = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_zero["feet_air_time"][0].item()), 0.0, places=5)
+
+            # 3. Dual-foot average z_ref on non-gap stairs when feet span different step heights
+            col_s, lvl_s = pin_env_to_tile(env, "stairs", 5, speed=0.6, jitter=0.0)
+            x0, _, y0, y1 = env._generated_terrain.tile_bounds[lvl_s, col_s]
+            ymid = 0.5 * (y0 + y1)
+            # Rotate robot 90 deg yaw so left/right feet straddle the first stair riser at x0 + start_pad_length
+            riser_x = float(x0) + tcfg.start_pad_length
+            root_state = torch.zeros(4, 13, device=device)
+            root_state[:, 0] = riser_x
+            root_state[:, 1] = float(ymid)
+            root_state[:, 2] = 0.70
+            root_state[:, 3] = math.cos(0.25 * math.pi)
+            root_state[:, 6] = math.sin(0.25 * math.pi)
+            env.scene["robot"].write_root_state_to_sim(root_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            foot_pos_w = env.scene["robot"].data.site_pos_w[:, env.foot_site_ids, :]
+            z_r = env.heightfield.sample_world(foot_pos_w[:, 0, :2])
+            z_l = env.heightfield.sample_world(foot_pos_w[:, 1, :2])
+            self.assertGreater(float((z_r - z_l).abs()[0].item()), 0.05)
+            z_avg = 0.5 * (z_r + z_l)
+            expected_bh = 0.4 * torch.exp(
+                -((root_state[:, 2] - z_avg - TARGET_BASE_HEIGHT) ** 2) / SIGMA_H
+            )
+            _, t_stairs = env.ssr_rewards.compute_locomotion(env)
+            self.assertTrue(torch.allclose(t_stairs["base_height"], expected_bh, atol=1e-5))
+
+            # 4. Slope spawn_dir + mid-episode resample sign lock + spawn_dir curriculum settlement
+            env.ssr_commands.clear_fixed_command()
+            env.ssr_commands.zero_cmd_prob = 0.0
+            env.ssr_curriculum.curriculum_enabled = True
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["slope"]
+            env.ssr_curriculum.terrain_levels[:] = 2
+            env.ssr_curriculum.cleared_max_level[:] = False
+            env.ssr_curriculum._refresh_tile_cache()
+            env_ids = torch.arange(4, device=device)
+            init_spd = torch.tensor([-0.8, 0.8, -0.5, 0.5], device=device)
+            env.ssr_curriculum.get_spawn_origins(env_ids, world_fwd_speed=init_spd)
+            self.assertTrue(
+                torch.equal(
+                    env.ssr_curriculum.spawn_dir,
+                    torch.tensor([-1.0, 1.0, -1.0, 1.0], device=device),
+                )
+            )
+            q_id = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).expand(4, 4)
+            for _ in range(15):
+                env.ssr_commands.update(
+                    10.5,
+                    q_id,
+                    env.ssr_curriculum.terrain_types,
+                    env.ssr_curriculum.cleared_max_level,
+                    slope_sign_lock=env.ssr_curriculum.spawn_dir,
+                )
+                self.assertTrue(
+                    torch.all(env.ssr_commands.world_fwd_speed * env.ssr_curriculum.spawn_dir >= 0.0)
+                )
+            # Even if final world_fwd_speed is flipped, settlement uses spawn_dir:
+            # env 0 (-X spawn_dir) moving -5.0 m must promote 2 -> 3
+            env.ssr_curriculum.expected_dist[:] = 4.0
+            end_x = env.ssr_curriculum.spawn_x + torch.tensor([-5.0, 5.0, 0.0, 0.0], device=device)
+            env.ssr_curriculum.update_on_reset(
+                env_ids,
+                end_x,
+                torch.tensor([0.2, -0.2, -0.8, 0.8], device=device),
+                torch.full((4,), 10.0, device=device),
+                tile_length=8.0,
+            )
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[0].item()), 3)
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[1].item()), 3)
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[2].item()), 1)
+            self.assertEqual(int(env.ssr_curriculum.terrain_levels[3].item()), 1)
+
+            # 5. Privileged heightmaps scaled by OBS_SCALE_HEIGHT=5.0, centered, and C2-equivariant
+            pin_env_to_tile(env, "platform", 5, speed=0.0, jitter=0.0)
+            obs_p = env.get_observations()
+            priv = obs_p["privileged"]
+            robot = env.scene["robot"]
+            raw_hb = env.heightfield.sample_base_heightmap(
+                robot.data.root_link_pos_w, robot.data.root_link_quat_w
+            ).reshape(4, -1)
+            raw_hf = env.heightfield.sample_foot_heightmaps(
+                robot.data.site_pos_w[:, env.foot_site_ids, :],
+                robot.data.site_quat_w[:, env.foot_site_ids, :],
+            ).reshape(4, -1)
+            expected_hb = (raw_hb - TARGET_BASE_HEIGHT) * OBS_SCALE_HEIGHT
+            expected_hf = raw_hf * OBS_SCALE_HEIGHT
+            self.assertTrue(torch.allclose(priv[:, 95:275], expected_hb, atol=1e-4))
+            self.assertTrue(torch.allclose(priv[:, 275:375], expected_hf, atol=1e-4))
+            self.assertTrue(torch.allclose(mirror_privileged_state(mirror_privileged_state(priv)), priv, atol=1e-5))
+        finally:
+            env.close()
 
 
 if __name__ == "__main__":

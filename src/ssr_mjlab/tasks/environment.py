@@ -315,6 +315,7 @@ class SsrEnv(ManagerBasedRlEnv):
             robot.data.root_link_quat_w,
             self.ssr_curriculum.terrain_types,
             self.ssr_curriculum.cleared_max_level,
+            slope_sign_lock=self.ssr_curriculum.spawn_dir,
         )
         self._update_foot_contacts()
 

@@ -55,8 +55,8 @@
 | **特權狀態** $s_t$ | `375` | $[o^p_t(72), v_t(3), v^f_t(6), c_t(2), p^h_t(6), p^f_t(6), H^b_t(180), H^f_t(100)]$ | $M_s(s_t)$：左右手足交換並反號 y；$H^b_t$ 翻轉；左右足 $H^f_t$ 交換並翻轉 |
 | **AMP 單幀狀態** $s^{\text{amp}}_t$ | `63` | $[g_t(3), v_t(3), \omega_t(3), \theta_t(21), \dot{\theta}_t(21), p^h_t(6), p^f_t(6)]$（未縮放原始物理量；取過去 5 幀 $\psi_t \in \mathbb{R}^{315}$） | $M_{\text{amp}}(s^{\text{amp}}_t)$：依 $s_y, s_\omega, F, \text{左右手足交換}$ 鏡像（停用時可不更新） |
 
-- **底座高度圖 $H^b_t$ (`18×10 = 180`)**：在底座 yaw 對齊水平座標系下，間距 `0.10 m`、$x \in [-0.50, 1.20]\text{ m}$（18 點）、$y \in [-0.45, 0.45]\text{ m}$（10 點），值為 $z_{\text{base}} - z_{\text{terrain}}(x, y)$。
-- **足底高度圖 $H^f_t$ (`2×10×5 = 100`)**：每腳以其 `ankle_roll_link` 足底中心（`x_offset=+0.038 m`）周圍 `22.5 cm × 10 cm` 區域每 `2.5 cm` 採樣（`10×5 = 50` 點），依足部 yaw 對齊。
+- **底座高度圖 $H^b_t$ (`18×10 = 180`)**：在底座 yaw 對齊水平座標系下，間距 `0.10 m`、$x \in [-0.50, 1.20]\text{ m}$（18 點）、$y \in [-0.45, 0.45]\text{ m}$（10 點），套用標準 `legged_gym` 置中與縮放 $(z_{\text{base}} - z_{\text{terrain}}(x, y) - h_b^{\text{tar}}) \times 5.0$（嚴格保持 $M_{2D}$ 翻轉對稱，提升編碼器地形重建損失權重 `25×`）。
+- **足底高度圖 $H^f_t$ (`2×10×5 = 100`)**：每腳以其 `ankle_roll_link` 足底中心（`x_offset=+0.038 m`）周圍 `22.5 cm × 10 cm` 區域每 `2.5 cm` 採樣（`10×5 = 50` 點），依足部 yaw 對齊並套用相同縮放 $(z_{\text{sole}} - z_{\text{terrain}}(x, y)) \times 5.0$。
 
 ---
 
@@ -65,8 +65,8 @@
 #### 3.1 地形參數（Table 3, 每個地塊 `8 m × 4 m`, 5 類 × 20 等級）
 | 地形類型 | 控制參數 | 等級 0 → 等級 19 範圍 | 課程升／降級規則（Rudin `[53]`） |
 | :--- | :--- | :--- | :--- |
-| **Slope（斜坡）** | 坡度傾角 | `[0, 20]°` | Episode 結束時行進距離 $> 4.0\text{ m}$ 升級；$< 0.5 \times \text{expected\_dist}$ 降級；突破 Level 19 後進入全向隨機模式 |
-| **Stairs（樓梯）** | 踏步長度 / 階高 | `L ∈ [0.25, 0.40] m`, `H ∈ [0.05, 0.20] m` | 同上 |
+| **Slope（斜坡）** | 坡度傾角 / 粗糙振幅 | `[0, 20]°`；偶數欄平滑斜坡、奇數欄粗糙斜坡（`±[1.0, 2.5] cm` 凸楔塊網格，對齊 Fig. 10） | Episode 結束時沿出生方向 `spawn_dir` 之有號位移 $> 4.0\text{ m}$ 升級；$< 0.5 \times \text{expected\_dist}$ 降級；中途重採樣鎖定同向；突破 Level 19 後進入全向隨機模式 |
+| **Stairs（樓梯）** | 踏步長度 / 階高 | `L ∈ [0.25, 0.40] m`, `H ∈ [0.05, 0.20] m`；偶數欄先上後下、奇數欄先下後上（對齊 Fig. 10，`floor_depth = -2.0 m`） | 同上 |
 | **Discrete（離散方塊）** | 障礙物高度 | `H ∈ [0.05, 0.20] m` | 同上 |
 | **Gap（溝壑）** | 溝寬 / 溝深 | `W ∈ [0.10, 0.80] m`, `D ∈ [0.30, 0.60] m` | 同上 |
 | **Platform（高台）** | 高台高度 | `H ∈ [0.05, 0.40] m` | 同上 |
@@ -85,7 +85,7 @@
 
 ### 4. 完整獎勵函數（Tables 6 & 7，全部 20 + 2 項）
 
-尺度參數（Table 7）：$\sigma_v=0.25,\ \sigma_\omega=0.25,\ \sigma_g=0.01,\ \sigma_h=0.01,\ \sigma_d=0.03,\ \sigma_f=0.0625,\ \epsilon=0.15,\ h_b^{\text{tar}}=0.68\text{ m},\ t_{\text{air}}^{\text{tar}}=0.4\text{ s},\ d_y^{\min}=0.22\text{ m},\ N=21$。
+尺度參數（Table 7，含 X2 Ultra 站高校準）：$\sigma_v=0.25,\ \sigma_\omega=0.25,\ \sigma_g=0.01,\ \sigma_h=0.01,\ \sigma_d=0.03,\ \sigma_f=0.0625,\ \epsilon=0.15,\ h_b^{\text{tar}}=0.64\text{ m},\ t_{\text{air}}^{\text{tar}}=0.4\text{ s},\ d_y^{\min}=0.22\text{ m},\ N=21$。
 
 | 獎勵類別 / 名稱 | 數學表達式 | 權重 |
 | :--- | :--- | :---: |
@@ -94,7 +94,7 @@
 | 2. Angular Velocity Tracking | $\exp(-(\omega_{\text{yaw}} - \omega_{\text{yaw}}^{\text{cmd}})^2 / \sigma_\omega)$ | `0.8` |
 | 3. Orientation | $\exp(-\|g_{xy}\|_2^2 / \sigma_g)$ | `0.5` |
 | 4. Angular Velocity (xy) | $\exp(-\|\omega_{xy}\|_2^2 / \sigma_\omega)$ | `0.25` |
-| 5. Base Height | $\exp(-(h_b - h_b^{\text{tar}})^2 / \sigma_h)$ | `0.4` |
+| 5. Base Height | $\exp(-(h_b - h_b^{\text{tar}})^2 / \sigma_h)$（非 Gap 地形 $z_{\text{ref}} = \frac{1}{2}(z_{\text{terrain}}(p^f_R) + z_{\text{terrain}}(p^f_L))$，Gap 採 `gap_ref_z`） | `0.4` |
 | 6. Action Rate | $\frac{1}{N}\|a_t - a_{t-1}\|_2^2$ | `-0.12` |
 | 7. Smoothness | $\frac{1}{N}\|a_t - 2a_{t-1} + a_{t-2}\|_2^2$ | `-0.06` |
 | 8. DoF Velocity | $\frac{1}{N}\|\dot{\theta} / \dot{\theta}^{\max}\|_2^2$ | `-0.96` |
@@ -107,7 +107,7 @@
 | 15. Single Support | $\mathbb{1}\big[\|u_t\|_2 \le \epsilon \vee \exists t'\in [t-0.2\text{ s}, t]\text{ s.t. } n_{t'}^{\text{con}} = 1\big]$ | `0.2` |
 | 16. Impact Velocity | $\sum_{i=1}^2 (v_{z,i}^f)^2 \cdot c_i$ | `-1.3` |
 | 17. Contact Slippage | $\sum_{i=1}^2 \|v_{xy,i}^f\|_2^2 \cdot c_i$ | `-0.2` |
-| 18. Feet Air Time | $\sum_{i=1}^2 \max(t_{\text{air}, i} - t_{\text{air}}^{\text{tar}}, 0)\cdot c_i^{\text{first}}$ | `-2.0` |
+| 18. Feet Air Time | $\sum_{i=1}^2 \max(t_{\text{air}}^{\text{tar}} - t_{\text{air}, i}, 0)\cdot c_i^{\text{first}} \cdot \mathbb{1}(\|u_t\|_2 > \epsilon)$ | `-2.0` |
 | 19. Feet Stumble | $\sum_{i=1}^2 \mathbb{1}(\|F_{xy,i}^f\|_2 > 3|F_{z,i}^f|)$ | `-2.0` |
 | 20. Feet Lateral Distance | $\exp(\min(d_y - d_y^{\min}, 0) / \sigma_d)$ | `0.08` |
 | **(b) Foothold Reward $r^f$** | **Multi-Critic 優勢權重：$w_f = 0.25$** | |
@@ -149,7 +149,7 @@
   - `Foothold Imagination Model`: `MLP[256, 128] -> 6` (ELU)
   - `Multi-Discriminator AMP`: 5 獨立 `MLP[512, 256, 128] -> 1` (ReLU)
 - **訓練超參數（Table 9）**：
-  - 4 獨立 Adam 優化器（初設 `lr = 5e-4`）；`gamma = 0.99`, `gae_lambda = 0.95`, `desired_kl = 0.01`, `min_std = 0.2`, `value_loss_coef = 1.0`, `entropy_coef = 0.005`, `num_envs = 4096`, `num_steps_per_iter = 24`, `num_learning_epochs = 5`, `num_mini_batches = 4`, `~20,000 iterations`。
+  - 4 獨立 Adam 優化器（初設 `lr = 5e-4`）；`gamma = 0.99`, `gae_lambda = 0.95`, `desired_kl = 0.01`, `min_std = 0.2`, `value_loss_coef = 1.0`, `entropy_coef = 0.005`, `num_envs = 4096`, `num_steps_per_iter = 24`, `num_learning_epochs = 5`, `num_encoder_epochs = 2`, `num_mini_batches = 4`, `~20,000 iterations`。
   - 編碼器與估測器混合損失係數：`H^b MSE = 2.0`, `H^f MSE = 1.0`, `o^p_{t+1} MSE = 5.0`, `VAE KL = 1.0`, `Velocity MSE = 2.0`。
   - AMP 損失超參數：`weight_decay = 1e-4`, `w^gp = 20.0`。
 - **評測指標（Sec. 4, Table 2 & Figs. 5–6）**：每類地形 `1,000` 次隨機試次、`20 s`、`1.0 m/s` 前進指令，計算 **Success Rate (SR)**、**Safe Foothold Rate (SFR)**（支撐比 $1 - \rho > 75\%$，即 $\rho < 0.25$）、**Mean Support Ratio (MSR)**（著地足平均支撐比 $\text{mean}(1 - \rho)$）、**Average Power (AP)**、**Peak Foot Contact Force (PFCF)**。
@@ -165,6 +165,8 @@
 | **3. AMP 模組啟用狀態** | 以 71 段（521 s）人類動作捕捉＋AMASS 資料集啟用 5 地形 AMP（`w_s=0.2`） | **完整實作並測通全部 AMP 程式碼，但預設 `use_amp=False`**（`w_s=0.0, r^s=0`、略過鑑別器更新） | 論文未公開 AMP 資料集；`use_amp=False` 等同論文 Sec. 4.1 消融實驗 `NoStyle` 設定，不引入未經驗證的假動作先驗 | CLI `--use-amp true --amp-dataset-dir <path>` 隨時啟用 |
 | **4. 碰撞幾何與自遮擋網格分離** | 未公開碰撞幾何簡化細節；Algorithm 1 對地形與連桿網格進行射線查詢 | **物理碰撞**使用參考 [x2_ultra_no_head.xml](x2_ultra_no_head.xml) 的精調膠囊體（保留官方 `x2_ultra.xml` 全部慣量）；**自遮擋**使用官方 STL 降面網格（`<15k` 三角形；包絡尺寸誤差 `<1 mm`，最大邊界角點誤差 `7.68 mm` 於 `torso_plus_link.STL`，低於 `±10 mm` 相機隨機化與 `36×36` 深度單像素尺度） | 官方 STL 總面數達 204 萬面，直接用於 MuJoCo 碰撞與 4,096 環境射線查詢會造成嚴重效能瓶頸與足底尖角卡階梯問題 | `model.py` 可設定幾何模式 |
 | **5. 單卡／多卡執行方式** | 單張 RTX 4090 上運行 4096 envs | **預設單卡訓練**，並原生支援 CLI / `torchrun` 多卡 DDP（4× RTX 6000 Ada Pro 預設 `--num-envs 4096` 自動均分為每卡 1024 envs） | 本機與伺服器硬體分工不同；保持總體 rollout batch `4096 × 24` 不變以確保超參數與論文收斂曲線一致 | 可傳入 `--per-gpu-envs` 擴大總批次 |
+| **6. `TARGET_BASE_HEIGHT` 與雙足平均 `z_ref`** | Table 7 標註 $h_b^{\text{tar}} = 0.68\text{ m}$ | 校準為 **`0.64 m`**，非 Gap 地形 $z_{\text{ref}}$ 採雙足正下方平均地形高程 `0.5*(z_R + z_L)` | X2 Ultra 實測完全伸直僅 `0.6752 m`、官方 `HOME_KEYFRAME` 靜平衡為 `0.6611 m`，硬追 `0.68 m` 會逼迫策略鎖直膝墊腳；雙足平均 `z_ref` 亦消除爬梯時骨盆跨越階緣的階躍跳變 | 常數位於 `rewards.py` |
+| **7. `feet_air_time` 不足騰空懲罰** | Table 6 印刷為 `-2.0 * max(t_air - 0.4, 0)` | 修正為 **`-2.0 * max(0.4 - t_air, 0) * c_first * 1(||u_t||_2 > eps)`**（保留權重 `-2.0` 與目標 `0.4 s`） | 字面公式對任意 $<0.4\text{ s}$ 騰空皆為 `0`，配合 `single_support` 0.2 s 視窗會被 20 ms 微碎步白嫖；懲罰低於目標 `0.4 s` 的不足量可根除碎步並引導抬腿擺動，且零指令免罰 | 位於 `rewards.py` |
 
 ---
 
@@ -180,7 +182,7 @@
 | **U4** | 本體感覺歷史長度 $h$ | Sec. 3.1/Table 13 記為 $o^p_{t-h+1:t} \in \mathbb{R}^{72\times h}$，未給 $h$ | **`h = 5`**（對應 `0.1 s` 歷史視窗，重組維度 `84×5 = 420`） | 1. 420 維輸入與 Table 8 Proprioception Encoder 首層 `512` 維最自然匹配；2. 與 AMP 採用的 5 幀時間視窗完全對齊；3. 長期記憶主要由後端 `EqGRU(256)` 承擔 |
 | **U5** | 底座高度圖 $H^b_t$ (`18×10`) 範圍與間距 | Table 8/12 指定維度 `18×10 = 180` 且須滿足 $M_{2D}$ 翻轉對稱，未給間距 | 間距 **`0.10 m`**；$x \in [-0.50, 1.20]\text{ m}$（18 點），$y \in [-0.45, 0.45]\text{ m}$（10 點） | $y$ 軸 10 點嚴格對稱於 `0` 以滿足 $M_{2D}$；$x$ 軸覆蓋足後方至前方 `1.2 m`，可完整看見最難 `0.80 m` 溝壑與下一落腳階梯 |
 | **U6** | 預設站姿關節角 $\theta^{\text{def}}$ | Table 7 僅指定目標底座高度 $h^{\text{tar}}_b = 0.68\text{ m}$ | 嚴格採用 [x2_constants.py](x2_constants.py) 的 `HOME_KEYFRAME` | `pelvis z=0.68 m`，`(-0.1 + 0.3 - 0.2 = 0)` 使足底自然平貼地面且雙膝微彎遠離奇異點，雙臂左右嚴格鏡像對稱 |
-| **U7** | Foothold $\varepsilon_h$、離散高斯採樣網格、足底中心與啟動前 $r^f$ 行為 | Eqs. 1–3 明示 `22.5×10 cm` / `2.5 cm`（`10×5` 點）與等級 `> 2` 啟動，未明示 $\varepsilon_h$ 與高斯採樣網格數 | 1. $\varepsilon_h = 0.03\text{ m}$<br>2. **`5×5` 確定性離散高斯加權網格**（$\hat{\mu}\pm 2\hat{\sigma}$，$\hat{\sigma}\in[0.01, 0.30]\text{ m}$）<br>3. 足底中心 `x_offset = +0.038 m`<br>4. 等級 `≤ 2` 時想像模型與 `critic_foothold` 照常預熱，但策略優勢權重 **`w_f = 0.0`**，達等級 `> 2` 後永久開啟 `w_f = 0.25` | `0.03 m` 低於最小台階高度 `0.05 m` 能準確區分支撐與懸空；`5×5` 確定性高斯網格無蒙地卡羅變異數且可於 GPU O(1) 向量化；`+0.038 m` 吻合 `ankle_roll_link` 足底 7 膠囊幾何中心；啟動前設 `w_f = 0` 可避免平坦地面常數 `r^f = 1` 經優勢標準化放大數百倍干擾早期步態學習 |
-| **U8** | 編碼器三組訓練用解碼器架構與 VAE ELBO 歸約 | Table 8/9 僅給定重建目標與損失權重，未列出解碼器 MLP 寬度與歸約方式 | 完整 72 維 $\hat{o}^p_{t+1}$ 與 $100$ 維 $\hat{H}^f_t$ 採 **`MLP[64, 128]`**；$180$ 維 $\hat{H}^b_t$ 採 **`MLP[128, 256]`**（皆為 ELU）；KL 總和除以 `72` 以對齊 `F.mse_loss` 平均歸約 | 嚴格對應論文 Sec. 3.1 引用的文獻 **DreamWaQ `[40]`**（遞增對稱 VAE 解碼器 `MLP[64, 128]` ELU、重建完整 $\hat{o}^p_{t+1} \in \mathbb{R}^{72}$）；以 ELBO 一致維度歸約可維持 Table 9 `5.0 : 1.0` 比例並避免 $\hat{z}^p_t$ 後驗崩塌 |
-| **U9** | Appendix A.7 終止閾值、接觸閾值、軟限位係數與 Rudin `[53]` 課程門檻 | 附錄 A.7 僅定性列出 5 項終止條件；A.1 引用 Rudin `[53]` | 非足部連桿（除 `ankle_pitch/roll`）終止接觸力 `> 1.0 N`；足部著地判定採 MJLab `ContactSensor` `[B, N, H, 3]` 4 物理子步峰值 `> 10.0 N`；`single_support` 嚴格依 Table 6 實作 0.2 s 滑動視窗內 `n_con == 1` 或零指令；軟限位係數 **`0.98`**；`|roll|>1.0` 或 `|pitch|>1.2 rad`；Gap 足部墜落 `z_foot < z_ground - 0.15 m`；課程 `> 4.0 m` 升級、`< 0.5×expected` 降級 | 足部 4 子步峰值 `> 10 N` 符合 MJLab `ContactSensor` 慣例並消除單子步掉力；`single_support` 不引入論文外額外限制；`0.98` 軟限位確保預設站姿（`shoulder_roll=±0.10`）零越界；Rudin `[53]` 標準以 `8 m` 地塊半長為升級基準 |
-| **U10** | PPO 優化細節、本體觀測縮放／裁切與網路初始化 | 論文指明 4 獨立 Adam 優化器與單次編碼，未單獨列出 `clip_param` / `max_grad_norm` / clipped value loss / obs & action clip | 本體感覺縮放 `omega*0.25, cmd*[2,2,0.25], q-q_def, dq*0.05`；統一以 `clipped_actions`（`ACTION_CLIP = 100.0`）回授並對觀測施加奇函數裁切 `OBS_CLIP = 100.0`；`MoEActor` 輸出層正交初始化 `gain=0.01`；`opt_ppo` 採用標準 `rsl_rl` 單一 PPO Adam（逐 mini-batch 對稱 Adaptive KL、`lr ∈ [1e-5, 1e-2]`、`use_clipped_value_loss=True`、Actor/Critic 各自 `clip_grad_norm_(1.0)`）；更新 PPO 時對 $(\hat{z}_t, \hat{v}_t)$ 執行 `.detach()`；`clip_param = 0.2` | 嚴格遵循 Table 9 四組 Adam 優化器與標準 `rsl_rl` PPO 慣例，保持嚴格 $C_2$ 等變性，並避免非對稱 LR 排程鎖死學習率 |
+| **U7** | Foothold $\varepsilon_h$、離散高斯採樣網格、足底中心與啟動前 $r^f$ 行為 | Eqs. 1–3 明示 `22.5×10 cm` / `2.5 cm`（`10×5` 點）與等級 `> 2` 啟動，未明示 $\varepsilon_h$ 與高斯採樣網格數 | 1. $\varepsilon_h = 0.03\text{ m}$<br>2. **`5×5` 確定性離散高斯加權網格**（$\hat{\mu}\pm 2\hat{\sigma}$，$\hat{\sigma}\in[0.01, 0.30]\text{ m}$）<br>3. 足底中心 `x_offset = +0.038 m`<br>4. 僅監督擺動幀（`~c_t & has_future`）並於訓練批次加入 $C_2$ 鏡像擴增<br>5. 等級 `≤ 2` 時想像模型與 `critic_foothold` 照常預熱，但策略優勢權重 **`w_f = 0.0`**，達等級 `> 2` 後永久開啟 `w_f = 0.25` | `0.03 m` 低於最小台階高度 `0.05 m` 能準確區分支撐與懸空；`5×5` 確定性高斯網格無蒙地卡羅變異數且可於 GPU O(1) 向量化；`+0.038 m` 吻合 `ankle_roll_link` 足底 7 膠囊幾何中心；僅監督擺動幀杜絕支撐幀恆等複製導致 $\hat{\sigma}$ 坍縮至下界 `0.01 m`；啟動前設 `w_f = 0` 可避免平坦地面常數 `r^f = 1` 經優勢標準化放大干擾早期步態 |
+| **U8** | 編碼器三組訓練用解碼器架構與 VAE ELBO 歸約 | Table 8/9 僅給定重建目標與損失權重，未列出解碼器 MLP 寬度與歸約方式 | 完整 72 維 $\hat{o}^p_{t+1}$ 與 $100$ 維 $\hat{H}^f_t$ 採 **`MLP[64, 128]`**；$180$ 維 $\hat{H}^b_t$ 採 **`MLP[128, 256]`**（皆為 ELU）；KL 總和除以 `72` 以對齊 `F.mse_loss` 平均歸約；高度圖目標套用 `OBS_SCALE_HEIGHT = 5.0` 與 `num_encoder_epochs = 2` | 嚴格對應論文 Sec. 3.1 引用的文獻 **DreamWaQ `[40]`**（遞增對稱 VAE 解碼器 `MLP[64, 128]` ELU、重建完整 $\hat{o}^p_{t+1} \in \mathbb{R}^{72}$）；高度圖 `5.0×` 縮放使地形重建項與 `o^p_{t+1}` 損失梯度平衡，避免被 `next_proprio` 淹沒 |
+| **U9** | Appendix A.7 終止閾值、接觸閾值、軟限位係數與 Rudin `[53]` 課程門檻 | 附錄 A.7 僅定性列出 5 項終止條件；A.1 引用 Rudin `[53]` | 非足部連桿（除 `ankle_pitch/roll`）終止接觸力 `> 1.0 N`；足部著地判定採 MJLab `ContactSensor` `[B, N, H, 3]` 4 物理子步峰值 **`> 1.0 N`**；`single_support` 嚴格依 Table 6 實作 0.2 s 滑動視窗內 `n_con == 1` 或零指令；軟限位係數 **`0.98`**；`|roll|>1.0` 或 `|pitch|>1.2 rad`；Gap 足部墜落 `z_foot < z_ground - 0.15 m`；課程依 `spawn_dir` 計算有號位移（`> 4.0 m` 升級、`< 0.5×expected` 降級），`slope` 中途重採樣鎖定同向 | 足部 `1.0 N` 門檻符合 Isaac Gym / MJLab 標準並消除腳底擦地誤判騰空；`spawn_dir` 與 `slope` 中途鎖向防止 10 s 重採樣反號折返造成錯誤降級；`0.98` 軟限位確保預設站姿零越界 |
+| **U10** | PPO 優化細節、本體觀測縮放／裁切與網路初始化 | 論文指明 4 獨立 Adam 優化器與單次編碼，未單獨列出 `clip_param` / `max_grad_norm` / clipped value loss / obs & action clip | 本體感覺縮放 `omega*0.25, cmd*[2,2,0.25], q-q_def, dq*0.05`；高度圖縮放 `OBS_SCALE_HEIGHT = 5.0`；統一以 `clipped_actions`（`ACTION_CLIP = 10.0`）回授並對觀測施加奇函數裁切 `OBS_CLIP = 20.0`；`MoEActor` 輸出層正交初始化 `gain=0.01`；`opt_ppo` 採單一 PPO Adam、鏡像批次使用舊策略凍結計算之 `old_log_probs_mirr`（純資料擴增 `symmetry_loss_coef = 0.0`）、**每 epoch** 調整一次對稱 Adaptive KL（`lr ∈ [1e-5, 1e-2]`、`use_clipped_value_loss=True`、Actor/Critic 各自 `clip_grad_norm_(1.0)`）；更新 PPO 時對 $(\hat{z}_t, \hat{v}_t)$ 執行 `.detach()`；`clip_param = 0.2` | `ACTION_CLIP = 10.0` 涵蓋全關節行程同時壓低二次項獎勵爆炸百倍；`old_log_probs_mirr` 確保 epoch 0 雙側 `ratio ≡ 1.0` 消除負優勢無裁切尖峰；每 epoch 調整一次 KL 避免單 iter 連調 20 次導致 LR 暴衝或鎖死 |

@@ -162,6 +162,8 @@ def _rasterize_ramp_x(
     y1: float,
     z_x0: float,
     z_x1: float,
+    *,
+    overwrite: bool = False,
 ) -> None:
     nx, ny = grid.shape
     ix0 = max(0, int(np.ceil((x0 - ox) / res - 0.5 - 1e-9)))
@@ -173,7 +175,10 @@ def _rasterize_ramp_x(
     xc = ox + (np.arange(ix0, ix1, dtype=np.float32) + 0.5) * res
     t = np.clip((xc - x0) / max(x1 - x0, 1e-6), 0.0, 1.0)
     z_col = z_x0 + (z_x1 - z_x0) * t
-    grid[ix0:ix1, iy0:iy1] = np.maximum(grid[ix0:ix1, iy0:iy1], z_col[:, None])
+    if overwrite:
+        grid[ix0:ix1, iy0:iy1] = z_col[:, None]
+    else:
+        grid[ix0:ix1, iy0:iy1] = np.maximum(grid[ix0:ix1, iy0:iy1], z_col[:, None])
 
 
 def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTerrain:
@@ -267,109 +272,394 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
             _rasterize_box(height_grid, full_x0, full_y0, res, ex0, tx1, ty0, ty1, 0.0)
 
             mid0, mid1 = sx1, ex0  # active 5.3 m obstacle span
+            col_copy = col // len(TERRAIN_TYPES)
             if tname == "slope":
                 deg = _lerp(cfg.slope_deg_range[0], cfg.slope_deg_range[1], difficulty)
-                sign = 1.0 if (col // len(TERRAIN_TYPES)) % 2 == 0 else -1.0
+                is_rough = (col_copy % 2) == 1
+                sign = -1.0 if is_rough else 1.0
                 ramp_len = 2.0
                 crest_z = sign * ramp_len * np.tan(np.deg2rad(deg))
-                if abs(crest_z) < 1e-4:
-                    _add_box_geom(
-                        terrain_body, mid0, mid1, ty0, ty1, slab_bot, 0.0, rgba, cfg.friction
-                    )
-                    _rasterize_box(
-                        height_grid, full_x0, full_y0, res, mid0, mid1, ty0, ty1, 0.0
-                    )
+                r1_end = mid0 + ramp_len
+                r2_start = mid1 - ramp_len
+                if not is_rough:
+                    if abs(crest_z) < 1e-4:
+                        _add_box_geom(
+                            terrain_body, mid0, mid1, ty0, ty1, slab_bot, 0.0, rgba, cfg.friction
+                        )
+                        _rasterize_box(
+                            height_grid, full_x0, full_y0, res, mid0, mid1, ty0, ty1, 0.0
+                        )
+                    else:
+                        z_bot = min(0.0, crest_z) - 0.35
+                        _add_wedge_mesh(
+                            spec,
+                            terrain_body,
+                            f"ssr_slope_{wedge_idx}",
+                            mid0,
+                            r1_end,
+                            ty0,
+                            ty1,
+                            z_bot,
+                            0.0,
+                            crest_z,
+                            rgba,
+                            cfg.friction,
+                        )
+                        wedge_idx += 1
+                        _rasterize_ramp_x(
+                            height_grid,
+                            full_x0,
+                            full_y0,
+                            res,
+                            mid0,
+                            r1_end,
+                            ty0,
+                            ty1,
+                            0.0,
+                            crest_z,
+                            overwrite=True,
+                        )
+                        _add_box_geom(
+                            terrain_body,
+                            r1_end,
+                            r2_start,
+                            ty0,
+                            ty1,
+                            z_bot,
+                            crest_z,
+                            rgba,
+                            cfg.friction,
+                        )
+                        _rasterize_box(
+                            height_grid,
+                            full_x0,
+                            full_y0,
+                            res,
+                            r1_end,
+                            r2_start,
+                            ty0,
+                            ty1,
+                            crest_z,
+                            overwrite=True,
+                        )
+                        _add_wedge_mesh(
+                            spec,
+                            terrain_body,
+                            f"ssr_slope_{wedge_idx}",
+                            r2_start,
+                            mid1,
+                            ty0,
+                            ty1,
+                            z_bot,
+                            crest_z,
+                            0.0,
+                            rgba,
+                            cfg.friction,
+                        )
+                        wedge_idx += 1
+                        _rasterize_ramp_x(
+                            height_grid,
+                            full_x0,
+                            full_y0,
+                            res,
+                            r2_start,
+                            mid1,
+                            ty0,
+                            ty1,
+                            crest_z,
+                            0.0,
+                            overwrite=True,
+                        )
                 else:
-                    r1_end = mid0 + ramp_len
-                    r2_start = mid1 - ramp_len
-                    z_bot = min(0.0, crest_z) - 0.35
-                    _add_wedge_mesh(
-                        spec,
-                        terrain_body,
-                        f"ssr_slope_{wedge_idx}",
-                        mid0,
-                        r1_end,
-                        ty0,
-                        ty1,
-                        z_bot,
-                        0.0,
-                        crest_z,
-                        rgba,
-                        cfg.friction,
+                    # Fig. 10 rough slope: convex 8-vertex tilted wedge patches on ramps
+                    # and flat crest patches, with grid-aligned edges (multiples of 0.025 m).
+                    amp = _lerp(
+                        cfg.slope_roughness_range[0],
+                        cfg.slope_roughness_range[1],
+                        difficulty,
                     )
-                    wedge_idx += 1
-                    _rasterize_ramp_x(
-                        height_grid, full_x0, full_y0, res, mid0, r1_end, ty0, ty1, 0.0, crest_z
-                    )
-                    _add_box_geom(
-                        terrain_body,
-                        r1_end,
-                        r2_start,
-                        ty0,
-                        ty1,
-                        z_bot,
-                        crest_z,
-                        rgba,
-                        cfg.friction,
-                    )
-                    _rasterize_box(
-                        height_grid, full_x0, full_y0, res, r1_end, r2_start, ty0, ty1, crest_z
-                    )
-                    _add_wedge_mesh(
-                        spec,
-                        terrain_body,
-                        f"ssr_slope_{wedge_idx}",
-                        r2_start,
-                        mid1,
-                        ty0,
-                        ty1,
-                        z_bot,
-                        crest_z,
-                        0.0,
-                        rgba,
-                        cfg.friction,
-                    )
-                    wedge_idx += 1
-                    _rasterize_ramp_x(
-                        height_grid, full_x0, full_y0, res, r2_start, mid1, ty0, ty1, crest_z, 0.0
-                    )
+                    z_bot = min(0.0, crest_z) - amp - 0.35
+                    n_ramp_x = 5  # 2.0 / 5 = 0.40 m (16 * 0.025 m)
+                    n_crest_x = 4  # 1.3 / 4 = 0.325 m (13 * 0.025 m)
+                    n_y = 8  # 4.0 / 8 = 0.50 m (20 * 0.025 m)
+                    dy = (ty1 - ty0) / n_y
+                    flat_slope = abs(crest_z) < 1e-4
+
+                    # Front ramp [mid0, r1_end]: 0.0 -> crest_z
+                    ramp_dx = ramp_len / n_ramp_x
+                    for ix in range(n_ramp_x):
+                        bx0 = mid0 + ix * ramp_dx
+                        bx1 = bx0 + ramp_dx
+                        bz0 = crest_z * (ix / n_ramp_x)
+                        bz1 = crest_z * ((ix + 1) / n_ramp_x)
+                        for iy in range(n_y):
+                            by0 = ty0 + iy * dy
+                            by1 = by0 + dy
+                            dz = float(rng.uniform(-amp, amp))
+                            z0 = bz0 + dz
+                            z1 = bz1 + dz
+                            if flat_slope:
+                                _add_box_geom(
+                                    terrain_body, bx0, bx1, by0, by1, z_bot, z0, rgba, cfg.friction
+                                )
+                                _rasterize_box(
+                                    height_grid,
+                                    full_x0,
+                                    full_y0,
+                                    res,
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z0,
+                                    overwrite=True,
+                                )
+                            else:
+                                _add_wedge_mesh(
+                                    spec,
+                                    terrain_body,
+                                    f"ssr_slope_{wedge_idx}",
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z_bot,
+                                    z0,
+                                    z1,
+                                    rgba,
+                                    cfg.friction,
+                                )
+                                wedge_idx += 1
+                                _rasterize_ramp_x(
+                                    height_grid,
+                                    full_x0,
+                                    full_y0,
+                                    res,
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z0,
+                                    z1,
+                                    overwrite=True,
+                                )
+
+                    # Middle crest [r1_end, r2_start]
+                    crest_dx = (r2_start - r1_end) / n_crest_x
+                    for ix in range(n_crest_x):
+                        bx0 = r1_end + ix * crest_dx
+                        bx1 = bx0 + crest_dx
+                        for iy in range(n_y):
+                            by0 = ty0 + iy * dy
+                            by1 = by0 + dy
+                            z_top = crest_z + float(rng.uniform(-amp, amp))
+                            _add_box_geom(
+                                terrain_body, bx0, bx1, by0, by1, z_bot, z_top, rgba, cfg.friction
+                            )
+                            _rasterize_box(
+                                height_grid,
+                                full_x0,
+                                full_y0,
+                                res,
+                                bx0,
+                                bx1,
+                                by0,
+                                by1,
+                                z_top,
+                                overwrite=True,
+                            )
+
+                    # Back ramp [r2_start, mid1]: crest_z -> 0.0
+                    for ix in range(n_ramp_x):
+                        bx0 = r2_start + ix * ramp_dx
+                        bx1 = bx0 + ramp_dx
+                        bz0 = crest_z * (1.0 - ix / n_ramp_x)
+                        bz1 = crest_z * (1.0 - (ix + 1) / n_ramp_x)
+                        for iy in range(n_y):
+                            by0 = ty0 + iy * dy
+                            by1 = by0 + dy
+                            dz = float(rng.uniform(-amp, amp))
+                            z0 = bz0 + dz
+                            z1 = bz1 + dz
+                            if flat_slope:
+                                _add_box_geom(
+                                    terrain_body, bx0, bx1, by0, by1, z_bot, z0, rgba, cfg.friction
+                                )
+                                _rasterize_box(
+                                    height_grid,
+                                    full_x0,
+                                    full_y0,
+                                    res,
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z0,
+                                    overwrite=True,
+                                )
+                            else:
+                                _add_wedge_mesh(
+                                    spec,
+                                    terrain_body,
+                                    f"ssr_slope_{wedge_idx}",
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z_bot,
+                                    z0,
+                                    z1,
+                                    rgba,
+                                    cfg.friction,
+                                )
+                                wedge_idx += 1
+                                _rasterize_ramp_x(
+                                    height_grid,
+                                    full_x0,
+                                    full_y0,
+                                    res,
+                                    bx0,
+                                    bx1,
+                                    by0,
+                                    by1,
+                                    z0,
+                                    z1,
+                                    overwrite=True,
+                                )
 
             elif tname == "stairs":
                 tread = _lerp(cfg.stairs_length_range[0], cfg.stairs_length_range[1], difficulty)
                 rise = _lerp(cfg.stairs_height_range[0], cfg.stairs_height_range[1], difficulty)
                 n_steps = max(1, min(6, int(np.floor((mid1 - mid0 - 0.9) / (2.0 * tread)))))
+                down_first = (col_copy % 2) == 1
                 x_cur = mid0
-                # Ascending steps
-                for s in range(n_steps):
-                    z_top = (s + 1) * rise
+                if not down_first:
+                    # Up-then-down stairs (Fig. 10 even column)
+                    for s in range(n_steps):
+                        z_top = (s + 1) * rise
+                        _add_box_geom(
+                            terrain_body,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            slab_bot,
+                            z_top,
+                            rgba,
+                            cfg.friction,
+                        )
+                        _rasterize_box(
+                            height_grid, full_x0, full_y0, res, x_cur, x_cur + tread, ty0, ty1, z_top
+                        )
+                        x_cur += tread
+                    x_down_start = mid1 - n_steps * tread
+                    top_z = n_steps * rise
                     _add_box_geom(
-                        terrain_body, x_cur, x_cur + tread, ty0, ty1, slab_bot, z_top, rgba, cfg.friction
+                        terrain_body, x_cur, x_down_start, ty0, ty1, slab_bot, top_z, rgba, cfg.friction
                     )
                     _rasterize_box(
-                        height_grid, full_x0, full_y0, res, x_cur, x_cur + tread, ty0, ty1, z_top
+                        height_grid, full_x0, full_y0, res, x_cur, x_down_start, ty0, ty1, top_z
                     )
-                    x_cur += tread
-                # Top landing
-                x_down_start = mid1 - n_steps * tread
-                top_z = n_steps * rise
-                _add_box_geom(
-                    terrain_body, x_cur, x_down_start, ty0, ty1, slab_bot, top_z, rgba, cfg.friction
-                )
-                _rasterize_box(
-                    height_grid, full_x0, full_y0, res, x_cur, x_down_start, ty0, ty1, top_z
-                )
-                # Descending steps
-                x_cur = x_down_start
-                for s in range(n_steps):
-                    z_top = (n_steps - 1 - s) * rise
-                    z_top = max(0.0, z_top)
+                    x_cur = x_down_start
+                    for s in range(n_steps):
+                        z_top = max(0.0, (n_steps - 1 - s) * rise)
+                        _add_box_geom(
+                            terrain_body,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            slab_bot,
+                            z_top,
+                            rgba,
+                            cfg.friction,
+                        )
+                        _rasterize_box(
+                            height_grid, full_x0, full_y0, res, x_cur, x_cur + tread, ty0, ty1, z_top
+                        )
+                        x_cur += tread
+                else:
+                    # Down-then-up recessed stairs (Fig. 10 odd column)
+                    for s in range(n_steps):
+                        z_top = -(s + 1) * rise
+                        z_bot = z_top - 0.35
+                        _add_box_geom(
+                            terrain_body,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            z_bot,
+                            z_top,
+                            rgba,
+                            cfg.friction,
+                        )
+                        _rasterize_box(
+                            height_grid,
+                            full_x0,
+                            full_y0,
+                            res,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            z_top,
+                            overwrite=True,
+                        )
+                        x_cur += tread
+                    x_up_start = mid1 - n_steps * tread
+                    bot_z = -n_steps * rise
                     _add_box_geom(
-                        terrain_body, x_cur, x_cur + tread, ty0, ty1, slab_bot, z_top, rgba, cfg.friction
+                        terrain_body,
+                        x_cur,
+                        x_up_start,
+                        ty0,
+                        ty1,
+                        bot_z - 0.35,
+                        bot_z,
+                        rgba,
+                        cfg.friction,
                     )
                     _rasterize_box(
-                        height_grid, full_x0, full_y0, res, x_cur, x_cur + tread, ty0, ty1, z_top
+                        height_grid,
+                        full_x0,
+                        full_y0,
+                        res,
+                        x_cur,
+                        x_up_start,
+                        ty0,
+                        ty1,
+                        bot_z,
+                        overwrite=True,
                     )
-                    x_cur += tread
+                    x_cur = x_up_start
+                    for s in range(n_steps):
+                        z_top = -(n_steps - 1 - s) * rise
+                        z_bot = z_top - 0.35
+                        _add_box_geom(
+                            terrain_body,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            z_bot,
+                            z_top,
+                            rgba,
+                            cfg.friction,
+                        )
+                        _rasterize_box(
+                            height_grid,
+                            full_x0,
+                            full_y0,
+                            res,
+                            x_cur,
+                            x_cur + tread,
+                            ty0,
+                            ty1,
+                            z_top,
+                            overwrite=True,
+                        )
+                        x_cur += tread
 
             elif tname == "discrete":
                 max_h = _lerp(cfg.discrete_height_range[0], cfg.discrete_height_range[1], difficulty)

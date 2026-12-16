@@ -25,7 +25,7 @@ SIGMA_H: float = 0.01
 SIGMA_D: float = 0.03
 SIGMA_F: float = 0.0625
 ZERO_CMD_EPS: float = 0.15
-TARGET_BASE_HEIGHT: float = 0.68
+TARGET_BASE_HEIGHT: float = 0.64
 TARGET_AIR_TIME: float = 0.4
 MIN_FEET_DISTANCE_Y: float = 0.22
 SUPPORT_EPS_H: float = 0.03
@@ -99,9 +99,14 @@ class SsrRewardComputer:
 
         root_pos_w = robot.data.root_link_pos_w
         root_quat_w = robot.data.root_link_quat_w
+        foot_vel_w = robot.data.site_lin_vel_w[:, env.foot_site_ids, :]  # [N, 2, 3]
+        foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
         is_gap = env.ssr_curriculum.terrain_types == TERRAIN_TYPE_TO_ID["gap"]
-        z_ground = env.heightfield.sample_world(root_pos_w[:, :2])
-        z_ref = torch.where(is_gap, env.ssr_curriculum.gap_ref_z, z_ground)
+        z_feet_ground = 0.5 * (
+            env.heightfield.sample_world(foot_pos_w[:, 0, :2])
+            + env.heightfield.sample_world(foot_pos_w[:, 1, :2])
+        )
+        z_ref = torch.where(is_gap, env.ssr_curriculum.gap_ref_z, z_feet_ground)
         h_b = root_pos_w[:, 2] - z_ref
 
         a_t = jctrl.clipped_actions
@@ -119,8 +124,6 @@ class SsrRewardComputer:
         c_float = contacts.to(torch.float32)
         first_contact = (contacts & (~self.prev_contacts)).to(torch.float32)
 
-        foot_vel_w = robot.data.site_lin_vel_w[:, env.foot_site_ids, :]  # [N, 2, 3]
-        foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
         foot_force_w = env.foot_contact_forces_w  # [N, 2, 3] (ground reaction on foot)
 
         # Lateral distance between feet in base frame
@@ -136,8 +139,11 @@ class SsrRewardComputer:
         has_single_support = self._single_support_hist.any(dim=-1)
 
         # Update air time BEFORE computing next step's prev_contacts
-        # (Use accumulated air time right at touchdown for first_contact penalty)
-        air_excess = (self.feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
+        # Penalize short shuffling air time (< TARGET_AIR_TIME) on touchdown when moving
+        is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
+        air_deficit = (
+            (TARGET_AIR_TIME - self.feet_air_time).clamp(min=0.0) * first_contact * is_moving
+        )
 
         terms: dict[str, torch.Tensor] = {}
         terms["lin_vel_tracking"] = 1.0 * torch.exp(
@@ -178,7 +184,7 @@ class SsrRewardComputer:
         terms["contact_slippage"] = -0.2 * (
             (foot_vel_w[:, :, :2] ** 2).sum(dim=-1) * c_float
         ).sum(dim=-1)
-        terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
+        terms["feet_air_time"] = -2.0 * air_deficit.sum(dim=-1)
         f_xy = foot_force_w[:, :, :2].norm(dim=-1)
         f_z = foot_force_w[:, :, 2].abs()
         terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)

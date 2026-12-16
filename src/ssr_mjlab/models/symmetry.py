@@ -209,3 +209,16 @@ def mirror_amp_history(psi: torch.Tensor) -> torch.Tensor:
     lead = psi.shape[:-1]
     frames = psi.reshape(*lead, 5, 63)
     return mirror_amp_frame(frames).reshape(*lead, 315)
+
+
+def mirror_foothold_targets(targets: torch.Tensor) -> torch.Tensor:
+    """Mirror base-frame 2D foothold targets [..., 2 (R, L), 2 (x, y)]: swap R<->L and flip y."""
+    s_xy = _sign_tensor(targets, (1.0, -1.0))
+    r = targets[..., 0, :] * s_xy
+    l = targets[..., 1, :] * s_xy
+    return torch.stack([l, r], dim=-2)
+
+
+def mirror_foothold_valid(valid: torch.Tensor) -> torch.Tensor:
+    """Swap [right, left] validity flags for C2 sagittal reflection."""
+    return torch.stack([valid[..., 1], valid[..., 0]], dim=-1)

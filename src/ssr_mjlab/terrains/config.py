@@ -45,12 +45,13 @@ class SsrTerrainCfg:
     height_resolution: float = HEIGHT_RESOLUTION
     start_pad_length: float = 1.5
     end_pad_length: float = 1.2
-    floor_depth: float = -1.5
+    floor_depth: float = -2.0
     friction: float = 1.0
     seed: int = 42
 
     # Table 3 difficulty ranges (level 0 -> level 19)
     slope_deg_range: tuple[float, float] = (0.0, 20.0)
+    slope_roughness_range: tuple[float, float] = (0.01, 0.025)
     stairs_length_range: tuple[float, float] = (0.40, 0.25)  # harder = shorter tread
     stairs_height_range: tuple[float, float] = (0.05, 0.20)
     discrete_height_range: tuple[float, float] = (0.05, 0.20)

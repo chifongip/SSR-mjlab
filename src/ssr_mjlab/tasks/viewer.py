@@ -14,7 +14,8 @@ import numpy as np
 import torch
 from mjlab.viewer import NativeMujocoViewer, VerbosityLevel, ViserPlayViewer
 
-from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
+from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS, OBS_SCALE_HEIGHT
+from ssr_mjlab.tasks.rewards import TARGET_BASE_HEIGHT
 from ssr_mjlab.terrains.config import (
     BASE_SCAN_SHAPE,
     FOOT_PATCH_SHAPE,
@@ -217,8 +218,8 @@ def save_depth_and_height_snapshot(
         occ = np.zeros_like(depth)
 
     priv = obs["privileged"][0].detach().cpu().numpy()
-    h_b = priv[95:275].reshape(BASE_SCAN_SHAPE)
-    h_f = priv[275:375].reshape(2, *FOOT_PATCH_SHAPE)
+    h_b = priv[95:275].reshape(BASE_SCAN_SHAPE) / OBS_SCALE_HEIGHT + TARGET_BASE_HEIGHT
+    h_f = priv[275:375].reshape(2, *FOOT_PATCH_SHAPE) / OBS_SCALE_HEIGHT
 
     fig, axes = plt.subplots(1, 4, figsize=(15, 3.8), dpi=150)
 

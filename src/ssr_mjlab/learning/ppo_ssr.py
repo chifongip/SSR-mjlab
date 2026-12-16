@@ -19,6 +19,8 @@ from ssr_mjlab.models.multi_critic import MultiCritic
 from ssr_mjlab.models.symmetry import (
     mirror_action,
     mirror_actor_obs,
+    mirror_foothold_targets,
+    mirror_foothold_valid,
     mirror_privileged_state,
     mirror_proprio,
     mirror_velocity,
@@ -87,7 +89,7 @@ class SsrPPO:
         return torch.max(loss_unclipped, loss_clipped).mean()
 
     def _adjust_learning_rate(self, kl_mean: float) -> None:
-        """Standard rsl_rl symmetric per-mini-batch adaptive KL schedule."""
+        """Symmetric per-epoch adaptive KL schedule."""
         desired = self.cfg.desired_kl
         if desired <= 0.0:
             return
@@ -119,115 +121,130 @@ class SsrPPO:
         gate_prob_accum = torch.zeros(num_experts, device=self.device)
         ppo_updates = 0
 
+        # Precompute frozen behavior-policy log-probs on mirrored transitions so epoch 0 starts
+        # with exact ratio == 1.0 on both original and mirrored halves (prevents unclipped
+        # negative-advantage ratio spikes while preserving pure latent data augmentation [8]).
+        with torch.no_grad():
+            for t in range(storage.num_steps):
+                obs_m_t = mirror_actor_obs(storage.actor_obs[t])
+                act_m_t = mirror_action(storage.actions[t])
+                logp_m_t, _, _, _, _ = self.actor.evaluate_with_gate(obs_m_t, act_m_t)
+                storage.old_log_probs_mirr[t].copy_(logp_m_t)
+
         # 1. PPO + Multi-Critic with Latent-Space Symmetry Augmentation (Sec. 3.3, standard rsl_rl [8])
-        for batch in storage.mini_batch_generator(
-            cfg.num_mini_batches, cfg.num_learning_epochs
-        ):
-            obs_orig = batch["actor_obs"]
-            priv_orig = batch["privileged"]
-            act_orig = batch["actions"]
-            mean_orig = batch["old_means"]
-            std_orig = batch["old_stds"]
-            logp_orig = batch["old_log_probs"]
+        for _epoch in range(cfg.num_learning_epochs):
+            epoch_kl_sum = 0.0
+            epoch_kl_cnt = 0
+            for batch in storage.mini_batch_generator(cfg.num_mini_batches, num_epochs=1):
+                obs_orig = batch["actor_obs"]
+                priv_orig = batch["privileged"]
+                act_orig = batch["actions"]
+                mean_orig = batch["old_means"]
+                std_orig = batch["old_stds"]
+                logp_orig = batch["old_log_probs"]
+                logp_mirr_old = batch["old_log_probs_mirr"]
 
-            obs_mirr = mirror_actor_obs(obs_orig)
-            priv_mirr = mirror_privileged_state(priv_orig)
-            act_mirr = mirror_action(act_orig)
+                obs_mirr = mirror_actor_obs(obs_orig)
+                priv_mirr = mirror_privileged_state(priv_orig)
+                act_mirr = mirror_action(act_orig)
 
-            obs_aug = torch.cat([obs_orig, obs_mirr], dim=0)
-            priv_aug = torch.cat([priv_orig, priv_mirr], dim=0)
-            act_aug = torch.cat([act_orig, act_mirr], dim=0)
-            # Behavior policy log-prob repetition matching rsl_rl Symmetry.augment_batch ([8])
-            old_logp_aug = logp_orig.repeat(2)
-            adv_aug = batch["advantages"].repeat(2)
-            ret_l_aug = batch["returns_l"].repeat(2)
-            ret_f_aug = batch["returns_f"].repeat(2)
-            ret_s_aug = batch["returns_s"].repeat(2)
+                obs_aug = torch.cat([obs_orig, obs_mirr], dim=0)
+                priv_aug = torch.cat([priv_orig, priv_mirr], dim=0)
+                act_aug = torch.cat([act_orig, act_mirr], dim=0)
+                old_logp_aug = torch.cat([logp_orig, logp_mirr_old], dim=0)
+                adv_aug = batch["advantages"].repeat(2)
+                ret_l_aug = batch["returns_l"].repeat(2)
+                ret_f_aug = batch["returns_f"].repeat(2)
+                ret_s_aug = batch["returns_s"].repeat(2)
 
-            orig_b = obs_orig.shape[0]
-            new_logp, entropy, new_mean, new_std, gate_weights = (
-                self.actor.evaluate_with_gate(obs_aug, act_aug)
-            )
-            # Evaluate KL and entropy on the original slice matching rsl_rl PPO ([8])
-            with torch.no_grad():
-                new_mean_orig_kl = new_mean[:orig_b]
-                new_std_orig_kl = new_std[:orig_b]
-                kl = (
-                    torch.log(new_std_orig_kl / std_orig.clamp(min=1e-8))
-                    + (std_orig.pow(2) + (mean_orig - new_mean_orig_kl).pow(2))
-                    / (2.0 * new_std_orig_kl.pow(2).clamp(min=1e-8))
-                    - 0.5
-                ).clamp(min=0.0).sum(dim=-1).mean()
-            kl_mean = all_reduce_mean(float(kl.item()), self.dist_ctx)
-            self._adjust_learning_rate(kl_mean)
-
-            ratio = torch.exp((new_logp - old_logp_aug).clamp(-20.0, 20.0))
-            surr1 = -adv_aug * ratio
-            surr2 = -adv_aug * ratio.clamp(1.0 - cfg.clip_param, 1.0 + cfg.clip_param)
-            loss_surr = torch.max(surr1, surr2).mean()
-
-            v_l, v_f, v_s = self.critics(priv_aug)
-            if cfg.use_clipped_value_loss:
-                loss_v = self._clipped_value_loss(
-                    v_l, batch["values_l"].repeat(2), ret_l_aug, cfg.clip_param
-                ) + self._clipped_value_loss(
-                    v_f, batch["values_f"].repeat(2), ret_f_aug, cfg.clip_param
+                orig_b = obs_orig.shape[0]
+                new_logp, entropy, new_mean, new_std, gate_weights = (
+                    self.actor.evaluate_with_gate(obs_aug, act_aug)
                 )
-                if cfg.use_amp:
-                    loss_v = loss_v + self._clipped_value_loss(
-                        v_s, batch["values_s"].repeat(2), ret_s_aug, cfg.clip_param
-                    )
-            else:
-                loss_v = F.mse_loss(v_l, ret_l_aug) + F.mse_loss(v_f, ret_f_aug)
-                if cfg.use_amp:
-                    loss_v = loss_v + F.mse_loss(v_s, ret_s_aug)
-
-            ent_orig = entropy[:orig_b].mean()
-            loss_ent = -ent_orig
-            total_ppo = (
-                loss_surr
-                + cfg.value_loss_coef * loss_v
-                + cfg.entropy_coef * loss_ent
-            )
-
-            new_mean_orig = new_mean[:orig_b]
-            new_mean_mirr = new_mean[orig_b:]
-            if cfg.symmetry_loss_coef > 0.0:
-                target_mean_mirr = mirror_action(new_mean_orig).detach()
-                loss_sym = F.mse_loss(new_mean_mirr, target_mean_mirr)
-                total_ppo = total_ppo + cfg.symmetry_loss_coef * loss_sym
-            else:
+                # Evaluate KL and entropy on the original slice matching rsl_rl PPO ([8])
                 with torch.no_grad():
-                    target_mean_mirr = mirror_action(new_mean_orig)
-                    loss_sym = F.mse_loss(new_mean_mirr, target_mean_mirr)
+                    new_mean_orig_kl = new_mean[:orig_b]
+                    new_std_orig_kl = new_std[:orig_b]
+                    kl = (
+                        torch.log(new_std_orig_kl / std_orig.clamp(min=1e-8))
+                        + (std_orig.pow(2) + (mean_orig - new_mean_orig_kl).pow(2))
+                        / (2.0 * new_std_orig_kl.pow(2).clamp(min=1e-8))
+                        - 0.5
+                    ).clamp(min=0.0).sum(dim=-1).mean()
+                kl_mean = all_reduce_mean(float(kl.item()), self.dist_ctx)
+                epoch_kl_sum += kl_mean
+                epoch_kl_cnt += 1
 
-            if all_reduce_mean(0.0 if torch.isfinite(total_ppo) else 1.0, self.dist_ctx) > 0.0:
-                warnings.warn(
-                    "Non-finite PPO loss detected; skipping optimizer step for this mini-batch.",
-                    RuntimeWarning,
-                    stacklevel=2,
+                ratio = torch.exp((new_logp - old_logp_aug).clamp(-20.0, 20.0))
+                surr1 = -adv_aug * ratio
+                surr2 = -adv_aug * ratio.clamp(1.0 - cfg.clip_param, 1.0 + cfg.clip_param)
+                loss_surr = torch.max(surr1, surr2).mean()
+
+                v_l, v_f, v_s = self.critics(priv_aug)
+                if cfg.use_clipped_value_loss:
+                    loss_v = self._clipped_value_loss(
+                        v_l, batch["values_l"].repeat(2), ret_l_aug, cfg.clip_param
+                    ) + self._clipped_value_loss(
+                        v_f, batch["values_f"].repeat(2), ret_f_aug, cfg.clip_param
+                    )
+                    if cfg.use_amp:
+                        loss_v = loss_v + self._clipped_value_loss(
+                            v_s, batch["values_s"].repeat(2), ret_s_aug, cfg.clip_param
+                        )
+                else:
+                    loss_v = F.mse_loss(v_l, ret_l_aug) + F.mse_loss(v_f, ret_f_aug)
+                    if cfg.use_amp:
+                        loss_v = loss_v + F.mse_loss(v_s, ret_s_aug)
+
+                ent_orig = entropy[:orig_b].mean()
+                loss_ent = -ent_orig
+                total_ppo = (
+                    loss_surr
+                    + cfg.value_loss_coef * loss_v
+                    + cfg.entropy_coef * loss_ent
                 )
-                continue
 
-            self.opt_ppo.zero_grad()
-            total_ppo.backward()
-            all_reduce_grads(self.actor, self.dist_ctx)
-            all_reduce_grads(self.critics, self.dist_ctx)
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
-            torch.nn.utils.clip_grad_norm_(self.critics.parameters(), cfg.max_grad_norm)
-            self.opt_ppo.step()
+                new_mean_orig = new_mean[:orig_b]
+                new_mean_mirr = new_mean[orig_b:]
+                if cfg.symmetry_loss_coef > 0.0:
+                    target_mean_mirr = mirror_action(new_mean_orig).detach()
+                    loss_sym = F.mse_loss(new_mean_mirr, target_mean_mirr)
+                    total_ppo = total_ppo + cfg.symmetry_loss_coef * loss_sym
+                else:
+                    with torch.no_grad():
+                        target_mean_mirr = mirror_action(new_mean_orig)
+                        loss_sym = F.mse_loss(new_mean_mirr, target_mean_mirr)
 
-            with torch.no_grad():
-                mirr_err = float((new_mean_mirr - target_mean_mirr).abs().mean().item())
-                gate_prob_accum += gate_weights.detach().mean(dim=0)
+                if all_reduce_mean(0.0 if torch.isfinite(total_ppo) else 1.0, self.dist_ctx) > 0.0:
+                    warnings.warn(
+                        "Non-finite PPO loss detected; skipping optimizer step for this mini-batch.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
 
-            metrics["loss_surrogate"] += float(loss_surr.item())
-            metrics["loss_value"] += float(loss_v.item())
-            metrics["loss_entropy"] += float(ent_orig.item())
-            metrics["loss_symmetry"] += float(loss_sym.item())
-            metrics["kl_mean"] += kl_mean
-            metrics["policy/mirror_action_err"] += mirr_err
-            ppo_updates += 1
+                self.opt_ppo.zero_grad()
+                total_ppo.backward()
+                all_reduce_grads(self.actor, self.dist_ctx)
+                all_reduce_grads(self.critics, self.dist_ctx)
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(self.critics.parameters(), cfg.max_grad_norm)
+                self.opt_ppo.step()
+
+                with torch.no_grad():
+                    mirr_err = float((new_mean_mirr - target_mean_mirr).abs().mean().item())
+                    gate_prob_accum += gate_weights.detach().mean(dim=0)
+
+                metrics["loss_surrogate"] += float(loss_surr.item())
+                metrics["loss_value"] += float(loss_v.item())
+                metrics["loss_entropy"] += float(ent_orig.item())
+                metrics["loss_symmetry"] += float(loss_sym.item())
+                metrics["kl_mean"] += kl_mean
+                metrics["policy/mirror_action_err"] += mirr_err
+                ppo_updates += 1
+
+            if epoch_kl_cnt > 0:
+                self._adjust_learning_rate(epoch_kl_sum / epoch_kl_cnt)
 
         denom_ppo = max(ppo_updates, 1)
         for k in (
@@ -317,15 +334,32 @@ class SsrPPO:
         ):
             metrics[k] /= max(enc_updates, 1)
 
-        # 3. Foothold Imagination Model update (always trained, even before global level > 2)
+        # 3. Foothold Imagination Model update (swing-only targets + C2 mirror augmentation)
         fi_updates = 0
         for batch in storage.mini_batch_generator(cfg.num_mini_batches, num_epochs=1):
-            mu, sigma = self.foothold(
-                batch["privileged"], batch["actions"].clamp(-ACTION_CLIP, ACTION_CLIP)
+            priv_fi = batch["privileged"]
+            act_fi = batch["actions"].clamp(-ACTION_CLIP, ACTION_CLIP)
+            tgt_fi = batch["foothold_targets"]
+            val_fi = batch["foothold_valid"]
+
+            priv_fi_aug = torch.cat([priv_fi, mirror_privileged_state(priv_fi)], dim=0)
+            act_fi_aug = torch.cat([act_fi, mirror_action(act_fi)], dim=0)
+            tgt_fi_aug = torch.cat([tgt_fi, mirror_foothold_targets(tgt_fi)], dim=0)
+            val_fi_aug = torch.cat([val_fi, mirror_foothold_valid(val_fi)], dim=0)
+
+            local_has_valid = bool(val_fi_aug.any().item())
+            global_has_valid = (
+                all_reduce_mean(1.0 if local_has_valid else 0.0, self.dist_ctx) > 0.0
             )
-            loss_fi = gaussian_nll_loss(
-                mu, sigma, batch["foothold_targets"], batch["foothold_valid"]
-            )
+            if not global_has_valid:
+                continue
+
+            mu, sigma = self.foothold(priv_fi_aug, act_fi_aug)
+            if local_has_valid:
+                loss_fi = gaussian_nll_loss(mu, sigma, tgt_fi_aug, val_fi_aug)
+            else:
+                # Zero-grad dummy path keeps DDP all_reduce_grads synchronized when only other ranks have swing frames.
+                loss_fi = 0.0 * (mu.sum() + sigma.sum())
             if all_reduce_mean(0.0 if torch.isfinite(loss_fi) else 1.0, self.dist_ctx) > 0.0:
                 warnings.warn(
                     "Non-finite foothold loss detected; skipping optimizer step.",

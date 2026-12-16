@@ -90,6 +90,8 @@ class SsrCommandManager:
         env_ids: torch.Tensor,
         terrain_type_ids: torch.Tensor,
         omnidirectional_mask: torch.Tensor,
+        *,
+        slope_sign_lock: torch.Tensor | None = None,
     ) -> None:
         if len(env_ids) == 0:
             return
@@ -108,7 +110,11 @@ class SsrCommandManager:
 
         if slope_m.any():
             n = int(slope_m.sum())
-            fwd[slope_m] = torch.empty(n, device=self.device).uniform_(-1.0, 1.0)
+            if slope_sign_lock is not None:
+                sign = torch.where(slope_sign_lock[env_ids][slope_m] < 0.0, -1.0, 1.0)
+                fwd[slope_m] = torch.empty(n, device=self.device).uniform_(0.0, 1.0) * sign
+            else:
+                fwd[slope_m] = torch.empty(n, device=self.device).uniform_(-1.0, 1.0)
             head_deg[slope_m] = torch.empty(n, device=self.device).uniform_(-80.0, 80.0)
         if stairs_disc_m.any():
             n = int(stairs_disc_m.sum())
@@ -152,12 +158,19 @@ class SsrCommandManager:
         root_quat_wxyz: torch.Tensor,
         terrain_type_ids: torch.Tensor,
         omnidirectional_mask: torch.Tensor,
+        *,
+        slope_sign_lock: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.fixed_mode:
             self.timer_s += dt
             due = (self.timer_s >= self.resample_interval_s).nonzero(as_tuple=True)[0]
             if len(due) > 0:
-                self.resample(due, terrain_type_ids, omnidirectional_mask)
+                self.resample(
+                    due,
+                    terrain_type_ids,
+                    omnidirectional_mask,
+                    slope_sign_lock=slope_sign_lock,
+                )
 
         self.omnidirectional_mask.copy_(omnidirectional_mask)
         yaw = _root_yaw(root_quat_wxyz)

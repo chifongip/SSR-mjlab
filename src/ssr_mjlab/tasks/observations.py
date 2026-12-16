@@ -12,8 +12,10 @@ from ssr_mjlab.robots.x2_ultra.config import (
     OBS_SCALE_CMD,
     OBS_SCALE_DOF_POS,
     OBS_SCALE_DOF_VEL,
+    OBS_SCALE_HEIGHT,
     OBS_SCALE_PREV_ACTION,
 )
+from ssr_mjlab.tasks.rewards import TARGET_BASE_HEIGHT
 
 
 _CMD_SCALE_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -122,12 +124,13 @@ def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
     p_f_b = _world_points_in_base_frame(root_pos_w, root_quat_w, foot_pos_w)  # [N, 6]
     c = env.foot_contacts_binary.to(torch.float32)  # [N, 2]
 
-    h_b = env.heightfield.sample_base_heightmap(root_pos_w, root_quat_w).reshape(
-        env.num_envs, -1
-    )  # [N, 180]
-    h_f = env.heightfield.sample_foot_heightmaps(foot_pos_w, foot_quat_w).reshape(
-        env.num_envs, -1
-    )  # [N, 100]
+    h_b = (
+        (env.heightfield.sample_base_heightmap(root_pos_w, root_quat_w) - TARGET_BASE_HEIGHT)
+        * OBS_SCALE_HEIGHT
+    ).reshape(env.num_envs, -1)  # [N, 180]
+    h_f = (
+        env.heightfield.sample_foot_heightmaps(foot_pos_w, foot_quat_w) * OBS_SCALE_HEIGHT
+    ).reshape(env.num_envs, -1)  # [N, 100]
 
     return torch.cat([proprio, v_b, v_f_b, c, p_h_b, p_f_b, h_b, h_f], dim=-1).clamp(
         -OBS_CLIP, OBS_CLIP

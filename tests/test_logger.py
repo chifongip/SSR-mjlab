@@ -188,7 +188,7 @@ class TestSsrLogger(unittest.TestCase):
             self.assertGreater(len(content), 100)
             loaded = yaml.safe_load(content)
             self.assertIsInstance(loaded, dict)
-            self.assertEqual(loaded["foot_contact_force_threshold_n"], 10.0)
+            self.assertEqual(loaded["foot_contact_force_threshold_n"], 1.0)
 
 
 if __name__ == "__main__":

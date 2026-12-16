@@ -41,6 +41,7 @@ class RolloutStorage:
         # Policy outputs
         self.actions = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
         self.old_log_probs = torch.zeros(t, n, device=self.device)
+        self.old_log_probs_mirr = torch.zeros(t, n, device=self.device)
         self.old_means = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
         self.old_stds = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
 
@@ -144,7 +145,7 @@ class RolloutStorage:
         self.step_idx += 1
 
     def compute_future_foothold_targets(self) -> None:
-        """Backward scan computing first valid future contact location p*_{i,t} in base frame."""
+        """Backward scan computing first valid future contact location p*_{i,t} for swing frames."""
         self.foothold_targets.zero_()
         self.foothold_valid.zero_()
 
@@ -156,20 +157,25 @@ class RolloutStorage:
             alive = (~self.dones[t]).unsqueeze(-1)
             has_future = has_future & alive
 
-            c_t = self.foot_contacts[t]  # [N, 2]
+            c_after = self.foot_contacts[t]  # [N, 2] contact after action a_t (at t+1)
             next_contact_w = torch.where(
-                c_t.unsqueeze(-1), self.foot_sole_pos_w[t], next_contact_w
+                c_after.unsqueeze(-1), self.foot_sole_pos_w[t], next_contact_w
             )
-            has_future = has_future | c_t
+            has_future = has_future | c_after
+
+            # Supervise ONLY swing frames at state s_t (privileged[:, 81:83] == c_t) so the
+            # foothold model learns prospective landing distributions instead of stance identity.
+            c_start = self.privileged[t, :, 81:83] > 0.5
+            swing_valid = (~c_start) & has_future
 
             # Express p*_{i,t} in step t's yaw-aligned horizontal base frame
             diff_w = next_contact_w - self.root_pos_w[t].unsqueeze(1)
             q_rep = yaw_quat(self.root_quat_w[t]).unsqueeze(1).expand(-1, 2, -1)
             local_p = quat_apply_inverse(q_rep, diff_w)
             self.foothold_targets[t] = torch.where(
-                has_future.unsqueeze(-1), local_p[:, :, :2], self.foothold_targets[t]
+                swing_valid.unsqueeze(-1), local_p[:, :, :2], self.foothold_targets[t]
             )
-            self.foothold_valid[t] = has_future
+            self.foothold_valid[t] = swing_valid
 
     @staticmethod
     def _gae(
@@ -284,6 +290,7 @@ class RolloutStorage:
             "privileged": self.privileged.reshape(total, -1),
             "actions": self.actions.reshape(total, -1),
             "old_log_probs": self.old_log_probs.reshape(total),
+            "old_log_probs_mirr": self.old_log_probs_mirr.reshape(total),
             "old_means": self.old_means.reshape(total, -1),
             "old_stds": self.old_stds.reshape(total, -1),
             "advantages": self.advantages.reshape(total),

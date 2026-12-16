@@ -72,6 +72,34 @@ class TestTerrainsAndHeights(unittest.TestCase):
                 z_plat = hf.sample_world(torch.tensor([[x0 + 4.0, ymid]], device=device))
                 self.assertAlmostEqual(float(z_plat.item()), 0.40, delta=1e-3)
 
+        # Fig. 10 odd columns: col=5 (rough downhill slope) & col=6 (down-then-up stairs)
+        # Col 5: rough slope at row=19 has tile_is_slope=True, valley near -2*tan(20 deg) with roughness
+        self.assertTrue(bool(gen.tile_is_slope[19, 5]))
+        x0, x1, y0, y1 = gen.tile_bounds[19, 5]
+        ymid = 0.5 * (y0 + y1)
+        xs_crest = np.linspace(x0 + 3.55, x0 + 4.75, 10)
+        ys_crest = np.linspace(y0 + 0.25, y1 - 0.25, 8)
+        gx, gy = np.meshgrid(xs_crest, ys_crest, indexing="ij")
+        q_crest = torch.tensor(
+            np.stack([gx.ravel(), gy.ravel()], axis=-1), device=device, dtype=torch.float32
+        )
+        z_crest = hf.sample_world(q_crest)
+        expected_valley = -2.0 * np.tan(np.deg2rad(20.0))
+        self.assertLess(float((z_crest - expected_valley).abs().max().item()), 0.03)
+        self.assertGreater(float(z_crest.std().item()), 1e-3)
+
+        # Col 6: down-then-up recessed stairs at row=19 -> bottom landing at -6 * 0.20 = -1.20 m
+        x0, x1, y0, y1 = gen.tile_bounds[19, 6]
+        ymid = 0.5 * (y0 + y1)
+        q_pads_s = torch.tensor(
+            [[x0 + 0.5, ymid], [x1 - 0.5, ymid]], device=device, dtype=torch.float32
+        )
+        self.assertTrue(
+            torch.allclose(hf.sample_world(q_pads_s), torch.zeros(2, device=device), atol=1e-4)
+        )
+        z_bot_landing = hf.sample_world(torch.tensor([[x0 + 4.15, ymid]], device=device))
+        self.assertAlmostEqual(float(z_bot_landing.item()), -1.20, delta=1e-3)
+
     def test_base_and_foot_heightmaps_and_support_deficiency(self) -> None:
         cfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=7)
         spec = mujoco.MjSpec()
@@ -294,24 +322,36 @@ class TestTerrainsAndHeights(unittest.TestCase):
         ox, oy = gen.origin_xy
         res = gen.resolution
 
-        # Verify Gap, Stairs, and Discrete cell-center agreement with mj_ray (no 2.5cm widening bias)
-        for col in (1, 2, 3):  # stairs, discrete, gap
-            x0, x1, y0, y1 = gen.tile_bounds[19, col]
-            y_off = 0.5 * (y0 + y1) + 0.11  # avoid exact patch seam at tile midline
-            for x in np.linspace(x0 + 0.1, x1 - 0.1, 40):
-                ix = int(np.floor((x - ox) / res))
-                iy = int(np.floor((y_off - oy) / res))
-                xc = ox + (ix + 0.5) * res
-                yc = oy + (iy + 0.5) * res
-                dist = mujoco.mj_ray(
-                    m, d, np.array([xc, yc, 5.0]), np.array([0.0, 0.0, -1.0]), geomgroup, 1, -1, geomid
-                )
-                self.assertGreater(dist, 0.0)
-                z_mj = 5.0 - dist
-                z_hf = float(gen.height_grid[ix, iy])
-                self.assertAlmostEqual(
-                    z_mj, z_hf, delta=1e-4, msg=f"col={col} x={xc:.4f} z_mj={z_mj} z_hf={z_hf}"
-                )
+        # Verify Stairs (up & down), Discrete, Gap, and Rough Slope cell-center agreement with mj_ray
+        for row in (0, 19):
+            cols = (5,) if row == 0 else (1, 2, 3, 5, 6)
+            for col in cols:
+                x0, x1, y0, y1 = gen.tile_bounds[row, col]
+                y_off = 0.5 * (y0 + y1) + 0.11  # avoid exact patch seam at tile midline
+                for x in np.linspace(x0 + 0.1, x1 - 0.1, 40):
+                    ix = int(np.floor((x - ox) / res))
+                    iy = int(np.floor((y_off - oy) / res))
+                    xc = ox + (ix + 0.5) * res
+                    yc = oy + (iy + 0.5) * res
+                    dist = mujoco.mj_ray(
+                        m,
+                        d,
+                        np.array([xc, yc, 5.0]),
+                        np.array([0.0, 0.0, -1.0]),
+                        geomgroup,
+                        1,
+                        -1,
+                        geomid,
+                    )
+                    self.assertGreater(dist, 0.0)
+                    z_mj = 5.0 - dist
+                    z_hf = float(gen.height_grid[ix, iy])
+                    self.assertAlmostEqual(
+                        z_mj,
+                        z_hf,
+                        delta=1e-4,
+                        msg=f"row={row} col={col} x={xc:.4f} z_mj={z_mj} z_hf={z_hf}",
+                    )
 
     def test_broadphase_suspend_gc_during_capture(self) -> None:
         import gc
