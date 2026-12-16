@@ -355,8 +355,39 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 self.assertGreaterEqual(float(extras["reward_terms"]["action_rate"]), -5000.0)
                 self.assertGreaterEqual(float(extras["reward_terms"]["smoothness"]), -10000.0)
 
-            # 2. Table 6 single_support 0.2 s (10-step) window & max_stance_s anti-stalling guard
+            # 2. mjlab ContactSensor force_history [B, N=2, H=4, 3] single-foot contact parsing
             env.reset()
+            foot_sensor = env.scene["foot_contacts"]
+            fh = foot_sensor.data.force_history
+            self.assertIsNotNone(fh)
+            assert fh is not None
+            self.assertEqual(fh.shape, (4, 2, 4, 3))
+            r_idx = int(env._foot_sensor_order[0].item())
+            l_idx = int(env._foot_sensor_order[1].item())
+
+            # Right foot contact on substep 3 only (left foot 0) -> [True, False]
+            fh.zero_()
+            fh[:, r_idx, 3, 2] = -200.0
+            env._update_foot_contacts()
+            self.assertTrue(
+                torch.equal(
+                    env.foot_contacts_binary,
+                    torch.tensor([True, False], device=device).expand(4, 2),
+                )
+            )
+
+            # Left foot contact on substep 2 only (right foot 0) -> [False, True]
+            fh.zero_()
+            fh[:, l_idx, 2, 2] = -200.0
+            env._update_foot_contacts()
+            self.assertTrue(
+                torch.equal(
+                    env.foot_contacts_binary,
+                    torch.tensor([False, True], device=device).expand(4, 2),
+                )
+            )
+
+            # 3. Exact SSR Table 6 single_support 0.2 s (10-step) window
             env.ssr_commands.set_fixed_command(0.8, 0.0)
             env.ssr_commands.update(
                 0.0,
@@ -366,12 +397,13 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             )
             env.ssr_rewards.reset(torch.arange(4, device=device))
 
-            # Establish double-support stance
+            # Prolonged double-support standing (>1.2 s) earns 0.0 under moving command
             env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
-            _, t0 = env.ssr_rewards.compute_locomotion(env)
+            for _ in range(70):
+                _, t0 = env.ssr_rewards.compute_locomotion(env)
             self.assertEqual(float(t0["single_support"][0].item()), 0.0)
 
-            # Single-step liftoff (1 control step = 20 ms) immediately triggers Table 6's 0.2 s window (+0.2)
+            # Lifting one foot immediately triggers Table 6's 0.2 s window (+0.2) without blocking
             env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
             _, t1 = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t1["single_support"][0].item()), 0.2, places=5)
@@ -384,13 +416,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             _, t_exp = env.ssr_rewards.compute_locomotion(env)
             self.assertEqual(float(t_exp["single_support"][0].item()), 0.0)
 
-            # Prolonged single-foot hovering past max_stance_s (1.2 s = 60 steps) + 0.2 s window expires -> 0.0
-            for _ in range(75):
-                env.foot_contacts_binary[:] = torch.tensor([True, False], device=device)
-                _, t_late = env.ssr_rewards.compute_locomotion(env)
-            self.assertEqual(float(t_late["single_support"][0].item()), 0.0)
-
-            # Zero-command standing still earns full 0.2 single_support regardless of stance duration
+            # Zero-command standing still earns full 0.2 single_support
             env.ssr_commands.set_fixed_command(0.0, 0.0)
             env.ssr_commands.update(
                 0.0,

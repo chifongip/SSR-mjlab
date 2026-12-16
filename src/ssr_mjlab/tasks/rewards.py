@@ -59,13 +59,10 @@ class SsrRewardComputer:
         num_envs: int,
         device: torch.device | str,
         step_dt: float = STEP_DT,
-        *,
-        max_stance_s: float = 1.2,
     ):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.step_dt = step_dt
-        self.max_stance_s = float(max_stance_s)
 
         self.q_lower = torch.tensor(JOINT_POS_LOWER, dtype=torch.float32, device=self.device)
         self.q_upper = torch.tensor(JOINT_POS_UPPER, dtype=torch.float32, device=self.device)
@@ -73,7 +70,6 @@ class SsrRewardComputer:
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
-        self._stance_time = torch.zeros(num_envs, 2, device=self.device)
         window_steps = max(1, round(0.2 / step_dt))  # 10 steps for 0.2 s
         self._single_support_hist = torch.zeros(
             num_envs, window_steps, dtype=torch.bool, device=self.device
@@ -86,7 +82,6 @@ class SsrRewardComputer:
             return
         self.feet_air_time[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
-        self._stance_time[env_ids] = 0.0
         self._single_support_hist[env_ids] = False
 
     def compute_locomotion(self, env) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -133,18 +128,9 @@ class SsrRewardComputer:
         rel_feet_b = quat_apply_inverse(root_quat_w, rel_feet_w)
         d_y = rel_feet_b[:, 1].abs()
 
-        # Table 6 item 15: single-support indicator over 0.2 s (10-step) window
-        # with max_stance_s anti-stalling guard against prolonged single-leg hovering.
+        # Table 6 item 15: 1[||u_t||_2 <= eps or exists t' in [t - 0.2 s, t] s.t. n_con(t') == 1]
         is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
-        is_moving = ~is_zero_cmd
-        active_contact = contacts & is_moving.unsqueeze(-1)
-        self._stance_time = torch.where(
-            active_contact,
-            self._stance_time + self.step_dt,
-            torch.zeros_like(self._stance_time),
-        )
-        stance_ok = (self._stance_time <= self.max_stance_s + 1e-6).all(dim=-1)
-        single_contact = (contacts.sum(dim=-1) == 1) & stance_ok
+        single_contact = contacts.sum(dim=-1) == 1
         self._single_support_hist[:, :-1] = self._single_support_hist[:, 1:].clone()
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)

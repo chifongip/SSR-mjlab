@@ -403,7 +403,8 @@ class SsrTrainer:
         self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
         self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])
         self.ppo.ppo_lr = float(ckpt.get("ppo_lr", self.cfg.learning_rate))
-        self.ppo.opt_ppo.param_groups[0]["lr"] = self.ppo.ppo_lr
+        for param_group in self.ppo.opt_ppo.param_groups:
+            param_group["lr"] = self.ppo.ppo_lr
         if self.ppo.amp is not None and "amp" in ckpt:
             self.ppo.amp.load_state_dict(ckpt["amp"])
             if self.ppo.opt_amp is not None and "opt_amp" in ckpt:

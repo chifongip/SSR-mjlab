@@ -458,8 +458,9 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         metrics = ppo.update(storage)
         # Adaptive KL on original half must NOT crush ppo_lr to min_lr=1e-5
         self.assertGreater(metrics["ppo_lr"], 1e-4)
-        # Critic param group lr must stay fixed at cfg.learning_rate even when actor lr adapts
-        self.assertAlmostEqual(ppo.opt_ppo.param_groups[1]["lr"], cfg.learning_rate, places=7)
+        # Standard rsl_rl: single PPO optimizer param group tracks ppo_lr
+        self.assertEqual(len(ppo.opt_ppo.param_groups), 1)
+        self.assertAlmostEqual(ppo.opt_ppo.param_groups[0]["lr"], metrics["ppo_lr"], places=9)
 
     def test_storage_foothold_gate_and_zero_variance_guard(self) -> None:
         storage = RolloutStorage(num_steps=4, num_envs=4, device="cpu")
@@ -532,6 +533,9 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         torch.manual_seed(123)
         default_cfg = SsrTrainCfg()
         self.assertEqual(default_cfg.symmetry_loss_coef, 0.0)
+        self.assertAlmostEqual(default_cfg.min_lr, 1e-5, places=9)
+        self.assertAlmostEqual(default_cfg.max_lr, 1e-2, places=9)
+        self.assertTrue(default_cfg.use_clipped_value_loss)
 
         cfg = SsrTrainCfg(
             num_envs=8,
@@ -592,13 +596,32 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
         )
 
-        # 2. Pure data augmentation (symmetry_loss_coef=0.0) logs detached symmetry metrics & caps LR jump
+        # 2. Pure data augmentation (symmetry_loss_coef=0.0) logs detached symmetry metrics &
+        #    standard rsl_rl symmetric adaptive KL recovers cleanly after downward steps
         m1 = ppo.update(storage)
-        self.assertLessEqual(m1["ppo_lr"], cfg.learning_rate * 1.5 + 1e-9)
+        self.assertGreaterEqual(m1["ppo_lr"], cfg.min_lr - 1e-12)
         self.assertLessEqual(m1["ppo_lr"], cfg.max_lr + 1e-9)
         self.assertIn("loss_symmetry", m1)
         self.assertIn("policy/mirror_action_err", m1)
         self.assertIn("policy/expert_0_prob", m1)
+
+        # Direct symmetry check of rsl_rl adaptive KL schedule (down then up, 0.0 is no-op)
+        ppo.ppo_lr = 5e-4
+        ppo._adjust_learning_rate(0.0)
+        self.assertAlmostEqual(ppo.ppo_lr, 5e-4, places=10)
+        ppo._adjust_learning_rate(0.05)  # > 2 * desired_kl -> / 1.5
+        self.assertAlmostEqual(ppo.ppo_lr, 5e-4 / 1.5, places=10)
+        ppo._adjust_learning_rate(0.002)  # < 0.5 * desired_kl -> * 1.5 (exact recovery)
+        self.assertAlmostEqual(ppo.ppo_lr, 5e-4, places=10)
+        self.assertAlmostEqual(ppo.opt_ppo.param_groups[0]["lr"], 5e-4, places=10)
+
+        # Standard rsl_rl clipped value loss check
+        v_pred = torch.tensor([2.0, -2.0])
+        v_old = torch.tensor([0.0, 0.0])
+        v_ret = torch.tensor([1.0, -1.0])
+        l_clip = ppo._clipped_value_loss(v_pred, v_old, v_ret, clip_param=0.2)
+        l_mse = torch.nn.functional.mse_loss(v_pred, v_ret)
+        self.assertGreaterEqual(float(l_clip.item()), float(l_mse.item()))
 
         # Optional mirror loss (symmetry_loss_coef > 0) reduces asymmetric actor discrepancy
         ppo.cfg.symmetry_loss_coef = 1.0

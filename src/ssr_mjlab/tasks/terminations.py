@@ -37,7 +37,7 @@ def compute_terminations(
 
     # 3. Illegal contact on non-foot links (contact history over physics substeps)
     illegal_sensor = env.scene["illegal_contacts"]
-    # force shape: [N, P, 3] or with history: force_history [N, H, P, 3]
+    # force shape: [N, P, 3] or with history: force_history [N, P, H, 3]
     forces = illegal_sensor.data.force_history
     if forces is None:
         forces = illegal_sensor.data.force.unsqueeze(1)

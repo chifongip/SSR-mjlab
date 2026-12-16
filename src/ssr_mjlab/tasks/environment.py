@@ -70,7 +70,6 @@ class SsrEnv(ManagerBasedRlEnv):
             self.num_envs,
             device=self.device,
             step_dt=self.step_dt,
-            max_stance_s=self.cfg.single_support_max_stance_s,
         )
         self.proprio_history = RollingFrameHistory(
             self.num_envs, self.cfg.proprio_history_len, 72, device=self.device
@@ -131,7 +130,8 @@ class SsrEnv(ManagerBasedRlEnv):
         # Aggregate peak vertical reaction across physics substeps to filter 1-substep solver dips
         force_hist = foot_sensor.data.force_history
         if force_hist is not None:
-            fz_peak = (-force_hist[:, :, self._foot_sensor_order, 2]).amax(dim=1)
+            # mjlab ContactSensor force_history layout is [B, N, H, 3]
+            fz_peak = (-force_hist[:, self._foot_sensor_order, :, 2]).amax(dim=2)
         else:
             fz_peak = forces[:, :, 2]
         self.foot_contacts_binary.copy_(

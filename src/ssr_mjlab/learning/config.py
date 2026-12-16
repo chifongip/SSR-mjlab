@@ -19,12 +19,13 @@ class SsrTrainCfg:
     num_encoder_epochs: int = 1
     num_mini_batches: int = 4
     learning_rate: float = 5e-4
-    min_lr: float = 5e-5
-    max_lr: float = 1e-3
+    min_lr: float = 1e-5
+    max_lr: float = 1e-2
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_param: float = 0.2
     value_loss_coef: float = 1.0
+    use_clipped_value_loss: bool = True
     entropy_coef: float = 0.005
     symmetry_loss_coef: float = 0.0  # Pure latent data augmentation [8] by default; >0 enables mirror loss
     desired_kl: float = 0.01
