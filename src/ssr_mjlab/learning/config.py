@@ -16,7 +16,7 @@ class SsrTrainCfg:
 
     # PPO & optimization (Table 9: 4 separate Adam optimizers at 5e-4)
     num_learning_epochs: int = 5
-    num_encoder_epochs: int = 2
+    num_encoder_epochs: int = 1
     num_mini_batches: int = 4
     learning_rate: float = 5e-4
     min_lr: float = 1e-5

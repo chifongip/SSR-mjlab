@@ -328,9 +328,13 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         storage.dones[2, 0] = True
         storage.foot_contacts[1, 0, 0] = True
         storage.foot_sole_pos_w[1, 0, 0] = torch.tensor([0.4, -0.1, 0.0])
+        # Left foot lifts off at t=0 (c_start=1, c_after=0) and lands at t=1 at (0.5, 0.1, 0.0)
+        storage.privileged[0, 0, 82] = 1.0
+        storage.foot_contacts[1, 0, 1] = True
+        storage.foot_sole_pos_w[1, 0, 1] = torch.tensor([0.5, 0.1, 0.0])
         storage.foot_contacts[4, 0, 1] = True
         storage.foot_sole_pos_w[4, 0, 1] = torch.tensor([2.0, 0.2, 0.0])
-        # Mark stance frames at state s_t: right foot already in stance at t=1, left foot at t=4
+        # Mark stationary stance frames (c_start=1, c_after=1): right foot at t=1, left foot at t=4
         storage.privileged[1, 0, 81] = 1.0
         storage.privileged[4, 0, 82] = 1.0
 
@@ -343,7 +347,14 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 storage.foothold_targets[0, 0, 0], torch.tensor([0.4, -0.1]), atol=1e-5
             )
         )
-        # Stance frames at s_t must be excluded from foothold supervision (no stance identity copy!)
+        # t=0 left foot liftoff frame (c_start=1, c_after=0) MUST be supervised (aligns with rewards.py)
+        self.assertTrue(bool(storage.foothold_valid[0, 0, 1].item()))
+        self.assertTrue(
+            torch.allclose(
+                storage.foothold_targets[0, 0, 1], torch.tensor([0.5, 0.1]), atol=1e-5
+            )
+        )
+        # Stationary stance frames (c_start=1, c_after=1) must be excluded (no stance identity copy!)
         self.assertFalse(bool(storage.foothold_valid[1, 0, 0].item()))
         self.assertFalse(bool(storage.foothold_valid[4, 0, 1].item()))
         # t=2 had done=True and no contact at t=2 -> left/right foothold_valid must be False (no leak from t=4!)
@@ -694,7 +705,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
 
         # 2. Pure data augmentation (symmetry_loss_coef=0.0) logs detached symmetry metrics &
         #    standard rsl_rl symmetric adaptive KL recovers cleanly after downward steps
-        self.assertEqual(default_cfg.num_encoder_epochs, 2)
+        self.assertEqual(default_cfg.num_encoder_epochs, 1)
         m1 = ppo.update(storage)
         self.assertGreaterEqual(m1["ppo_lr"], cfg.min_lr - 1e-12)
         self.assertLessEqual(m1["ppo_lr"], cfg.max_lr + 1e-9)
@@ -784,7 +795,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             finally:
                 trainer.close()
 
-    def test_ppo_mirror_is_denominator_prevents_asymmetry_ratchet_and_per_epoch_kl(self) -> None:
+    def test_ppo_mirror_is_denominator_prevents_asymmetry_ratchet_and_per_mini_batch_kl(self) -> None:
         from ssr_mjlab.learning.ppo_ssr import SsrPPO
 
         torch.manual_seed(7)
@@ -802,7 +813,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
         ppo = SsrPPO(cfg, ctx)
 
-        # Count adaptive KL adjustments: must happen ONCE per epoch, not per mini-batch
+        # Count adaptive KL adjustments: standard rsl_rl adjusts once per mini-batch
         lr_calls: list[float] = []
         orig_adj = ppo._adjust_learning_rate
 
@@ -858,7 +869,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             )
             lr_calls.clear()
             last_metrics = ppo.update(storage)
-            self.assertEqual(len(lr_calls), cfg.num_learning_epochs)
+            self.assertEqual(len(lr_calls), cfg.num_learning_epochs * cfg.num_mini_batches)
             self.assertLess(abs(last_metrics["loss_surrogate"]), 1.0)
             self.assertLess(last_metrics["policy/mirror_action_err"], 0.15)
 

@@ -162,10 +162,11 @@ class RolloutStorage:
             )
             has_future = has_future | c_after
 
-            # Supervise ONLY swing frames at state s_t (privileged[:, 81:83] == c_t) so the
-            # foothold model learns prospective landing distributions instead of stance identity.
+            # Supervise swing & liftoff frames (exclude stationary stance c_t=1 & c_{t+1}=1)
+            # so every frame where rewards.py evaluates rho_swing (c_{t+1} == 0) is in-distribution
+            # without letting stationary stance identity copy collapse sigma.
             c_start = self.privileged[t, :, 81:83] > 0.5
-            swing_valid = (~c_start) & has_future
+            swing_valid = ((~c_start) | (~c_after)) & has_future
 
             # Express p*_{i,t} in step t's yaw-aligned horizontal base frame
             diff_w = next_contact_w - self.root_pos_w[t].unsqueeze(1)
