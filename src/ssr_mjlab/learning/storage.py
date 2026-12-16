@@ -41,7 +41,6 @@ class RolloutStorage:
         # Policy outputs
         self.actions = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
         self.old_log_probs = torch.zeros(t, n, device=self.device)
-        self.old_log_probs_mirr = torch.zeros(t, n, device=self.device)
         self.old_means = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
         self.old_stds = torch.zeros(t, n, NUM_ACTIONS, device=self.device)
 
@@ -290,7 +289,6 @@ class RolloutStorage:
             "privileged": self.privileged.reshape(total, -1),
             "actions": self.actions.reshape(total, -1),
             "old_log_probs": self.old_log_probs.reshape(total),
-            "old_log_probs_mirr": self.old_log_probs_mirr.reshape(total),
             "old_means": self.old_means.reshape(total, -1),
             "old_stds": self.old_stds.reshape(total, -1),
             "advantages": self.advantages.reshape(total),

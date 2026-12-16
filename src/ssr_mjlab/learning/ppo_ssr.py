@@ -116,20 +116,13 @@ class SsrPPO:
             "loss_enc_kl": 0.0,
             "loss_velocity": 0.0,
             "loss_foothold_nll": 0.0,
+            "grad_norm_actor": 0.0,
+            "grad_norm_critic": 0.0,
             "policy/mirror_action_err": 0.0,
+            "policy/action_mean_abs": 0.0,
         }
         gate_prob_accum = torch.zeros(num_experts, device=self.device)
         ppo_updates = 0
-
-        # Precompute frozen behavior-policy log-probs on mirrored transitions so epoch 0 starts
-        # with exact ratio == 1.0 on both original and mirrored halves (prevents unclipped
-        # negative-advantage ratio spikes while preserving pure latent data augmentation [8]).
-        with torch.no_grad():
-            for t in range(storage.num_steps):
-                obs_m_t = mirror_actor_obs(storage.actor_obs[t])
-                act_m_t = mirror_action(storage.actions[t])
-                logp_m_t, _, _, _, _ = self.actor.evaluate_with_gate(obs_m_t, act_m_t)
-                storage.old_log_probs_mirr[t].copy_(logp_m_t)
 
         # 1. PPO + Multi-Critic with Latent-Space Symmetry Augmentation (Sec. 3.3, standard rsl_rl [8])
         for _epoch in range(cfg.num_learning_epochs):
@@ -142,7 +135,6 @@ class SsrPPO:
                 mean_orig = batch["old_means"]
                 std_orig = batch["old_stds"]
                 logp_orig = batch["old_log_probs"]
-                logp_mirr_old = batch["old_log_probs_mirr"]
 
                 obs_mirr = mirror_actor_obs(obs_orig)
                 priv_mirr = mirror_privileged_state(priv_orig)
@@ -151,7 +143,8 @@ class SsrPPO:
                 obs_aug = torch.cat([obs_orig, obs_mirr], dim=0)
                 priv_aug = torch.cat([priv_orig, priv_mirr], dim=0)
                 act_aug = torch.cat([act_orig, act_mirr], dim=0)
-                old_logp_aug = torch.cat([logp_orig, logp_mirr_old], dim=0)
+                # True sampling density of a^g = M_a(a) is pi_old(a | o) since |det(J_{M_a})| = 1 (rsl_rl [8]).
+                old_logp_aug = logp_orig.repeat(2)
                 adv_aug = batch["advantages"].repeat(2)
                 ret_l_aug = batch["returns_l"].repeat(2)
                 ret_f_aug = batch["returns_f"].repeat(2)
@@ -227,12 +220,17 @@ class SsrPPO:
                 total_ppo.backward()
                 all_reduce_grads(self.actor, self.dist_ctx)
                 all_reduce_grads(self.critics, self.dist_ctx)
-                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
-                torch.nn.utils.clip_grad_norm_(self.critics.parameters(), cfg.max_grad_norm)
+                grad_norm_actor = torch.nn.utils.clip_grad_norm_(
+                    self.actor.parameters(), cfg.max_grad_norm
+                )
+                grad_norm_critic = torch.nn.utils.clip_grad_norm_(
+                    self.critics.parameters(), cfg.max_grad_norm
+                )
                 self.opt_ppo.step()
 
                 with torch.no_grad():
                     mirr_err = float((new_mean_mirr - target_mean_mirr).abs().mean().item())
+                    act_mean_abs = float(new_mean_orig.abs().mean().item())
                     gate_prob_accum += gate_weights.detach().mean(dim=0)
 
                 metrics["loss_surrogate"] += float(loss_surr.item())
@@ -240,7 +238,10 @@ class SsrPPO:
                 metrics["loss_entropy"] += float(ent_orig.item())
                 metrics["loss_symmetry"] += float(loss_sym.item())
                 metrics["kl_mean"] += kl_mean
+                metrics["grad_norm_actor"] += float(grad_norm_actor.item())
+                metrics["grad_norm_critic"] += float(grad_norm_critic.item())
                 metrics["policy/mirror_action_err"] += mirr_err
+                metrics["policy/action_mean_abs"] += act_mean_abs
                 ppo_updates += 1
 
             if epoch_kl_cnt > 0:
@@ -253,7 +254,10 @@ class SsrPPO:
             "loss_entropy",
             "loss_symmetry",
             "kl_mean",
+            "grad_norm_actor",
+            "grad_norm_critic",
             "policy/mirror_action_err",
+            "policy/action_mean_abs",
         ):
             metrics[k] /= denom_ppo
         gate_probs = (gate_prob_accum / denom_ppo).tolist()

@@ -784,15 +784,15 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             finally:
                 trainer.close()
 
-    def test_ppo_old_logp_mirr_prevents_ratio_explosion_and_per_epoch_kl_schedule(self) -> None:
+    def test_ppo_mirror_is_denominator_prevents_asymmetry_ratchet_and_per_epoch_kl(self) -> None:
         from ssr_mjlab.learning.ppo_ssr import SsrPPO
 
-        torch.manual_seed(99)
+        torch.manual_seed(7)
         cfg = SsrTrainCfg(
-            num_envs=8,
-            num_steps_per_iter=4,
-            num_learning_epochs=3,
-            num_encoder_epochs=1,
+            num_envs=32,
+            num_steps_per_iter=8,
+            num_learning_epochs=4,
+            num_encoder_epochs=0,
             num_mini_batches=4,
             learning_rate=5e-4,
             desired_kl=0.01,
@@ -802,61 +802,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
         ppo = SsrPPO(cfg, ctx)
 
-        # Force strongly asymmetric actor output bias (preserving normal out_gain=0.01 Jacobian scale)
-        with torch.no_grad():
-            for exp in ppo.actor.experts:
-                exp[-1].bias.fill_(2.0)
-
-        storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
-        storage.clear(torch.zeros(8, 256))
-        for step in range(4):
-            obs_a = torch.randn(8, 123)
-            with torch.no_grad():
-                act, logp, mean = ppo.actor.act(obs_a)
-                # Inject an outlier tail action whose mirrored action lands right on mean(M_o o),
-                # so logp_mirr >> logp_orig (under naive logp_orig.repeat(2), ratio > 1e6 on adv < 0!)
-                if step == 0:
-                    from ssr_mjlab.models.symmetry import mirror_action, mirror_actor_obs
-
-                    mean_m = ppo.actor.act_inference(mirror_actor_obs(obs_a))
-                    act[0] = mirror_action(mean_m[0])
-                    logp_all, _, _, _, _ = ppo.actor.evaluate_with_gate(obs_a, act)
-                    logp = logp_all
-                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
-                v_l, v_f, v_s = ppo.critics(torch.randn(8, 375))
-            storage.add(
-                proprio=torch.randn(8, 72),
-                next_proprio=torch.randn(8, 72),
-                proprio_history=torch.randn(8, 5, 72),
-                depth=torch.rand(8, 1, 36, 36),
-                privileged=torch.randn(8, 375),
-                actor_obs=obs_a,
-                actions=act,
-                old_log_probs=logp,
-                old_means=mean,
-                old_stds=std,
-                values_l=v_l,
-                values_f=v_f,
-                values_s=v_s,
-                rewards_l=torch.full((8,), -1.0) if step == 0 else torch.randn(8),
-                rewards_f=torch.zeros(8),
-                rewards_s=torch.zeros(8),
-                dones=torch.zeros(8, dtype=torch.bool),
-                time_outs=torch.zeros(8, dtype=torch.bool),
-                root_pos_w=torch.zeros(8, 3),
-                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
-                foot_sole_pos_w=torch.zeros(8, 2, 3),
-                foot_contacts=torch.ones(8, 2, dtype=torch.bool),
-                amp_obs=torch.zeros(8, 315),
-                terrain_types=torch.zeros(8, dtype=torch.long),
-            )
-        storage.compute_future_foothold_targets()
-        storage.compute_returns_and_advantages(
-            torch.zeros(8), torch.zeros(8), torch.zeros(8),
-            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
-        )
-
-        # Count adaptive KL adjustments: must happen ONCE per epoch (3), not per mini-batch (12)
+        # Count adaptive KL adjustments: must happen ONCE per epoch, not per mini-batch
         lr_calls: list[float] = []
         orig_adj = ppo._adjust_learning_rate
 
@@ -865,12 +811,61 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             orig_adj(kl_val)
 
         ppo._adjust_learning_rate = _counting_adj  # type: ignore[method-assign]
-        metrics = ppo.update(storage)
-        self.assertEqual(len(lr_calls), cfg.num_learning_epochs)
-        # With old_log_probs_mirr, epoch 0 starts at ratio==1.0 on both halves even for outlier tail actions
-        self.assertLess(abs(metrics["loss_surrogate"]), 1.0)
-        self.assertLess(metrics["kl_mean"], 0.1)
-        self.assertTrue(torch.isfinite(torch.tensor(metrics["loss_surrogate"])))
+
+        # Run 10 consecutive rollout+update iterations: exact IS denominator logp_orig.repeat(2)
+        # must keep mirror_action_err bounded and self-stabilizing without an asymmetry ratchet.
+        last_metrics: dict[str, float] = {}
+        for _ in range(10):
+            storage = RolloutStorage(num_steps=8, num_envs=32, device="cpu")
+            storage.clear(torch.zeros(32, 256))
+            for _ in range(8):
+                obs_a = torch.randn(32, 123)
+                with torch.no_grad():
+                    act, logp, mean = ppo.actor.act(obs_a)
+                    std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                    v_l, v_f, v_s = ppo.critics(torch.randn(32, 375))
+                rew = -(act[:, :6] ** 2).sum(-1) - (act[:, 6:12] ** 2).sum(-1)
+                storage.add(
+                    proprio=torch.randn(32, 72),
+                    next_proprio=torch.randn(32, 72),
+                    proprio_history=torch.randn(32, 5, 72),
+                    depth=torch.rand(32, 1, 36, 36),
+                    privileged=torch.randn(32, 375),
+                    actor_obs=obs_a,
+                    actions=act,
+                    old_log_probs=logp,
+                    old_means=mean,
+                    old_stds=std,
+                    values_l=v_l,
+                    values_f=v_f,
+                    values_s=v_s,
+                    rewards_l=rew * 0.02,
+                    rewards_f=torch.zeros(32),
+                    rewards_s=torch.zeros(32),
+                    dones=torch.zeros(32, dtype=torch.bool),
+                    time_outs=torch.zeros(32, dtype=torch.bool),
+                    root_pos_w=torch.zeros(32, 3),
+                    root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(32, 4),
+                    foot_sole_pos_w=torch.zeros(32, 2, 3),
+                    foot_contacts=torch.ones(32, 2, dtype=torch.bool),
+                    amp_obs=torch.zeros(32, 315),
+                    terrain_types=torch.zeros(32, dtype=torch.long),
+                )
+            storage.compute_future_foothold_targets()
+            storage.compute_returns_and_advantages(
+                torch.zeros(32), torch.zeros(32), torch.zeros(32),
+                gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+            )
+            lr_calls.clear()
+            last_metrics = ppo.update(storage)
+            self.assertEqual(len(lr_calls), cfg.num_learning_epochs)
+            self.assertLess(abs(last_metrics["loss_surrogate"]), 1.0)
+            self.assertLess(last_metrics["policy/mirror_action_err"], 0.15)
+
+        for key in ("grad_norm_actor", "grad_norm_critic", "policy/action_mean_abs"):
+            self.assertIn(key, last_metrics)
+            self.assertTrue(torch.isfinite(torch.tensor(last_metrics[key])))
+            self.assertGreaterEqual(last_metrics[key], 0.0)
 
     def test_ddp_2rank_foothold_zero_valid_swing_no_deadlock(self) -> None:
         port = _find_free_port()
