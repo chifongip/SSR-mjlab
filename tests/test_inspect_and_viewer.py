@@ -61,7 +61,7 @@ class TestInspectAndViewer(unittest.TestCase):
             self.skipTest("CUDA required for SsrEnv inspection test")
 
         device = "cuda:0"
-        tcfg = SsrTerrainCfg(num_levels=4, cols_per_type=1, seed=7)
+        tcfg = SsrTerrainCfg(num_levels=4, seed=7)
         env_cfg = make_ssr_env_cfg(
             num_envs=1,
             terrain_cfg=tcfg,
@@ -73,10 +73,25 @@ class TestInspectAndViewer(unittest.TestCase):
         )
         env = SsrEnv(env_cfg, device=device)
         try:
+            # Verify canonical 7-column names and backward-compatible slope/stairs aliases
             col_idx, lvl_idx = pin_env_to_tile(env, "stairs", 2, speed=1.0, jitter=0.0)
-            self.assertEqual(col_idx, 1)
+            self.assertEqual(col_idx, 2)  # stairs -> stairs_up (col 2)
             self.assertEqual(lvl_idx, 2)
             self.assertEqual(int(env.ssr_curriculum.terrain_levels[0].item()), 2)
+
+            col_down, lvl_down = pin_env_to_tile(env, "stairs_down", 2, speed=1.0, jitter=0.0)
+            self.assertEqual(col_down, 3)
+            self.assertEqual(lvl_down, 2)
+            col_rough, _ = pin_env_to_tile(env, "slope_rough", 2, speed=1.0, jitter=0.0)
+            self.assertEqual(col_rough, 1)
+            col_smooth, _ = pin_env_to_tile(env, "slope", 2, speed=1.0, jitter=0.0)
+            self.assertEqual(col_smooth, 0)
+            with self.assertRaises(ValueError):
+                pin_env_to_tile(env, "nonexistent_terrain", 2)
+
+            # Pin back to stairs_up for remaining snapshot assertions
+            col_idx, lvl_idx = pin_env_to_tile(env, "stairs_up", 2, speed=1.0, jitter=0.0)
+            self.assertEqual(col_idx, 2)
 
             # Verify curriculum stays pinned across reset
             env.reset()
@@ -224,7 +239,7 @@ class TestInspectAndViewer(unittest.TestCase):
                     "--viewer",
                     "none",
                     "--terrain",
-                    "platform",
+                    "slope_rough",
                     "--level",
                     "2",
                     "--num-levels",
@@ -241,6 +256,7 @@ class TestInspectAndViewer(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res_scene.returncode, 0, msg=res_scene.stderr)
+            self.assertIn("terrain=slope_rough (col=1)", res_scene.stdout)
             self.assertTrue(depth_png.exists())
             self.assertTrue(atlas_png.exists())
             self.assertGreater(depth_png.stat().st_size, 1000)
@@ -254,9 +270,11 @@ class TestInspectAndViewer(unittest.TestCase):
                     "--viewer",
                     "none",
                     "--terrain",
-                    "stairs",
+                    "stairs_down",
                     "--level",
                     "2",
+                    "--num-levels",
+                    "4",
                     "--steps",
                     "5",
                     "--depth-png",
@@ -269,6 +287,7 @@ class TestInspectAndViewer(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res_play.returncode, 0, msg=res_play.stderr)
+            self.assertIn("terrain=stairs_down (col=3)", res_play.stdout)
             self.assertTrue(play_depth_png.exists())
 
 

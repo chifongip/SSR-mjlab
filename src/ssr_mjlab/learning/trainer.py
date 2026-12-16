@@ -21,7 +21,11 @@ from ssr_mjlab.learning.ppo_ssr import SsrPPO
 from ssr_mjlab.learning.storage import RolloutStorage
 from ssr_mjlab.models.amp import MotionClipDataset
 from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP
-from ssr_mjlab.terrains.config import TERRAIN_TYPES
+from ssr_mjlab.terrains.config import (
+    TERRAIN_COLUMN_TO_ID,
+    TERRAIN_SUBTYPE_COLUMNS,
+    TERRAIN_TYPES,
+)
 
 
 class SsrTrainer:
@@ -284,7 +288,9 @@ class SsrTrainer:
         dist.all_reduce(local_max, op=dist.ReduceOp.MAX)
 
         n_t = len(TERRAIN_TYPES)
-        vec = torch.zeros(2 + 2 * n_t, dtype=torch.float64, device=self.device)
+        n_s = len(TERRAIN_SUBTYPE_COLUMNS)
+        base_s = 2 + 2 * n_t
+        vec = torch.zeros(base_s + 2 * n_s, dtype=torch.float64, device=self.device)
         vec[0] = ((cur.terrain_levels >= max_level_idx) | cur.cleared_max_level).sum().to(torch.float64)
         vec[1] = float(cur.num_envs)
         for tid in range(n_t):
@@ -292,6 +298,14 @@ class SsrTrainer:
             if mask.any():
                 vec[2 + tid] = levels[mask].sum().to(torch.float64)
                 vec[2 + n_t + tid] = float(mask.sum().item())
+        terrain_cols = getattr(cur, "terrain_cols", None)
+        if terrain_cols is not None:
+            for sid, cname in enumerate(TERRAIN_SUBTYPE_COLUMNS):
+                cid = TERRAIN_COLUMN_TO_ID[cname]
+                mask = terrain_cols == cid
+                if mask.any():
+                    vec[base_s + sid] = levels[mask].sum().to(torch.float64)
+                    vec[base_s + n_s + sid] = float(mask.sum().item())
         dist.all_reduce(vec, op=dist.ReduceOp.SUM)
 
         total_envs = max(float(vec[1].item()), 1.0)
@@ -305,6 +319,10 @@ class SsrTrainer:
             cnt = float(vec[2 + n_t + tid].item())
             if cnt > 0.0:
                 stats[f"terrain_levels/{name}"] = float(vec[2 + tid].item()) / cnt
+        for sid, cname in enumerate(TERRAIN_SUBTYPE_COLUMNS):
+            cnt = float(vec[base_s + n_s + sid].item())
+            if cnt > 0.0:
+                stats[f"terrain_levels/{cname}"] = float(vec[base_s + sid].item()) / cnt
         return stats
 
     def _restore_curriculum_tensor(

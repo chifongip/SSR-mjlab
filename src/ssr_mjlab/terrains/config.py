@@ -1,14 +1,61 @@
-"""Configuration for SSR's 5 terrain types x 20 difficulty levels (Table 3, Fig. 10)."""
+"""Configuration for SSR's 5 terrain families across 7 Fig. 10 columns x 20 levels."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-# Exact SSR Appendix A.1 Table 3 terrain specifications
+import torch
+
+# Exact SSR Appendix A.1 Table 3 semantic terrain families (5 types)
 TERRAIN_TYPES: tuple[str, ...] = ("slope", "stairs", "discrete", "gap", "platform")
 TERRAIN_TYPE_TO_ID: dict[str, int] = {
     name: idx for idx, name in enumerate(TERRAIN_TYPES)
 }
+
+# Exact 7 physical atlas columns (slope & stairs alternate raised '+' then recessed '-')
+TERRAIN_COLUMNS: tuple[str, ...] = (
+    "slope_smooth",
+    "slope_rough",
+    "stairs_up",
+    "stairs_down",
+    "discrete",
+    "gap",
+    "platform",
+)
+TERRAIN_COLUMN_TO_ID: dict[str, int] = {
+    name: idx for idx, name in enumerate(TERRAIN_COLUMNS)
+}
+TERRAIN_COLUMN_TO_TYPE: dict[str, str] = {
+    "slope_smooth": "slope",
+    "slope_rough": "slope",
+    "stairs_up": "stairs",
+    "stairs_down": "stairs",
+    "discrete": "discrete",
+    "gap": "gap",
+    "platform": "platform",
+}
+TERRAIN_COLUMN_LABELS: dict[str, str] = {
+    "slope_smooth": "slope (smooth)",
+    "slope_rough": "slope (rough)",
+    "stairs_up": "stairs (up)",
+    "stairs_down": "stairs (down)",
+    "discrete": "discrete",
+    "gap": "gap",
+    "platform": "platform",
+}
+TERRAIN_SUBTYPE_COLUMNS: tuple[str, ...] = (
+    "slope_smooth",
+    "slope_rough",
+    "stairs_up",
+    "stairs_down",
+)
+TERRAIN_NAME_ALIASES: dict[str, str] = {
+    "slope": "slope_smooth",
+    "stairs": "stairs_up",
+}
+# Equal 20% share per semantic terrain family (10% + 10% across slope & stairs variants)
+DEFAULT_TERRAIN_PROPORTIONS: tuple[float, ...] = (0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.2)
 
 TILE_LENGTH: float = 8.0  # meters along world +X
 TILE_WIDTH: float = 4.0  # meters along world Y
@@ -33,14 +80,47 @@ FOOT_PATCH_Y_MAX: float = 0.050
 FOOT_PATCH_SHAPE: tuple[int, int] = (10, 5)  # 50 per foot, 100 total
 
 
+def resolve_terrain_column(name: str) -> int:
+    """Resolve a 7-column terrain name (or 'slope'/'stairs' alias) to its column index."""
+    canonical = TERRAIN_NAME_ALIASES.get(name, name)
+    if canonical not in TERRAIN_COLUMN_TO_ID:
+        valid = (*TERRAIN_COLUMNS, *TERRAIN_NAME_ALIASES.keys())
+        raise ValueError(f"Unknown terrain '{name}', expected one of {valid}")
+    return TERRAIN_COLUMN_TO_ID[canonical]
+
+
+def assign_terrain_columns(
+    num_envs: int,
+    proportions: Sequence[float] = DEFAULT_TERRAIN_PROPORTIONS,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Deterministically assign `num_envs` across the 7 terrain columns matching `proportions`."""
+    weights = torch.tensor(proportions, dtype=torch.float64)
+    if (
+        weights.ndim != 1
+        or len(weights) != len(TERRAIN_COLUMNS)
+        or bool((weights < 0.0).any())
+        or float(weights.sum()) <= 0.0
+    ):
+        raise ValueError(
+            f"Expected {len(TERRAIN_COLUMNS)} non-negative proportions with positive sum, "
+            f"got {proportions}"
+        )
+    cdf = torch.cumsum(weights, dim=0)
+    cdf = cdf / cdf[-1]
+    u = (torch.arange(num_envs, dtype=torch.float64) + 0.5) / max(1, num_envs)
+    cols = torch.searchsorted(cdf, u, right=False).clamp(max=len(TERRAIN_COLUMNS) - 1)
+    return cols.to(device=device, dtype=torch.long)
+
+
 @dataclass
 class SsrTerrainCfg:
-    """Parameters governing the procedural 5-terrain curriculum atlas."""
+    """Parameters governing the procedural 7-column x 20-level SSR curriculum atlas."""
 
     tile_length: float = TILE_LENGTH
     tile_width: float = TILE_WIDTH
     num_levels: int = NUM_LEVELS
-    cols_per_type: int = 2  # 5 * cols_per_type total columns
+    terrain_proportions: tuple[float, ...] = DEFAULT_TERRAIN_PROPORTIONS
     border_width: float = 2.0
     height_resolution: float = HEIGHT_RESOLUTION
     start_pad_length: float = 1.5
@@ -59,10 +139,19 @@ class SsrTerrainCfg:
     gap_depth_range: tuple[float, float] = (0.30, 0.60)
     platform_height_range: tuple[float, float] = (0.05, 0.40)
 
+    def __post_init__(self) -> None:
+        props = tuple(float(p) for p in self.terrain_proportions)
+        if len(props) != len(TERRAIN_COLUMNS) or any(p < 0.0 for p in props) or sum(props) <= 0.0:
+            raise ValueError(
+                f"terrain_proportions must have {len(TERRAIN_COLUMNS)} non-negative entries "
+                f"with positive sum, got {self.terrain_proportions}"
+            )
+        self.terrain_proportions = props
+
     @property
     def num_rows(self) -> int:
         return self.num_levels
 
     @property
     def num_cols(self) -> int:
-        return len(TERRAIN_TYPES) * self.cols_per_type
+        return len(TERRAIN_COLUMNS)

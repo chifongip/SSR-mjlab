@@ -12,7 +12,7 @@ from ssr_mjlab.learning.metrics import EvalMetricsAccumulator
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
-from ssr_mjlab.terrains import SsrTerrainCfg
+from ssr_mjlab.terrains import SsrTerrainCfg, assign_terrain_columns
 
 
 def evaluate_policy(
@@ -22,13 +22,11 @@ def evaluate_policy(
     steps: int = 1000,
     forward_speed: float = 1.0,
     num_levels: int = 20,
-    cols_per_type: int = 1,
     enable_depth: bool = True,
     device: str = "cuda:0" if torch.cuda.is_available() else "cpu",
 ) -> dict[str, object]:
     tcfg = SsrTerrainCfg(
         num_levels=num_levels,
-        cols_per_type=cols_per_type,
         border_width=15.0,
         seed=101,
     )
@@ -54,13 +52,21 @@ def evaluate_policy(
             estimator.load_state_dict(ckpt["estimator"])
             actor.load_state_dict(ckpt["actor"])
 
-        # Uniformly distribute envs across all difficulty levels and terrain columns
+        # Distribute envs across the 7 columns by terrain_proportions and spread levels evenly per column
         env.ssr_curriculum.curriculum_enabled = False
-        num_cols = max(1, tcfg.num_cols)
-        env.ssr_curriculum.terrain_cols = torch.arange(num_envs, device=device) % num_cols
-        env.ssr_curriculum.terrain_levels = (
-            torch.arange(num_envs, device=device) // num_cols
-        ) % num_levels
+        cols = assign_terrain_columns(num_envs, tcfg.terrain_proportions, device=device)
+        levels = torch.zeros(num_envs, dtype=torch.long, device=device)
+        for col in range(tcfg.num_cols):
+            mask = cols == col
+            cnt = int(mask.sum().item())
+            if cnt == 0:
+                continue
+            if cnt < num_levels:
+                levels[mask] = (torch.arange(cnt, device=device) * num_levels) // cnt
+            else:
+                levels[mask] = torch.arange(cnt, device=device) % num_levels
+        env.ssr_curriculum.terrain_cols = cols
+        env.ssr_curriculum.terrain_levels = levels
         env.ssr_curriculum._refresh_tile_cache()
 
         # Protocol (Sec. 4.1): fixed forward command locked BEFORE reset so initial obs/history match

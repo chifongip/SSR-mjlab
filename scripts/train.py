@@ -63,7 +63,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-dr", action="store_true", help="Disable Table 10 domain randomization.")
     parser.add_argument("--no-broadphase", action="store_true", help="Disable TerrainBroadphase NXN optimization.")
     parser.add_argument("--num-levels", type=int, default=20)
-    parser.add_argument("--cols-per-type", type=int, default=2)
     return parser.parse_args()
 
 
@@ -81,7 +80,6 @@ def main() -> None:
 
         terrain_cfg = SsrTerrainCfg(
             num_levels=args.num_levels,
-            cols_per_type=args.cols_per_type,
             seed=args.seed,
         )
         env_cfg = make_ssr_env_cfg(

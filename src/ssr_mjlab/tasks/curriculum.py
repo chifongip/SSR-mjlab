@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
-from ssr_mjlab.terrains.config import TERRAIN_TYPES
+from ssr_mjlab.terrains.config import (
+    DEFAULT_TERRAIN_PROPORTIONS,
+    TERRAIN_COLUMN_TO_ID,
+    TERRAIN_SUBTYPE_COLUMNS,
+    TERRAIN_TYPES,
+    assign_terrain_columns,
+)
 from ssr_mjlab.terrains.heights import TerrainHeightField
 
 
@@ -18,14 +26,17 @@ class SsrCurriculum:
         device: torch.device | str,
         *,
         initial_max_level: int = 4,
+        terrain_proportions: Sequence[float] = DEFAULT_TERRAIN_PROPORTIONS,
     ):
         self.num_envs = num_envs
         self.hf = heightfield
         self.device = torch.device(device)
         self.num_rows, self.num_cols, _ = heightfield.tile_origins.shape
 
-        # Assign columns uniformly across all 5 terrain types
-        self.terrain_cols = torch.arange(num_envs, device=self.device, dtype=torch.long) % self.num_cols
+        # Assign envs across the 7 terrain columns matching `terrain_proportions`
+        self.terrain_cols = assign_terrain_columns(
+            num_envs, terrain_proportions, device=self.device
+        )
         init_hi = min(initial_max_level, self.num_rows)
         self.terrain_levels = torch.randint(
             0, init_hi, (num_envs,), device=self.device, dtype=torch.long
@@ -92,6 +103,11 @@ class SsrCurriculum:
             mask = self.terrain_types == tid
             if mask.any():
                 stats[f"terrain_levels/{name}"] = float(levels[mask].mean().item())
+        for cname in TERRAIN_SUBTYPE_COLUMNS:
+            cid = TERRAIN_COLUMN_TO_ID[cname]
+            mask = self.terrain_cols == cid
+            if mask.any():
+                stats[f"terrain_levels/{cname}"] = float(levels[mask].mean().item())
         return stats
 
     def update_foothold_gate(self, global_mean_level: float) -> bool:

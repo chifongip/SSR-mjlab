@@ -64,6 +64,7 @@ class SsrEnv(ManagerBasedRlEnv):
             self.heightfield,
             device=self.device,
             initial_max_level=self.cfg.initial_max_terrain_level,
+            terrain_proportions=self.cfg.terrain_cfg.terrain_proportions,
         )
         self.ssr_commands = SsrCommandManager(self.num_envs, device=self.device)
         self.ssr_rewards = SsrRewardComputer(

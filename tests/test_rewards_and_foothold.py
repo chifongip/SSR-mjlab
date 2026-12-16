@@ -8,13 +8,18 @@ import torch
 
 from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
-from ssr_mjlab.terrains.config import SsrTerrainCfg, TERRAIN_TYPE_TO_ID
+from ssr_mjlab.terrains.config import (
+    TERRAIN_COLUMN_TO_ID,
+    TERRAIN_SUBTYPE_COLUMNS,
+    TERRAIN_TYPE_TO_ID,
+    SsrTerrainCfg,
+)
 
 
 class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
     def test_env_obs_20_rewards_foothold_and_terminations(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=11)
+        tcfg = SsrTerrainCfg(num_levels=4, seed=11)
         cfg = make_ssr_env_cfg(
             num_envs=8,
             terrain_cfg=tcfg,
@@ -168,7 +173,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         from ssr_mjlab.tasks import pin_env_to_tile
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=20, seed=42)
+        tcfg = SsrTerrainCfg(num_levels=20, seed=42)
         cfg = make_ssr_env_cfg(
             num_envs=2,
             terrain_cfg=tcfg,
@@ -198,7 +203,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
 
             # 2. Backward (-X) displacement on Stairs must NOT promote; Stage-2 cleared envs must not demote
             env.ssr_curriculum.curriculum_enabled = True
-            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["stairs"]
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_COLUMN_TO_ID["stairs_up"]
             env.ssr_curriculum.terrain_levels[:] = 5
             env.ssr_curriculum.cleared_max_level[0] = False
             env.ssr_curriculum.cleared_max_level[1] = True
@@ -234,7 +239,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
 
     def test_env01_cvel_dirty_with_reset_and_env02_pre_reset_torques_and_env03_zero_cmd(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=5)
+        tcfg = SsrTerrainCfg(num_levels=2, seed=5)
         cfg = make_ssr_env_cfg(
             num_envs=4, terrain_cfg=tcfg, enable_depth=False, enable_dr=False, spatial_broadphase=False, seed=0
         )
@@ -255,7 +260,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
 
             # ENV-03: zero-command episode (integrated == 0.0) must NOT demote
             env.ssr_curriculum.curriculum_enabled = True
-            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["stairs"]
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_COLUMN_TO_ID["stairs_up"]
             env.ssr_curriculum.terrain_levels[:] = 1
             env.ssr_curriculum.cleared_max_level[:] = False
             env.ssr_curriculum._refresh_tile_cache()
@@ -282,7 +287,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         )
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=7)
+        tcfg = SsrTerrainCfg(num_levels=2, seed=7)
         cfg = make_ssr_env_cfg(
             num_envs=4,
             terrain_cfg=tcfg,
@@ -324,7 +329,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP, OBS_CLIP
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=2, seed=9)
+        tcfg = SsrTerrainCfg(num_levels=2, seed=9)
         cfg = make_ssr_env_cfg(
             num_envs=4,
             terrain_cfg=tcfg,
@@ -436,7 +441,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         from ssr_mjlab.tasks import pin_env_to_tile
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=13)
+        tcfg = SsrTerrainCfg(num_levels=4, seed=13)
 
         # 1. Slope backward spawn on right end pad + Appendix A.2 exact world-X velocity projection
         cfg_default = make_ssr_env_cfg(
@@ -525,7 +530,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         from ssr_mjlab.tasks.rewards import SIGMA_H, TARGET_BASE_HEIGHT
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        tcfg = SsrTerrainCfg(cols_per_type=2, num_levels=6, seed=17)
+        tcfg = SsrTerrainCfg(num_levels=6, seed=17)
         cfg = make_ssr_env_cfg(
             num_envs=4,
             terrain_cfg=tcfg,
@@ -620,7 +625,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             env.ssr_commands.clear_fixed_command()
             env.ssr_commands.zero_cmd_prob = 0.0
             env.ssr_curriculum.curriculum_enabled = True
-            env.ssr_curriculum.terrain_cols[:] = TERRAIN_TYPE_TO_ID["slope"]
+            env.ssr_curriculum.terrain_cols[:] = TERRAIN_COLUMN_TO_ID["slope_smooth"]
             env.ssr_curriculum.terrain_levels[:] = 2
             env.ssr_curriculum.cleared_max_level[:] = False
             env.ssr_curriculum._refresh_tile_cache()
@@ -678,6 +683,24 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertTrue(torch.allclose(priv[:, 95:275], expected_hb, atol=1e-4))
             self.assertTrue(torch.allclose(priv[:, 275:375], expected_hf, atol=1e-4))
             self.assertTrue(torch.allclose(mirror_privileged_state(mirror_privileged_state(priv)), priv, atol=1e-5))
+
+            # 6. Curriculum stats report both 5 semantic families and 4 slope/stairs sub-columns
+            env.ssr_curriculum.terrain_cols[:] = torch.tensor(
+                [
+                    TERRAIN_COLUMN_TO_ID["slope_smooth"],
+                    TERRAIN_COLUMN_TO_ID["slope_rough"],
+                    TERRAIN_COLUMN_TO_ID["stairs_up"],
+                    TERRAIN_COLUMN_TO_ID["stairs_down"],
+                ],
+                device=device,
+            )
+            env.ssr_curriculum.terrain_levels[:] = torch.tensor([1, 3, 2, 4], device=device)
+            env.ssr_curriculum._refresh_tile_cache()
+            cstats = env.ssr_curriculum.get_curriculum_stats()
+            self.assertAlmostEqual(cstats["terrain_levels/slope"], 2.0, places=5)
+            self.assertAlmostEqual(cstats["terrain_levels/stairs"], 3.0, places=5)
+            for cname, expected_lvl in zip(TERRAIN_SUBTYPE_COLUMNS, (1.0, 3.0, 2.0, 4.0), strict=True):
+                self.assertAlmostEqual(cstats[f"terrain_levels/{cname}"], expected_lvl, places=5)
         finally:
             env.close()
 

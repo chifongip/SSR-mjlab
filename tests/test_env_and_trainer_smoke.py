@@ -177,7 +177,8 @@ def _ddp_storage_and_ckpt_worker(
                     [rank == 1, False, rank == 0, True], dtype=torch.bool
                 ),
                 "foothold_active": True,
-                "terrain_types": torch.zeros(4, dtype=torch.long),
+                "terrain_cols": torch.tensor([0, 1, 2, 3], dtype=torch.long),
+                "terrain_types": torch.tensor([0, 0, 1, 1], dtype=torch.long),
                 "num_rows": 20,
                 "num_envs": 4,
                 "_refresh_tile_cache": lambda self: None,
@@ -193,6 +194,7 @@ def _ddp_storage_and_ckpt_worker(
             num_envs=4, num_steps_per_iter=2, use_amp=False, log_dir=str(Path(ckpt_path_str).parent)
         )
         trainer = SsrTrainer(mock_env, tcfg, ctx)
+        ddp_cstats = trainer._gather_global_curriculum_stats(global_mean_level=3.5)
         trainer.iteration = 3
         trainer.logger.tot_timesteps = 42
         trainer.logger.tot_time = 3.5
@@ -216,6 +218,7 @@ def _ddp_storage_and_ckpt_worker(
                 cur.cleared_max_level.tolist(),
                 trainer.logger.tot_timesteps,
                 trainer.logger.tot_time,
+                ddp_cstats,
             )
         )
     finally:
@@ -360,7 +363,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=3)
+            tcfg = SsrTerrainCfg(num_levels=4, seed=3)
 
             # 1) Default use_amp=False training + foothold gate activation + checkpoint resume
             env_cfg = make_ssr_env_cfg(
@@ -599,7 +602,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             q = manager.Queue()
             mp.spawn(_ddp_storage_and_ckpt_worker, args=(2, port, ckpt_path, q), nprocs=2, join=True)
             res = sorted([q.get(timeout=30), q.get(timeout=30)], key=lambda x: x[0])
-            (_, adv0, lvl0, clr0, ts0, tt0), (_, adv1, lvl1, clr1, ts1, tt1) = res
+            (_, adv0, lvl0, clr0, ts0, tt0, cs0), (_, adv1, lvl1, clr1, ts1, tt1, cs1) = res
             self.assertLess(adv0, -0.5)
             self.assertGreater(adv1, 0.5)
             self.assertEqual(lvl0, [0, 1, 2, 3])
@@ -610,6 +613,13 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             self.assertEqual(ts1, 42)
             self.assertAlmostEqual(tt0, 3.5, delta=1e-6)
             self.assertAlmostEqual(tt1, 3.5, delta=1e-6)
+            for cs in (cs0, cs1):
+                self.assertAlmostEqual(cs["terrain_levels/slope_smooth"], 2.0, delta=1e-6)
+                self.assertAlmostEqual(cs["terrain_levels/slope_rough"], 3.0, delta=1e-6)
+                self.assertAlmostEqual(cs["terrain_levels/stairs_up"], 4.0, delta=1e-6)
+                self.assertAlmostEqual(cs["terrain_levels/stairs_down"], 5.0, delta=1e-6)
+                self.assertAlmostEqual(cs["terrain_levels/slope"], 2.5, delta=1e-6)
+                self.assertAlmostEqual(cs["terrain_levels/stairs"], 4.5, delta=1e-6)
 
 
     def test_ppo_pure_data_aug_lr_guard_and_deterministic_actor_obs(self) -> None:

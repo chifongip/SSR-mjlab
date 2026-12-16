@@ -42,7 +42,7 @@ class TestWarpDepthCamera(unittest.TestCase):
         def _spec_fn(spec: mujoco.MjSpec) -> None:
             if with_ssr_terrain:
                 holder["gen"] = generate_ssr_terrain(
-                    spec, SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=5)
+                    spec, SsrTerrainCfg(num_levels=4, seed=5)
                 )
             else:
                 plane = spec.geom("terrain")

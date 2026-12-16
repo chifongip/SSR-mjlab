@@ -19,8 +19,10 @@ from ssr_mjlab.tasks.rewards import TARGET_BASE_HEIGHT
 from ssr_mjlab.terrains.config import (
     BASE_SCAN_SHAPE,
     FOOT_PATCH_SHAPE,
+    TERRAIN_COLUMN_LABELS,
+    TERRAIN_COLUMNS,
     TERRAIN_GEOM_GROUP,
-    TERRAIN_TYPES,
+    resolve_terrain_column,
 )
 
 if TYPE_CHECKING:
@@ -187,9 +189,7 @@ def pin_env_to_tile(
     jitter: float = 0.0,
 ) -> tuple[int, int]:
     """Pin all environments in `env` onto a specific `(terrain, level)` tile and reset."""
-    if terrain not in TERRAIN_TYPES:
-        raise ValueError(f"Unknown terrain '{terrain}', expected one of {TERRAIN_TYPES}")
-    col_idx = TERRAIN_TYPES.index(terrain)
+    col_idx = resolve_terrain_column(terrain)
     clamped_level = max(0, min(env.ssr_curriculum.num_rows - 1, level))
 
     env.ssr_curriculum.curriculum_enabled = False
@@ -265,7 +265,8 @@ def render_terrain_atlas_overview(env: SsrEnv, out_png: Path) -> Path:
     x_max = ox + hg.shape[0] * res
     y_max = oy + hg.shape[1] * res
 
-    fig, ax = plt.subplots(figsize=(14, 6), dpi=150)
+    num_rows, num_cols, _ = gen.tile_origins.shape
+    fig, ax = plt.subplots(figsize=(14, max(6.0, 0.7 * num_cols)), dpi=150)
     im = ax.imshow(
         hg.T,
         origin="lower",
@@ -275,31 +276,23 @@ def render_terrain_atlas_overview(env: SsrEnv, out_png: Path) -> Path:
     )
     fig.colorbar(im, ax=ax, label="Terrain height (m)", fraction=0.025, pad=0.02)
 
-    num_rows, num_cols, _ = gen.tile_origins.shape
-    for col in range(num_cols):
-        tid = int(gen.tile_terrain_type[0, col])
-        y_mid = float(gen.tile_origins[0, col, 1])
-        ax.text(
-            ox - 0.3,
-            y_mid,
-            TERRAIN_TYPES[tid],
-            ha="right",
-            va="center",
-            fontsize=9,
-            fontweight="bold",
-        )
+    col_names = getattr(gen, "column_names", TERRAIN_COLUMNS)
+    y_mids = [float(gen.tile_origins[0, col, 1]) for col in range(num_cols)]
+    y_labels = [TERRAIN_COLUMN_LABELS.get(col_names[col], col_names[col]) for col in range(num_cols)]
+    ax.set_yticks(y_mids)
+    ax.set_yticklabels(y_labels, fontsize=9, fontweight="bold")
 
     for row in range(num_rows):
         x0, x1, _, _ = gen.tile_bounds[row, 0]
         ax.axvline(x0, color="white", lw=0.4, alpha=0.35)
-        ax.text(0.5 * (x0 + x1), y_max + 0.15, f"L{row}", ha="center", va="bottom", fontsize=7)
+        ax.text(0.5 * (x0 + x1), y_max + 0.35, f"L{row}", ha="center", va="bottom", fontsize=7)
 
     pos = env.scene["robot"].data.root_link_pos_w[0].detach().cpu().numpy()
     ax.plot(pos[0], pos[1], marker="*", color="red", markersize=11, label="Robot (env 0)")
     ax.legend(loc="upper right")
-    ax.set_title("SSR 5-Terrain Curriculum Atlas (2.5 cm GPU Heightfield)")
+    ax.set_title(f"SSR {num_cols}-Column Curriculum Atlas (2.5 cm GPU Heightfield)", pad=18)
     ax.set_xlabel("World X (m)")
-    ax.set_ylabel("World Y (m)")
+    ax.set_ylabel("Terrain Column (World Y)")
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()

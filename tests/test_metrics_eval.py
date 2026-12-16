@@ -85,10 +85,9 @@ class TestMetricsEval(unittest.TestCase):
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         summary = evaluate_policy(
             checkpoint=None,
-            num_envs=5,
+            num_envs=10,
             steps=10,
             num_levels=2,
-            cols_per_type=1,
             enable_depth=True,
             device=device,
         )

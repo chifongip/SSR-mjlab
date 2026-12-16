@@ -16,16 +16,24 @@ from ssr_mjlab.tasks import (
     SsrViserViewer,
     make_ssr_env_cfg,
     pin_env_to_tile,
+    render_terrain_atlas_overview,
     save_depth_and_height_snapshot,
 )
-from ssr_mjlab.terrains import TERRAIN_TYPES, SsrTerrainCfg
+from ssr_mjlab.terrains import (
+    TERRAIN_COLUMNS,
+    TERRAIN_NAME_ALIASES,
+    SsrTerrainCfg,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Roll out an SSR checkpoint on a selected terrain.")
+    terrain_choices = (*TERRAIN_COLUMNS, *TERRAIN_NAME_ALIASES.keys())
     parser.add_argument("--checkpoint", type=Path, default=None)
-    parser.add_argument("--terrain", choices=TERRAIN_TYPES, default="stairs")
+    parser.add_argument("--terrain", choices=terrain_choices, default="stairs_up")
     parser.add_argument("--level", type=int, default=10)
+    parser.add_argument("--num-levels", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--steps", type=int, default=250)
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--viewer", choices=("none", "native", "viser"), default="none")
@@ -34,10 +42,14 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--depth-png", type=Path, default=None)
+    parser.add_argument("--atlas-png", type=Path, default=None)
     args = parser.parse_args()
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    tcfg = SsrTerrainCfg(num_levels=20, cols_per_type=1, seed=42)
+    tcfg = SsrTerrainCfg(
+        num_levels=args.num_levels,
+        seed=args.seed,
+    )
     env_cfg = make_ssr_env_cfg(
         num_envs=1,
         terrain_cfg=tcfg,
@@ -45,13 +57,20 @@ def main() -> None:
         enable_dr=False,
         use_amp=False,
         spatial_broadphase=False,
-        seed=42,
+        seed=args.seed,
     )
     env = SsrEnv(env_cfg, device=device)
     try:
-        _, clamped_level = pin_env_to_tile(
-            env, args.terrain, args.level, speed=args.speed, jitter=0.0
+        col_idx, clamped_level = pin_env_to_tile(
+            env,
+            args.terrain,
+            args.level,
+            speed=args.speed,
+            jitter=0.0,
         )
+        col_name = TERRAIN_COLUMNS[col_idx]
+        if args.atlas_png is not None:
+            render_terrain_atlas_overview(env, args.atlas_png)
 
         encoder = EquivariantEncoder(env_cfg.proprio_history_len).to(device).eval()
         estimator = VelocityEstimator(env_cfg.proprio_history_len).to(device).eval()
@@ -131,7 +150,8 @@ def main() -> None:
 
         pos = env.scene["robot"].data.root_link_pos_w[0].tolist()
         print(
-            f"[play] terrain={args.terrain} level={clamped_level} final_pos={[round(x, 3) for x in pos]} "
+            f"[play] terrain={col_name} (col={col_idx}) "
+            f"level={clamped_level} final_pos={[round(x, 3) for x in pos]} "
             f"total_r_l={total_reward:.3f}"
         )
     finally:

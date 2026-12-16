@@ -30,7 +30,11 @@ from ssr_mjlab.tasks import (
     render_terrain_atlas_overview,
     save_depth_and_height_snapshot,
 )
-from ssr_mjlab.terrains import TERRAIN_TYPES, SsrTerrainCfg
+from ssr_mjlab.terrains import (
+    TERRAIN_COLUMNS,
+    TERRAIN_NAME_ALIASES,
+    SsrTerrainCfg,
+)
 
 
 def _export_camera_check_png(out_png: Path) -> None:
@@ -127,7 +131,6 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     tcfg = SsrTerrainCfg(
         num_levels=args.num_levels,
-        cols_per_type=args.cols_per_type,
         seed=args.seed,
     )
     env_cfg = make_ssr_env_cfg(
@@ -142,6 +145,7 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
     env = SsrEnv(env_cfg, device=device)
     try:
         col_idx, level_idx = pin_env_to_tile(env, args.terrain, args.level, jitter=0.0)
+        col_name = TERRAIN_COLUMNS[col_idx]
         _summarize_robot_model(env.sim.mj_model)
         tile_origin = env._generated_terrain.tile_origins[level_idx, col_idx].tolist()
         pos = env.scene["robot"].data.root_link_pos_w[0].tolist()
@@ -151,8 +155,8 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
             else 0
         )
         print(
-            f"[inspect_scene] Pinned terrain={args.terrain} (col={col_idx}) level={level_idx} "
-            f"tile_origin={[round(x, 3) for x in tile_origin]}"
+            f"[inspect_scene] Pinned terrain={col_name} (col={col_idx}) "
+            f"level={level_idx} tile_origin={[round(x, 3) for x in tile_origin]}"
         )
         print(
             f"[inspect_scene] Robot root_pos={[round(x, 3) for x in pos]} "
@@ -165,7 +169,7 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
             save_depth_and_height_snapshot(
                 env,
                 args.depth_png,
-                title=f"SSR Scene Inspection: terrain={args.terrain}, level={level_idx}",
+                title=f"SSR Scene Inspection: terrain={col_name}, level={level_idx}",
             )
             print(f"[inspect_scene] Saved depth/heightmap snapshot to {args.depth_png}")
         if args.atlas_png is not None:
@@ -212,10 +216,10 @@ def main() -> None:
     )
     parser.add_argument("--mode", choices=("robot", "scene"), default="scene")
     parser.add_argument("--viewer", choices=("native", "viser", "none"), default="native")
-    parser.add_argument("--terrain", choices=TERRAIN_TYPES, default="stairs")
+    terrain_choices = (*TERRAIN_COLUMNS, *TERRAIN_NAME_ALIASES.keys())
+    parser.add_argument("--terrain", choices=terrain_choices, default="stairs_up")
     parser.add_argument("--level", type=int, default=10)
     parser.add_argument("--num-levels", type=int, default=20)
-    parser.add_argument("--cols-per-type", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--show-collisions", action="store_true")
     parser.add_argument("--show-sites", action="store_true")

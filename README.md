@@ -52,20 +52,21 @@ tensorboard --logdir runs/ssr_x2_4gpu
 # Inspect the 21-DoF robot model alone (visual meshes, G3 collision capsules, and sites)
 ./mjlab-env.sh run python scripts/inspect_scene.py --mode robot --viewer native --show-collisions --show-sites
 
-# Inspect the robot on a specific curriculum terrain tile (native MuJoCo viewer)
-./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain stairs --level 10 --viewer native --show-collisions --show-sites
+# Inspect the robot on a specific curriculum terrain tile (7 columns: slope_smooth, slope_rough, stairs_up, stairs_down, discrete, gap, platform)
+./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain stairs_up --level 10 --viewer native --show-collisions --show-sites
+./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain stairs_down --level 10 --viewer native --show-collisions --show-sites
 
 # Inspect over SSH in a browser using Viser on port 8080
 ./mjlab-env.sh run python scripts/inspect_scene.py --mode scene --terrain gap --level 12 --viewer viser --port 8080 --show-collisions --show-sites
 
-# Export headless diagnostic PNGs (camera frustum, 36x36 Warp depth + H^b/H^f heightmaps, terrain atlas)
+# Export headless diagnostic PNGs (camera frustum, 36x36 Warp depth + H^b/H^f heightmaps, full 7-column terrain atlas)
 MPLCONFIGDIR=/tmp/mpl ./mjlab-env.sh run python scripts/inspect_scene.py \
-  --mode scene --viewer none --terrain stairs --level 10 \
+  --mode scene --viewer none --terrain stairs_down --level 10 \
   --camera-png out/camera_check.png --depth-png out/depth_check.png --atlas-png out/atlas_check.png
 
-# Interactive policy playback (native MuJoCo viewer or Viser web viewer)
-./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs --level 10 --viewer native
-./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs --level 10 --viewer viser --port 8080
+# Interactive policy playback (native MuJoCo viewer or Viser web viewer; full 7-column atlas by default)
+./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs_up --level 10 --viewer native
+./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain slope_rough --level 10 --viewer viser --port 8080
 ```
 
 ## Documentation

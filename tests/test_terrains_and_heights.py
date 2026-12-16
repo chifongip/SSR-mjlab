@@ -25,29 +25,36 @@ from ssr_mjlab.robots.x2_ultra import (
     make_x2_ultra_cfg,
 )
 from ssr_mjlab.terrains import (
+    DEFAULT_TERRAIN_PROPORTIONS,
     NUM_LEVELS,
+    TERRAIN_COLUMN_TO_ID,
+    TERRAIN_COLUMNS,
+    TERRAIN_TYPE_TO_ID,
     TERRAIN_TYPES,
     SsrTerrainCfg,
     TerrainBroadphase,
     TerrainHeightField,
+    assign_terrain_columns,
     generate_ssr_terrain,
+    resolve_terrain_column,
 )
 
 
 class TestTerrainsAndHeights(unittest.TestCase):
-    def test_5x20_terrain_generation_and_analytical_heights(self) -> None:
-        cfg = SsrTerrainCfg(cols_per_type=2, seed=123)
+    def test_7col_20lvl_terrain_generation_and_analytical_heights(self) -> None:
+        cfg = SsrTerrainCfg(seed=123)
         spec = mujoco.MjSpec()
         gen = generate_ssr_terrain(spec, cfg)
         model = spec.compile()
-        self.assertEqual(gen.tile_origins.shape, (NUM_LEVELS, 10, 3))
+        self.assertEqual(gen.tile_origins.shape, (NUM_LEVELS, len(TERRAIN_COLUMNS), 3))
+        self.assertEqual(gen.column_names, TERRAIN_COLUMNS)
         self.assertGreater(model.ngeom, 200)
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         hf = TerrainHeightField(gen, device=device)
 
-        # Check all 5 terrain types at max level (row=19)
-        for col, tname in enumerate(TERRAIN_TYPES):
+        # Check all 7 terrain columns at max level (row=19)
+        for col, col_name in enumerate(TERRAIN_COLUMNS):
             x0, x1, y0, y1 = gen.tile_bounds[19, col]
             ymid = 0.5 * (y0 + y1)
             # Start pad & end pad must be exactly 0.0 m
@@ -56,59 +63,91 @@ class TestTerrainsAndHeights(unittest.TestCase):
             )
             self.assertTrue(
                 torch.allclose(hf.sample_world(q_pads), torch.zeros(2, device=device), atol=1e-4),
-                f"{tname} start/end pad not zero",
+                f"{col_name} start/end pad not zero",
             )
-            if tname == "slope":
-                # Peak flat crest around middle of ramp tile at 20 deg ramp_len=2.0 -> 2*tan(20 deg)
+            if col_name == "slope_smooth":
+                self.assertTrue(bool(gen.tile_is_slope[19, col]))
                 expected_z = 2.0 * np.tan(np.deg2rad(20.0))
                 z = hf.sample_world(torch.tensor([[x0 + 3.9, ymid]], device=device))
                 self.assertAlmostEqual(float(z.item()), expected_z, delta=1e-3)
-            elif tname == "gap":
-                # Recessed pit at g1: mid0=x0+1.5, g1=[x0+2.15, x0+2.95] at max width 0.80 m, depth 0.60 m
+            elif col_name == "slope_rough":
+                self.assertTrue(bool(gen.tile_is_slope[19, col]))
+                xs_crest = np.linspace(x0 + 3.55, x0 + 4.75, 10)
+                ys_crest = np.linspace(y0 + 0.25, y1 - 0.25, 8)
+                gx, gy = np.meshgrid(xs_crest, ys_crest, indexing="ij")
+                q_crest = torch.tensor(
+                    np.stack([gx.ravel(), gy.ravel()], axis=-1), device=device, dtype=torch.float32
+                )
+                z_crest = hf.sample_world(q_crest)
+                expected_valley = -2.0 * np.tan(np.deg2rad(20.0))
+                self.assertLess(float((z_crest - expected_valley).abs().max().item()), 0.03)
+                self.assertGreater(float(z_crest.std().item()), 1e-3)
+            elif col_name == "stairs_up":
+                z_top = hf.sample_world(torch.tensor([[x0 + 4.15, ymid]], device=device))
+                self.assertAlmostEqual(float(z_top.item()), 1.20, delta=1e-3)
+            elif col_name == "stairs_down":
+                z_bot = hf.sample_world(torch.tensor([[x0 + 4.15, ymid]], device=device))
+                self.assertAlmostEqual(float(z_bot.item()), -1.20, delta=1e-3)
+            elif col_name == "gap":
                 z_pit = hf.sample_world(torch.tensor([[x0 + 2.55, ymid]], device=device))
                 self.assertAlmostEqual(float(z_pit.item()), -0.60, delta=1e-3)
-            elif tname == "platform":
-                # Platform height 0.40 m across [x0+2.3, x0+6.0]
+            elif col_name == "platform":
                 z_plat = hf.sample_world(torch.tensor([[x0 + 4.0, ymid]], device=device))
                 self.assertAlmostEqual(float(z_plat.item()), 0.40, delta=1e-3)
 
-        # Fig. 10 odd columns: col=5 (rough downhill slope) & col=6 (down-then-up stairs)
-        # Col 5: rough slope at row=19 has tile_is_slope=True, valley near -2*tan(20 deg) with roughness
-        self.assertTrue(bool(gen.tile_is_slope[19, 5]))
-        x0, x1, y0, y1 = gen.tile_bounds[19, 5]
-        ymid = 0.5 * (y0 + y1)
-        xs_crest = np.linspace(x0 + 3.55, x0 + 4.75, 10)
-        ys_crest = np.linspace(y0 + 0.25, y1 - 0.25, 8)
-        gx, gy = np.meshgrid(xs_crest, ys_crest, indexing="ij")
-        q_crest = torch.tensor(
-            np.stack([gx.ravel(), gy.ravel()], axis=-1), device=device, dtype=torch.float32
-        )
-        z_crest = hf.sample_world(q_crest)
-        expected_valley = -2.0 * np.tan(np.deg2rad(20.0))
-        self.assertLess(float((z_crest - expected_valley).abs().max().item()), 0.03)
-        self.assertGreater(float(z_crest.std().item()), 1e-3)
+    def test_assign_terrain_columns_proportions_and_aliases(self) -> None:
+        # 1. Resolve all 7 canonical names + aliases
+        for idx, name in enumerate(TERRAIN_COLUMNS):
+            self.assertEqual(resolve_terrain_column(name), idx)
+        self.assertEqual(resolve_terrain_column("slope"), TERRAIN_COLUMN_TO_ID["slope_smooth"])
+        self.assertEqual(resolve_terrain_column("stairs"), TERRAIN_COLUMN_TO_ID["stairs_up"])
+        with self.assertRaises(ValueError):
+            resolve_terrain_column("unknown_terrain")
 
-        # Col 6: down-then-up recessed stairs at row=19 -> bottom landing at -6 * 0.20 = -1.20 m
-        x0, x1, y0, y1 = gen.tile_bounds[19, 6]
-        ymid = 0.5 * (y0 + y1)
-        q_pads_s = torch.tensor(
-            [[x0 + 0.5, ymid], [x1 - 0.5, ymid]], device=device, dtype=torch.float32
-        )
-        self.assertTrue(
-            torch.allclose(hf.sample_world(q_pads_s), torch.zeros(2, device=device), atol=1e-4)
-        )
-        z_bot_landing = hf.sample_world(torch.tensor([[x0 + 4.15, ymid]], device=device))
-        self.assertAlmostEqual(float(z_bot_landing.item()), -1.20, delta=1e-3)
+        # 2. Proportions give exact 10/10/10/10/20/20/20% (20% per semantic family)
+        for n_envs in (10, 100, 4096):
+            cols = assign_terrain_columns(n_envs, DEFAULT_TERRAIN_PROPORTIONS)
+            self.assertEqual(cols.shape, (n_envs,))
+            counts = [(cols == c).sum().item() for c in range(len(TERRAIN_COLUMNS))]
+            for c, p in enumerate(DEFAULT_TERRAIN_PROPORTIONS):
+                self.assertAlmostEqual(counts[c] / n_envs, p, delta=1.0 / n_envs + 1e-9)
+            # Semantic family counts: slope = col0+col1, stairs = col2+col3, discrete=col4, gap=col5, platform=col6
+            sem_counts = [
+                counts[0] + counts[1],
+                counts[2] + counts[3],
+                counts[4],
+                counts[5],
+                counts[6],
+            ]
+            for sc in sem_counts:
+                self.assertAlmostEqual(sc / n_envs, 0.20, delta=1.0 / n_envs + 1e-9)
+
+        # 3. Even at num_envs=5, all 5 semantic terrain families are covered
+        cols5 = assign_terrain_columns(5, DEFAULT_TERRAIN_PROPORTIONS)
+        sem5 = {
+            TERRAIN_TYPE_TO_ID[t]
+            for c in cols5.tolist()
+            for t in (
+                "slope" if c in (0, 1) else "stairs" if c in (2, 3) else TERRAIN_COLUMNS[c],
+            )
+        }
+        self.assertEqual(len(sem5), len(TERRAIN_TYPES))
+
+        # 4. Invalid proportions raise ValueError
+        with self.assertRaises(ValueError):
+            assign_terrain_columns(10, (0.5, 0.5))
+        with self.assertRaises(ValueError):
+            SsrTerrainCfg(terrain_proportions=(0.0,) * 7)
 
     def test_base_and_foot_heightmaps_and_support_deficiency(self) -> None:
-        cfg = SsrTerrainCfg(cols_per_type=1, num_levels=4, seed=7)
+        cfg = SsrTerrainCfg(num_levels=4, seed=7)
         spec = mujoco.MjSpec()
         gen = generate_ssr_terrain(spec, cfg)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         hf = TerrainHeightField(gen, device=device)
 
-        # Pick platform tile at level=3 (row 3, col 4 -> height 0.40 m on center platform)
-        x0, x1, y0, y1 = gen.tile_bounds[3, 4]
+        # Pick platform tile at level=3 (row 3, col=platform -> height 0.40 m on center platform)
+        x0, x1, y0, y1 = gen.tile_bounds[3, TERRAIN_COLUMN_TO_ID["platform"]]
         ymid = 0.5 * (y0 + y1)
 
         root_pos = torch.tensor([[x0 + 0.75, ymid, 0.68]], device=device)
@@ -156,7 +195,7 @@ class TestTerrainsAndHeights(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required for TerrainBroadphase test")
 
-        tcfg = SsrTerrainCfg(cols_per_type=2, num_levels=20, seed=99)
+        tcfg = SsrTerrainCfg(num_levels=20, seed=99)
         holder: dict[str, object] = {}
 
         def _spec_fn(spec: mujoco.MjSpec) -> None:
@@ -223,7 +262,7 @@ class TestTerrainsAndHeights(unittest.TestCase):
 
         from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg, pin_env_to_tile
 
-        tcfg = SsrTerrainCfg(cols_per_type=1, num_levels=20, seed=42)
+        tcfg = SsrTerrainCfg(num_levels=20, seed=42)
         env_cfg = make_ssr_env_cfg(
             num_envs=1,
             terrain_cfg=tcfg,
@@ -280,7 +319,7 @@ class TestTerrainsAndHeights(unittest.TestCase):
 
         from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
 
-        tcfg = SsrTerrainCfg(cols_per_type=2, num_levels=20, seed=42)
+        tcfg = SsrTerrainCfg(num_levels=20, seed=42)
         env_cfg = make_ssr_env_cfg(
             num_envs=16,
             terrain_cfg=tcfg,
@@ -309,7 +348,7 @@ class TestTerrainsAndHeights(unittest.TestCase):
     def test_rasterize_box_cell_center_alignment(self) -> None:
         from ssr_mjlab.terrains.config import TERRAIN_GEOM_GROUP
 
-        cfg = SsrTerrainCfg(cols_per_type=2, num_levels=20, seed=42)
+        cfg = SsrTerrainCfg(num_levels=20, seed=42)
         spec = mujoco.MjSpec()
         gen = generate_ssr_terrain(spec, cfg)
         m = spec.compile()
@@ -322,9 +361,9 @@ class TestTerrainsAndHeights(unittest.TestCase):
         ox, oy = gen.origin_xy
         res = gen.resolution
 
-        # Verify Stairs (up & down), Discrete, Gap, and Rough Slope cell-center agreement with mj_ray
+        # Verify all 7 columns (plus Level 0 rough slope) cell-center agreement with mj_ray
         for row in (0, 19):
-            cols = (5,) if row == 0 else (1, 2, 3, 5, 6)
+            cols = (TERRAIN_COLUMN_TO_ID["slope_rough"],) if row == 0 else tuple(range(len(TERRAIN_COLUMNS)))
             for col in cols:
                 x0, x1, y0, y1 = gen.tile_bounds[row, col]
                 y_off = 0.5 * (y0 + y1) + 0.11  # avoid exact patch seam at tile midline
