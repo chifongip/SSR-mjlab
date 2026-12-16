@@ -156,6 +156,7 @@ OBS_SCALE_CMD: tuple[float, float, float] = (2.0, 2.0, 0.25)
 OBS_SCALE_DOF_POS: float = 1.0
 OBS_SCALE_DOF_VEL: float = 0.05
 OBS_SCALE_PREV_ACTION: float = 1.0
+OBS_HEIGHT_CLIP: float = 1.0
 OBS_SCALE_HEIGHT: float = 5.0
 
 # Canonical right-first limb/site identifiers

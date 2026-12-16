@@ -8,6 +8,7 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 from ssr_mjlab.robots.x2_ultra.config import (
     NUM_ACTIONS,
     OBS_CLIP,
+    OBS_HEIGHT_CLIP,
     OBS_SCALE_ANG_VEL,
     OBS_SCALE_CMD,
     OBS_SCALE_DOF_POS,
@@ -126,10 +127,13 @@ def compute_privileged_state(env, proprio: torch.Tensor) -> torch.Tensor:
 
     h_b = (
         (env.heightfield.sample_base_heightmap(root_pos_w, root_quat_w) - TARGET_BASE_HEIGHT)
+        .clamp(-OBS_HEIGHT_CLIP, OBS_HEIGHT_CLIP)
         * OBS_SCALE_HEIGHT
     ).reshape(env.num_envs, -1)  # [N, 180]
     h_f = (
-        env.heightfield.sample_foot_heightmaps(foot_pos_w, foot_quat_w) * OBS_SCALE_HEIGHT
+        env.heightfield.sample_foot_heightmaps(foot_pos_w, foot_quat_w)
+        .clamp(-OBS_HEIGHT_CLIP, OBS_HEIGHT_CLIP)
+        * OBS_SCALE_HEIGHT
     ).reshape(env.num_envs, -1)  # [N, 100]
 
     return torch.cat([proprio, v_b, v_f_b, c, p_h_b, p_f_b, h_b, h_f], dim=-1).clamp(

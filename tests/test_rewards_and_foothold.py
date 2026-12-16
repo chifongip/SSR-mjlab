@@ -525,7 +525,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
     def test_air_time_deficit_contact_threshold_dual_foot_zref_slope_lock_and_height_scale(self) -> None:
         import math
         from ssr_mjlab.models.symmetry import mirror_privileged_state
-        from ssr_mjlab.robots.x2_ultra.config import OBS_SCALE_HEIGHT
+        from ssr_mjlab.robots.x2_ultra.config import OBS_HEIGHT_CLIP, OBS_SCALE_HEIGHT
         from ssr_mjlab.tasks import pin_env_to_tile
         from ssr_mjlab.tasks.rewards import SIGMA_H, TARGET_BASE_HEIGHT
 
@@ -666,7 +666,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertEqual(int(env.ssr_curriculum.terrain_levels[2].item()), 1)
             self.assertEqual(int(env.ssr_curriculum.terrain_levels[3].item()), 1)
 
-            # 5. Privileged heightmaps scaled by OBS_SCALE_HEIGHT=5.0, centered, and C2-equivariant
+            # 5. Privileged heightmaps clipped to [-1, 1] m then scaled by 5.0 (legged_gym convention), centered, and C2-equivariant
             pin_env_to_tile(env, "platform", 5, speed=0.0, jitter=0.0)
             obs_p = env.get_observations()
             priv = obs_p["privileged"]
@@ -678,11 +678,41 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 robot.data.site_pos_w[:, env.foot_site_ids, :],
                 robot.data.site_quat_w[:, env.foot_site_ids, :],
             ).reshape(4, -1)
-            expected_hb = (raw_hb - TARGET_BASE_HEIGHT) * OBS_SCALE_HEIGHT
-            expected_hf = raw_hf * OBS_SCALE_HEIGHT
+            expected_hb = (
+                (raw_hb - TARGET_BASE_HEIGHT).clamp(-OBS_HEIGHT_CLIP, OBS_HEIGHT_CLIP)
+                * OBS_SCALE_HEIGHT
+            )
+            expected_hf = raw_hf.clamp(-OBS_HEIGHT_CLIP, OBS_HEIGHT_CLIP) * OBS_SCALE_HEIGHT
             self.assertTrue(torch.allclose(priv[:, 95:275], expected_hb, atol=1e-4))
             self.assertTrue(torch.allclose(priv[:, 275:375], expected_hf, atol=1e-4))
             self.assertTrue(torch.allclose(mirror_privileged_state(mirror_privileged_state(priv)), priv, atol=1e-5))
+
+            # Extreme relative heights (|dh| > 1.0 m) must saturate cleanly at +/- OBS_HEIGHT_CLIP * OBS_SCALE_HEIGHT (+/-5.0)
+            max_h_scaled = OBS_HEIGHT_CLIP * OBS_SCALE_HEIGHT
+            for z_test, expected_val in ((3.0, max_h_scaled), (-1.5, -max_h_scaled)):
+                shifted_root = torch.zeros(4, 13, device=device)
+                shifted_root[:, 0:2] = robot.data.root_link_pos_w[:, 0:2]
+                shifted_root[:, 2] = z_test
+                shifted_root[:, 3] = 1.0
+                robot.write_root_state_to_sim(shifted_root)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                priv_shifted = env._collect_obs(push_history=False)["privileged"]
+                self.assertTrue(
+                    torch.allclose(
+                        priv_shifted[:, 95:275],
+                        torch.full((4, 180), expected_val, device=device),
+                        atol=1e-4,
+                    )
+                )
+                self.assertTrue(
+                    torch.allclose(
+                        priv_shifted[:, 275:375],
+                        torch.full((4, 100), expected_val, device=device),
+                        atol=1e-4,
+                    )
+                )
 
             # 6. Curriculum stats report both 5 semantic families and 4 slope/stairs sub-columns
             env.ssr_curriculum.terrain_cols[:] = torch.tensor(
