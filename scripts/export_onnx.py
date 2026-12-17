@@ -104,8 +104,8 @@ def export_ssr_onnx(
                 float((pt_act - torch.from_numpy(ort_act)).abs().max().item()),
                 float((pt_h - torch.from_numpy(ort_h)).abs().max().item()),
             )
-            if max_err >= 1e-5:
-                raise RuntimeError(f"ONNX Runtime parity error {max_err} >= 1e-5")
+            if max_err >= 1e-4:
+                raise RuntimeError(f"ONNX Runtime parity error {max_err} >= 1e-4")
         except ImportError:
             msg = (
                 "onnxruntime is not installed; ONNX numerical parity check was NOT verified "

@@ -46,6 +46,20 @@ tensorboard --logdir runs/ssr_x2_4gpu
 ./mjlab-env.sh run python scripts/eval.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt
 ```
 
+## Sim2Sim Acceptance Testing
+
+Standalone pure-MuJoCo (`200 Hz`) + ONNX Runtime (`50 Hz`) straight-line traversal test across all `5` SSR terrain categories (`slope`, `stairs`, `discrete`, `gap`, `platform`; ~`30 m` along `+X`) with offscreen `64×36 → 36×36` waist depth rendering (decoupled from `SsrEnv` / Warp). Passing a `.pt` checkpoint automatically exports a temporary `.onnx` model via `scripts/export_onnx.py`.
+
+```bash
+# Headless acceptance test with MP4 recording (saved to runs/sim2sim/auto_course.mp4) and JSON report
+./mjlab-env.sh run python scripts/sim2sim_auto_course.py \
+  runs/ssr_x2_4gpu/model_020000.pt --speed 1.0 --record --output runs/sim2sim/auto_course.json
+
+# Test a pre-exported ONNX model with live MuJoCo passive viewer
+./mjlab-env.sh run python scripts/sim2sim_auto_course.py \
+  runs/ssr_x2_4gpu/policy.onnx --speed 1.0 --viewer --record
+```
+
 ## Visual Inspection & Interactive Playback
 
 ```bash
