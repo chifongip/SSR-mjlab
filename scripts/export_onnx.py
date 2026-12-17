@@ -87,9 +87,12 @@ def export_ssr_onnx(
             import onnxruntime as ort
 
             sess = ort.InferenceSession(str(output_path), providers=["CPUExecutionProvider"])
-            test_p = torch.randn(2, history_len, 72)
-            test_d = torch.randn(2, 1, 36, 36)
-            test_h = torch.randn(2, 256)
+            rng = torch.Generator().manual_seed(0)
+            test_p = torch.clamp(
+                torch.randn(2, history_len, 72, generator=rng), -5.0, 5.0
+            )
+            test_d = torch.rand(2, 1, 36, 36, generator=rng)
+            test_h = torch.randn(2, 256, generator=rng)
             with torch.no_grad():
                 pt_act, pt_h = policy(test_p, test_d, test_h)
             ort_act, ort_h = sess.run(
@@ -100,12 +103,21 @@ def export_ssr_onnx(
                     "gru_h_in": test_h.numpy(),
                 },
             )
-            max_err = max(
-                float((pt_act - torch.from_numpy(ort_act)).abs().max().item()),
-                float((pt_h - torch.from_numpy(ort_h)).abs().max().item()),
-            )
-            if max_err >= 1e-4:
-                raise RuntimeError(f"ONNX Runtime parity error {max_err} >= 1e-4")
+            for name, pt_t, ort_arr in (
+                ("action_mean", pt_act, ort_act),
+                ("gru_h_out", pt_h, ort_h),
+            ):
+                ort_t = torch.from_numpy(ort_arr)
+                if not torch.allclose(pt_t, ort_t, rtol=1e-4, atol=1e-4):
+                    abs_err = float((pt_t - ort_t).abs().max().item())
+                    rel_err = float(
+                        ((pt_t - ort_t).abs() / pt_t.abs().clamp(min=1e-8)).max().item()
+                    )
+                    raise RuntimeError(
+                        f"ONNX Runtime parity error on {name}: "
+                        f"max_abs={abs_err:.3e}, max_rel={rel_err:.3e} "
+                        "(rtol=1e-4, atol=1e-4)"
+                    )
         except ImportError:
             msg = (
                 "onnxruntime is not installed; ONNX numerical parity check was NOT verified "

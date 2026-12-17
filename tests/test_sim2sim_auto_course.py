@@ -189,6 +189,24 @@ class TestSim2SimAutoCourse(unittest.TestCase):
             self.assertGreater(summary["depth_frames"], 0)
             self.assertGreater(summary["min_depth_frame_std"], 0.0)
 
+    def test_onnx_export_parity_deterministic_with_large_action_magnitude(self) -> None:
+        export_mod = _load_export_onnx_module()
+        encoder = EquivariantEncoder(5).eval()
+        estimator = VelocityEstimator(5).eval()
+        actor = MoEActor().eval()
+        # Scale final expert layers so raw action_mean magnitudes reach ~50-200 without clipping;
+        # deterministic seeded verification with rtol=1e-4, atol=1e-4 must still pass reliably.
+        with torch.no_grad():
+            for expert in actor.experts:
+                expert[-1].weight.mul_(200.0)
+                expert[-1].bias.fill_(50.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            onnx_path = Path(tmpdir) / "large_mag.onnx"
+            export_mod.export_ssr_onnx(
+                encoder, estimator, actor, onnx_path, history_len=5, verify=True
+            )
+            self.assertTrue(onnx_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
