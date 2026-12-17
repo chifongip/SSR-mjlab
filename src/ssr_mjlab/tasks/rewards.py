@@ -31,11 +31,23 @@ MIN_FEET_DISTANCE_Y: float = 0.22
 SUPPORT_EPS_H: float = 0.03
 
 # Conditional No-AMP proxy guidance constants (active ONLY when use_amp=False)
-BIPED_AIR_TIME_MIN: float = 0.08  # 4 control steps @ 50 Hz: filters 20-60 ms micro-shuffling
-BIPED_MAX_STANCE_TIME: float = 0.50  # prevents flamingo / single-leg marching exploits
-NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.30
+BIPED_AIR_TIME_MIN: float = 0.12  # filters 4.5 Hz choppy stepping
+BIPED_AIR_TIME_PEAK: float = 0.32  # linear ramp reaches 1.0 at 0.32 s (~2.5-3.0 Hz natural cadence)
+BIPED_MAX_STANCE_TIME: float = 0.50  # matches TARGET_AIR_TIME (0.40 s) + double support; blocks flamingo
+NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.40
 NO_AMP_LIN_VEL_FINE_WEIGHT: float = 0.50
-NO_AMP_SIGMA_V_FINE: float = 0.05
+NO_AMP_SIGMA_V_FINE: float = 0.08  # relaxed from 0.05 to preserve natural +/-0.12 m/s bipedal sway
+NO_AMP_STALL_RATIO_DEADBAND: float = 0.60  # zero stall penalty during normal walking (v_proj >= 0.6 * cmd)
+NO_AMP_STALL_PENALTY_WEIGHT: float = 0.60
+NO_AMP_FEET_LATERAL_QUAD_WEIGHT: float = 25.0  # -0.01 at 20 cm, -0.12 at 15 cm, -0.30 at 11 cm
+NO_AMP_TARGET_CLEARANCE_M: float = 0.08  # 8 cm peak swing clearance (natural arc for 1.31 m robot)
+NO_AMP_FOOT_CLEARANCE_WEIGHT: float = 3.0  # evaluated at first_contact on peak height only (MJLab style)
+
+# Canonical hip yaw/roll pairs merged into no_amp_joint_posture (exact C2 symmetry)
+HIP_YAW_INDICES: tuple[int, int] = (2, 8)
+HIP_ROLL_INDICES: tuple[int, int] = (1, 7)
+NO_AMP_HIP_YAW_WEIGHT: float = 1.2
+NO_AMP_HIP_ROLL_WEIGHT: float = 0.3
 
 # Canonical upper-body joints: waist_yaw (12), right arm (13..16), left arm (17..20)
 # Mirror pairs (13,17), (14,18), (15,19), (16,20) share identical weights for exact C2 symmetry.
@@ -94,6 +106,7 @@ class SsrRewardComputer:
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
         self.feet_stance_time = torch.zeros(num_envs, 2, device=self.device)
+        self.feet_peak_clearance = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
         self.last_rho_stance = torch.zeros(num_envs, 2, device=self.device)
         window_steps = max(1, round(0.2 / step_dt))  # 10 steps for 0.2 s
@@ -108,6 +121,8 @@ class SsrRewardComputer:
         self._upper_vel_w = torch.tensor(
             UPPER_BODY_VEL_WEIGHTS, dtype=torch.float32, device=self.device
         )
+        self._hip_yaw_idx = torch.tensor(HIP_YAW_INDICES, dtype=torch.long, device=self.device)
+        self._hip_roll_idx = torch.tensor(HIP_ROLL_INDICES, dtype=torch.long, device=self.device)
 
         self._quad_offsets, self._quad_weights = build_gaussian_quadrature_5x5(self.device)
 
@@ -116,6 +131,7 @@ class SsrRewardComputer:
             return
         self.feet_air_time[env_ids] = 0.0
         self.feet_stance_time[env_ids] = 0.0
+        self.feet_peak_clearance[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
         self.last_rho_stance[env_ids] = 0.0
         self._single_support_hist[env_ids] = False
@@ -138,10 +154,9 @@ class SsrRewardComputer:
         foot_vel_w = robot.data.site_lin_vel_w[:, env.foot_site_ids, :]  # [N, 2, 3]
         foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
         is_gap = env.ssr_curriculum.terrain_types == TERRAIN_TYPE_TO_ID["gap"]
-        z_feet_ground = 0.5 * (
-            env.heightfield.sample_world(foot_pos_w[:, 0, :2])
-            + env.heightfield.sample_world(foot_pos_w[:, 1, :2])
-        )
+        z_foot_r = env.heightfield.sample_world(foot_pos_w[:, 0, :2])
+        z_foot_l = env.heightfield.sample_world(foot_pos_w[:, 1, :2])
+        z_feet_ground = 0.5 * (z_foot_r + z_foot_l)
         z_ref = torch.where(is_gap, env.ssr_curriculum.gap_ref_z, z_feet_ground)
         h_b = root_pos_w[:, 2] - z_ref
 
@@ -174,7 +189,7 @@ class SsrRewardComputer:
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)
 
-        # Compute current-step air & stance durations (preserving pre-step air_time for first_contact)
+        # Compute current-step air, stance, and peak swing clearance (preserving pre-step values for first_contact)
         cur_air_time = torch.where(
             contacts, torch.zeros_like(self.feet_air_time), self.feet_air_time + self.step_dt
         )
@@ -182,6 +197,13 @@ class SsrRewardComputer:
             contacts,
             self.feet_stance_time + self.step_dt,
             torch.zeros_like(self.feet_stance_time),
+        )
+        z_under_feet = torch.stack([z_foot_r, z_foot_l], dim=-1)
+        foot_clear = (foot_pos_w[:, :, 2] - z_under_feet).clamp(min=0.0)
+        peak_clear = torch.where(
+            ~contacts,
+            torch.maximum(self.feet_peak_clearance, foot_clear),
+            self.feet_peak_clearance,
         )
 
         terms: dict[str, torch.Tensor] = {}
@@ -228,14 +250,27 @@ class SsrRewardComputer:
             air_excess = (self.feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
             terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
         else:
-            # No-AMP positive bipedal alternating gait window: integral = w * clip(t_air - 0.08, 0, 0.32)
-            # Peaks uniquely at t_air = 0.40 s while blocking shuffling, flamingo, single-leg march, and hops.
+            # No-AMP progressive alternating swing ramp gated by actual command progress:
+            # rewards natural 0.32-0.40 s swings while blocking in-place marching before stairs/gaps.
+            cmd_lin_norm = cmd[:, :2].norm(dim=-1)
+            has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
+            v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
+            lin_progress = (v_proj / cmd_lin_norm.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+            wz_abs = cmd[:, 2].abs()
+            wz_proj = (omega_b[:, 2] * cmd[:, 2]) / wz_abs.clamp(min=1e-6)
+            yaw_progress = (wz_proj / wz_abs.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+            move_progress = torch.where(has_lin_cmd, lin_progress, yaw_progress)
+
             swing_air_t = torch.where(
                 ~contacts, cur_air_time, torch.zeros_like(cur_air_time)
             ).sum(dim=-1)
             stance_t = torch.where(
                 contacts, cur_stance_time, torch.zeros_like(cur_stance_time)
             ).sum(dim=-1)
+            air_ramp = (
+                (swing_air_t - BIPED_AIR_TIME_MIN)
+                / (BIPED_AIR_TIME_PEAK - BIPED_AIR_TIME_MIN)
+            ).clamp(0.0, 1.0)
             valid_biped_swing = (
                 single_contact
                 & (~is_zero_cmd)
@@ -243,33 +278,61 @@ class SsrRewardComputer:
                 & (swing_air_t < TARGET_AIR_TIME)
                 & (stance_t < BIPED_MAX_STANCE_TIME)
             )
-            terms["feet_air_time"] = NO_AMP_FEET_AIR_TIME_WEIGHT * valid_biped_swing.to(
-                torch.float32
+            terms["feet_air_time"] = (
+                NO_AMP_FEET_AIR_TIME_WEIGHT
+                * air_ramp
+                * move_progress
+                * valid_biped_swing.to(torch.float32)
             )
         f_xy = foot_force_w[:, :, :2].norm(dim=-1)
         f_z = foot_force_w[:, :, 2].abs()
         terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
-        terms["feet_lateral_distance"] = 0.08 * torch.exp(
-            (d_y - MIN_FEET_DISTANCE_Y).clamp(max=0.0) / SIGMA_D
-        )
+        lat_exp = torch.exp((d_y - MIN_FEET_DISTANCE_Y).clamp(max=0.0) / SIGMA_D)
+        if self.use_amp:
+            terms["feet_lateral_distance"] = 0.08 * lat_exp
+        else:
+            lat_deficit = (MIN_FEET_DISTANCE_Y - d_y).clamp(min=0.0)
+            terms["feet_lateral_distance"] = (
+                0.08 * lat_exp - NO_AMP_FEET_LATERAL_QUAD_WEIGHT * (lat_deficit ** 2)
+            )
 
         if not self.use_amp:
             # Conditional No-AMP proxy guidance (strictly C2 mirror-invariant; preserves Table 14 gains)
-            terms["no_amp_lin_vel_fine"] = NO_AMP_LIN_VEL_FINE_WEIGHT * torch.exp(
-                -((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / NO_AMP_SIGMA_V_FINE
+            stall_deficit = (
+                (NO_AMP_STALL_RATIO_DEADBAND - lin_progress) / NO_AMP_STALL_RATIO_DEADBAND
+            ).clamp(min=0.0) * has_lin_cmd.to(torch.float32)
+            terms["no_amp_lin_vel_fine"] = (
+                NO_AMP_LIN_VEL_FINE_WEIGHT
+                * torch.exp(-((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / NO_AMP_SIGMA_V_FINE)
+                - NO_AMP_STALL_PENALTY_WEIGHT * stall_deficit
             )
             q_upper_err = q[:, self._upper_idx] - jctrl.standing_pos[self._upper_idx]
             dq_upper = dq[:, self._upper_idx]
-            terms["no_amp_upper_body_pose"] = -(
-                self._upper_pose_w * (q_upper_err ** 2)
-            ).sum(dim=-1)
+            q_hip_yaw_err = q[:, self._hip_yaw_idx] - jctrl.standing_pos[self._hip_yaw_idx]
+            q_hip_roll_err = q[:, self._hip_roll_idx] - jctrl.standing_pos[self._hip_roll_idx]
+            yaw_relax = 1.0 / (1.0 + 2.0 * (cmd[:, 2] ** 2))
+            terms["no_amp_joint_posture"] = -(
+                (self._upper_pose_w * (q_upper_err ** 2)).sum(dim=-1)
+                + NO_AMP_HIP_YAW_WEIGHT * yaw_relax * (q_hip_yaw_err ** 2).sum(dim=-1)
+                + NO_AMP_HIP_ROLL_WEIGHT * (q_hip_roll_err ** 2).sum(dim=-1)
+            )
             terms["no_amp_upper_body_vel"] = -(
                 self._upper_vel_w * (dq_upper ** 2)
             ).sum(dim=-1)
+            # MJLab-style one-sided touchdown peak clearance (preserves natural parabolic swing arcs)
+            clear_deficit = (1.0 - peak_clear / NO_AMP_TARGET_CLEARANCE_M).clamp(min=0.0)
+            had_swing = (self.feet_air_time > 0.0).to(torch.float32)
+            is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
+            terms["no_amp_foot_clearance"] = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
+                (clear_deficit ** 2) * first_contact * had_swing * is_moving
+            ).sum(dim=-1)
 
-        # Advance per-foot air and stance timers
+        # Advance per-foot air, stance, and peak clearance trackers
         self.feet_air_time = cur_air_time
         self.feet_stance_time = cur_stance_time
+        self.feet_peak_clearance = torch.where(
+            contacts, torch.zeros_like(peak_clear), peak_clear
+        )
         self.prev_contacts.copy_(contacts)
 
         total_l = torch.stack(list(terms.values()), dim=0).sum(dim=0)

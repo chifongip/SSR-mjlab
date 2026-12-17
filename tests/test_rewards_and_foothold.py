@@ -53,13 +53,14 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             # use_amp=False must force style reward identically to 0.0
             self.assertTrue(torch.all(rewards["style"] == 0.0))
 
-            # Verify all 20 Table 6 + 3 No-AMP proxy locomotion reward terms exist when use_amp=False
+            # Verify all 20 Table 6 + 4 No-AMP proxy locomotion reward terms exist when use_amp=False
             term_dict = extras["reward_terms"]
-            self.assertEqual(len(term_dict), 23)
+            self.assertEqual(len(term_dict), 24)
             for req_key in (
                 "no_amp_lin_vel_fine",
-                "no_amp_upper_body_pose",
+                "no_amp_joint_posture",
                 "no_amp_upper_body_vel",
+                "no_amp_foot_clearance",
             ):
                 self.assertIn(req_key, term_dict)
             for name, val in term_dict.items():
@@ -568,50 +569,108 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             )
 
             # 2. feet_air_time dual-mode:
-            # (a) use_amp=False: continuous positive bipedal alternating window (0.08 < t_air < 0.40 & t_stance < 0.50 & single_stance & moving)
+            # (a) use_amp=False: progressive alternating ramp (0.12->0.32->0.40 s) gated by move_progress
             from ssr_mjlab.tasks.rewards import NO_AMP_FEET_AIR_TIME_WEIGHT
+
+            robot = env.scene["robot"]
+            base_state = torch.zeros(4, 13, device=device)
+            base_state[:, :3] = robot.data.root_link_pos_w
+            base_state[:, 3] = 1.0  # identity quaternion -> world vel == base vel
+            base_state[:, 7] = 0.8  # moving forward at cmd_vx = 0.8 m/s (move_progress == 1.0)
+            robot.write_root_state_to_sim(base_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
 
             env.ssr_commands.set_fixed_command(0.8, 0.0)
             env.ssr_commands.update(
                 0.0,
-                env.scene["robot"].data.root_link_quat_w,
+                robot.data.root_link_quat_w,
                 env.ssr_curriculum.terrain_types,
                 env.ssr_curriculum.omnidirectional_mask,
             )
             env.ssr_rewards.reset(torch.arange(4, device=device))
 
-            # Shuffling (cur_air = 0.06 <= 0.08) -> 0.0
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.04, 0.0], device=device)
+            # Choppy shuffling (cur_air = 0.10 <= 0.12) -> 0.0
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.08, 0.0], device=device)
             env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.10], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_shuf = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_shuf["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Valid alternating swing (cur_air = 0.22 in (0.08, 0.40), cur_stance = 0.22 < 0.50) -> +0.30
+            # Mid-ramp swing (cur_air = 0.22 -> ramp = (0.22-0.12)/0.20 = 0.50 -> 0.20)
             env.ssr_rewards.feet_air_time[:] = torch.tensor([0.20, 0.0], device=device)
             env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
-            _, t_good = env.ssr_rewards.compute_locomotion(env)
+            _, t_mid = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(
-                float(t_good["feet_air_time"][0].item()), NO_AMP_FEET_AIR_TIME_WEIGHT, places=5
+                float(t_mid["feet_air_time"][0].item()),
+                0.5 * NO_AMP_FEET_AIR_TIME_WEIGHT,
+                places=5,
             )
 
-            # Flamingo overly long swing (cur_air = 0.42 >= 0.40) -> 0.0
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.40, 0.0], device=device)
+            # Peak-ramp swing (cur_air = 0.32 in [0.32, 0.40), cur_stance = 0.32 < 0.50) -> +0.40
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.30], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+            _, t_peak = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(
+                float(t_peak["feet_air_time"][0].item()), NO_AMP_FEET_AIR_TIME_WEIGHT, places=5
+            )
+
+            # In-place marching before an obstacle (v_x = 0.0 under cmd_vx = 0.8) -> 0.0
+            stall_state = base_state.clone()
+            stall_state[:, 7] = 0.0
+            robot.write_root_state_to_sim(stall_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.30], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+            _, t_stall_air = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_stall_air["feet_air_time"][0].item()), 0.0, places=5)
+
+            # Pure in-place turning (cmd = [0, 0, 0.8], omega_z = 0.8) still earns full +0.40
+            turn_state = base_state.clone()
+            turn_state[:, 7:10] = 0.0
+            turn_state[:, 12] = 0.8
+            robot.write_root_state_to_sim(turn_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.8], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.30], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+            _, t_turn = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(
+                float(t_turn["feet_air_time"][0].item()), NO_AMP_FEET_AIR_TIME_WEIGHT, places=5
+            )
+
+            # Restore forward velocity & command for boundary checks
+            robot.write_root_state_to_sim(base_state)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+
+            # Flamingo overly long swing (cur_air = 0.40 >= 0.40) -> 0.0
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.38, 0.0], device=device)
             env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_flam = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_flam["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Single-leg marching (cur_stance = 0.52 >= 0.50) -> 0.0
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.20, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.50], device=device)
+            # Single-leg marching (cur_stance = 0.50 >= 0.50) -> 0.0
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.48], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_march = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_march["feet_air_time"][0].item()), 0.0, places=5)
 
             # Double flight (no stance) and double stance -> 0.0
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.20, 0.20], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.30], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, False], device=device)
             _, t_hop = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_hop["feet_air_time"][0].item()), 0.0, places=5)
@@ -624,11 +683,11 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             env.ssr_commands.set_fixed_command(0.0, 0.0)
             env.ssr_commands.update(
                 0.0,
-                env.scene["robot"].data.root_link_quat_w,
+                robot.data.root_link_quat_w,
                 env.ssr_curriculum.terrain_types,
                 env.ssr_curriculum.omnidirectional_mask,
             )
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.20, 0.0], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
             env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_zero = env.ssr_rewards.compute_locomotion(env)
@@ -871,15 +930,17 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertGreater(float(rf_pre[0].item()), 0.99)
             self.assertLess(float(rf_post[0].item()), 0.90)
 
-            # 3. No-AMP upper-body pose & vel penalties: strong flailing deterrent + exact C2 mirror invariance
+            # 3. No-AMP joint posture & upper-body vel penalties: strong flailing deterrent + exact C2 mirror invariance
             q_def = torch.tensor(DEFAULT_JOINT_POS, dtype=torch.float32, device=device)
             q_flail = q_def.unsqueeze(0).expand(4, -1).clone()
             dq_flail = torch.zeros(4, NUM_ACTIONS, device=device)
-            # Env 0: asymmetric upper-body flail; Env 1: exact sagittal mirror of Env 0; Env 2: neutral pose
+            # Env 0: asymmetric upper-body + hip flail; Env 1: exact sagittal mirror of Env 0; Env 2: neutral pose
             q_flail[0, 12] += 0.30  # waist_yaw
             q_flail[0, 13] += 0.35  # right shoulder_pitch
             q_flail[0, 14] -= 0.20  # right shoulder_roll
             q_flail[0, 17] -= 0.15  # left shoulder_pitch
+            q_flail[0, 2] -= 0.25   # right hip_yaw
+            q_flail[0, 7] += 0.12   # left hip_roll
             dq_flail[0, 12] = 4.0
             dq_flail[0, 13] = 2.5
             dq_flail[0, 18] = -1.8
@@ -889,16 +950,17 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             robot.write_joint_state_to_sim(q_flail, dq_flail, joint_ids=jctrl.joint_ids)
             env.scene.write_data_to_sim()
             env.sim.forward()
+            env.scene.update(dt=0.0)
             _, terms_ub = env.ssr_rewards.compute_locomotion(env)
             # Flailing env penalized strongly vs neutral env (0.0)
-            self.assertLess(float(terms_ub["no_amp_upper_body_pose"][0].item()), -0.25)
+            self.assertLess(float(terms_ub["no_amp_joint_posture"][0].item()), -0.30)
             self.assertLess(float(terms_ub["no_amp_upper_body_vel"][0].item()), -0.60)
-            self.assertAlmostEqual(float(terms_ub["no_amp_upper_body_pose"][2].item()), 0.0, places=5)
+            self.assertAlmostEqual(float(terms_ub["no_amp_joint_posture"][2].item()), 0.0, places=5)
             self.assertAlmostEqual(float(terms_ub["no_amp_upper_body_vel"][2].item()), 0.0, places=5)
             # Exact C2 mirror invariance between env 0 and env 1
             self.assertAlmostEqual(
-                float(terms_ub["no_amp_upper_body_pose"][0].item()),
-                float(terms_ub["no_amp_upper_body_pose"][1].item()),
+                float(terms_ub["no_amp_joint_posture"][0].item()),
+                float(terms_ub["no_amp_joint_posture"][1].item()),
                 places=5,
             )
             self.assertAlmostEqual(
@@ -971,6 +1033,323 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             self.assertAlmostEqual(
                 float(spawns[0, 0].item()), tx1_slope - 0.5 * tcfg.end_pad_length, delta=1e-4
             )
+        finally:
+            env.close()
+
+    def test_no_amp_natural_gait_anti_stall_clearance_lateral_and_c2_symmetry(self) -> None:
+        import math
+        from ssr_mjlab.models.symmetry import mirror_joint_block
+        from ssr_mjlab.robots.x2_ultra.config import DEFAULT_JOINT_POS
+        from ssr_mjlab.tasks import pin_env_to_tile
+        from ssr_mjlab.tasks.rewards import (
+            MIN_FEET_DISTANCE_Y,
+            NO_AMP_FEET_LATERAL_QUAD_WEIGHT,
+            NO_AMP_FOOT_CLEARANCE_WEIGHT,
+            NO_AMP_HIP_ROLL_WEIGHT,
+            NO_AMP_HIP_YAW_WEIGHT,
+            NO_AMP_LIN_VEL_FINE_WEIGHT,
+            NO_AMP_SIGMA_V_FINE,
+            NO_AMP_STALL_PENALTY_WEIGHT,
+            NO_AMP_TARGET_CLEARANCE_M,
+            SIGMA_D,
+        )
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(num_levels=4, seed=29)
+        cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            use_amp=False,
+            spatial_broadphase=False,
+            seed=29,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            # Pin to flat slope_smooth L0 (z = 0 everywhere) for exact analytical checks
+            col_f, lvl_f = pin_env_to_tile(env, "slope_smooth", 0, speed=0.0, jitter=0.0)
+            x0, _, y0, y1 = env._generated_terrain.tile_bounds[lvl_f, col_f]
+            flat_x = float(x0) + 2.0
+            flat_y = float(0.5 * (y0 + y1))
+
+            robot = env.scene["robot"]
+            jctrl = env.action_manager.get_term("joint_control")
+            q_def = torch.tensor(DEFAULT_JOINT_POS, dtype=torch.float32, device=device)
+
+            def _set_state(
+                root_z: float = 0.68,
+                vel_xy: tuple[float, float] = (0.0, 0.0),
+                wz: float = 0.0,
+                q: torch.Tensor | None = None,
+                dq: torch.Tensor | None = None,
+            ) -> None:
+                st = torch.zeros(4, 13, device=device)
+                st[:, 0] = flat_x
+                st[:, 1] = flat_y
+                st[:, 2] = root_z
+                st[:, 3] = 1.0
+                st[:, 7] = vel_xy[0]
+                st[:, 8] = vel_xy[1]
+                st[:, 12] = wz
+                robot.write_root_state_to_sim(st)
+                q_set = q_def.unsqueeze(0).expand(4, -1).clone() if q is None else q
+                dq_set = torch.zeros(4, NUM_ACTIONS, device=device) if dq is None else dq
+                robot.write_joint_state_to_sim(q_set, dq_set, joint_ids=jctrl.joint_ids)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+
+            # 1. no_amp_lin_vel_fine deadband anti-stall
+            env.ssr_commands.commands[:] = torch.tensor([0.4, 0.0, 0.0], device=device)
+            # (a) Exact match v=0.4 -> full +0.50, zero stall penalty
+            _set_state(vel_xy=(0.4, 0.0))
+            _, t_ok = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(
+                float(t_ok["no_amp_lin_vel_fine"][0].item()), NO_AMP_LIN_VEL_FINE_WEIGHT, places=5
+            )
+            # (b) Normal walking inside deadband (v=0.25 -> 62.5% >= 60%) -> zero stall penalty
+            _set_state(vel_xy=(0.25, 0.0))
+            _, t_db = env.ssr_rewards.compute_locomotion(env)
+            expected_db = NO_AMP_LIN_VEL_FINE_WEIGHT * math.exp(-(0.15**2) / NO_AMP_SIGMA_V_FINE)
+            self.assertAlmostEqual(
+                float(t_db["no_amp_lin_vel_fine"][0].item()), expected_db, places=5
+            )
+            # (c) Stalling in front of obstacle (v=0.0 under cmd=0.4) -> full -0.60 stall penalty
+            _set_state(vel_xy=(0.0, 0.0))
+            _, t_st = env.ssr_rewards.compute_locomotion(env)
+            expected_st = (
+                NO_AMP_LIN_VEL_FINE_WEIGHT * math.exp(-(0.4**2) / NO_AMP_SIGMA_V_FINE)
+                - NO_AMP_STALL_PENALTY_WEIGHT
+            )
+            self.assertAlmostEqual(
+                float(t_st["no_amp_lin_vel_fine"][0].item()), expected_st, places=5
+            )
+            # (d) Pure yaw command (has_lin_cmd == False) -> zero stall penalty
+            env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.8], device=device)
+            _set_state(vel_xy=(0.0, 0.0), wz=0.8)
+            _, t_yaw_only = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(
+                float(t_yaw_only["no_amp_lin_vel_fine"][0].item()),
+                NO_AMP_LIN_VEL_FINE_WEIGHT,
+                places=5,
+            )
+
+            # 2. feet_lateral_distance smooth quadratic guardrail (gentle near 20 cm, clear at 11 cm)
+            env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+            # Default HOME_KEYFRAME has d_y ~ 0.274 m >= 0.22 m -> +0.08
+            _set_state()
+            _, t_wide = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_wide["feet_lateral_distance"][0].item()), 0.08, places=5)
+
+            # Adduct hips symmetrically to bring feet close (d_y < 0.22 m)
+            q_narrow = q_def.unsqueeze(0).expand(4, -1).clone()
+            q_narrow[:, 1] = 0.14   # right hip_roll inward
+            q_narrow[:, 7] = -0.14  # left hip_roll inward
+            _set_state(q=q_narrow)
+            foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]
+            d_y_meas = float((foot_pos_w[0, 1, 1] - foot_pos_w[0, 0, 1]).abs().item())
+            self.assertLess(d_y_meas, 0.16)
+            _, t_nar = env.ssr_rewards.compute_locomotion(env)
+            expected_nar = (
+                0.08 * math.exp((d_y_meas - MIN_FEET_DISTANCE_Y) / SIGMA_D)
+                - NO_AMP_FEET_LATERAL_QUAD_WEIGHT * ((MIN_FEET_DISTANCE_Y - d_y_meas) ** 2)
+            )
+            self.assertAlmostEqual(
+                float(t_nar["feet_lateral_distance"][0].item()), expected_nar, places=5
+            )
+            self.assertLess(float(t_nar["feet_lateral_distance"][0].item()), -0.05)
+
+            # Verify use_amp=True reverts feet_lateral_distance strictly to pure Table 6 (0.08 * exp)
+            env.ssr_rewards.use_amp = True
+            try:
+                _, t_nar_amp = env.ssr_rewards.compute_locomotion(env)
+                expected_nar_amp = 0.08 * math.exp((d_y_meas - MIN_FEET_DISTANCE_Y) / SIGMA_D)
+                self.assertAlmostEqual(
+                    float(t_nar_amp["feet_lateral_distance"][0].item()), expected_nar_amp, places=5
+                )
+            finally:
+                env.ssr_rewards.use_amp = False
+
+            # 3. no_amp_joint_posture: hip_yaw toe-out penalty + turn relaxation + hip_roll penalty
+            q_toe = q_def.unsqueeze(0).expand(4, -1).clone()
+            q_toe[:, 2] = -0.255  # right hip_yaw outward (~14.6 deg)
+            q_toe[:, 8] = 0.255   # left hip_yaw outward
+            q_toe[:, 1] = 0.05    # right hip_roll
+            q_toe[:, 7] = -0.05   # left hip_roll
+            _set_state(q=q_toe)
+            env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+            _, t_toe_straight = env.ssr_rewards.compute_locomotion(env)
+            expected_straight = -(
+                NO_AMP_HIP_YAW_WEIGHT * (2.0 * (0.255**2))
+                + NO_AMP_HIP_ROLL_WEIGHT * (2.0 * (0.05**2))
+            )
+            self.assertAlmostEqual(
+                float(t_toe_straight["no_amp_joint_posture"][0].item()),
+                expected_straight,
+                places=5,
+            )
+            # Turning command cmd_wz = 1.0 relaxes hip_yaw penalty by 1 / (1 + 2*1^2) = 1/3
+            env.ssr_commands.commands[:] = torch.tensor([0.5, 0.0, 1.0], device=device)
+            _, t_toe_turn = env.ssr_rewards.compute_locomotion(env)
+            expected_turn = -(
+                NO_AMP_HIP_YAW_WEIGHT * (1.0 / 3.0) * (2.0 * (0.255**2))
+                + NO_AMP_HIP_ROLL_WEIGHT * (2.0 * (0.05**2))
+            )
+            self.assertAlmostEqual(
+                float(t_toe_turn["no_amp_joint_posture"][0].item()), expected_turn, places=5
+            )
+
+            # 4. no_amp_foot_clearance: one-sided peak clearance evaluated only at post-swing touchdown
+            env.ssr_rewards.reset(torch.arange(4, device=device))
+            env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+            # (a) Fresh reset contact (feet_air_time == 0.0) must NOT trigger a spurious spawn penalty
+            _set_state(root_z=0.68)
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_spawn = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_spawn["no_amp_foot_clearance"][0].item()), 0.0, places=5)
+
+            # (b) Airborne low swing (env 0 right foot peak = 0.02 m) vs high swing (env 1 right foot peak = 0.09 m)
+            env.ssr_rewards.reset(torch.arange(4, device=device))
+            _set_state(root_z=0.68)
+            sole_z_base = float(robot.data.site_pos_w[0, env.foot_site_ids[0], 2].item())
+            # Lift root so right foot sole is at z = 0.02 m above flat ground (z = 0)
+            st_clear = torch.zeros(4, 13, device=device)
+            st_clear[:, 0] = flat_x
+            st_clear[:, 1] = flat_y
+            st_clear[0, 2] = 0.68 + (0.02 - sole_z_base)  # env 0: 2 cm clearance
+            st_clear[1, 2] = 0.68 + (0.09 - sole_z_base)  # env 1: 9 cm clearance (>= 8 cm)
+            st_clear[2, 2] = 0.68 + (0.02 - sole_z_base)  # env 2: 2 cm but zero command later
+            st_clear[3, 2] = 0.68 + (0.06 - sole_z_base)  # env 3: 6 cm clearance
+            st_clear[:, 3] = 1.0
+            robot.write_root_state_to_sim(st_clear)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            # Airborne step: accumulates peak_clear, zero clearance penalty while in flight
+            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+            _, t_air = env.ssr_rewards.compute_locomotion(env)
+            self.assertTrue(torch.allclose(t_air["no_amp_foot_clearance"], torch.zeros(4, device=device)))
+            self.assertAlmostEqual(float(env.ssr_rewards.feet_peak_clearance[0, 0].item()), 0.02, delta=1e-3)
+            self.assertAlmostEqual(float(env.ssr_rewards.feet_peak_clearance[1, 0].item()), 0.09, delta=1e-3)
+
+            # Descent step closer to ground (0.01 m): peak tracker must preserve the earlier max height!
+            st_desc = st_clear.clone()
+            st_desc[:, 2] = 0.68 + (0.01 - sole_z_base)
+            robot.write_root_state_to_sim(st_desc)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            _, t_desc = env.ssr_rewards.compute_locomotion(env)
+            self.assertTrue(torch.allclose(t_desc["no_amp_foot_clearance"], torch.zeros(4, device=device)))
+            self.assertAlmostEqual(float(env.ssr_rewards.feet_peak_clearance[0, 0].item()), 0.02, delta=1e-3)
+            self.assertAlmostEqual(float(env.ssr_rewards.feet_peak_clearance[1, 0].item()), 0.09, delta=1e-3)
+
+            # Touchdown step: evaluate deficit on preserved peaks, then reset peak tracker to 0 on contact
+            env.ssr_commands.commands[2] = torch.tensor([0.0, 0.0, 0.0], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+            _, t_td = env.ssr_rewards.compute_locomotion(env)
+            expected_td_0 = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
+                (1.0 - 0.02 / NO_AMP_TARGET_CLEARANCE_M) ** 2
+            )
+            expected_td_3 = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
+                (1.0 - 0.06 / NO_AMP_TARGET_CLEARANCE_M) ** 2
+            )
+            self.assertAlmostEqual(
+                float(t_td["no_amp_foot_clearance"][0].item()), expected_td_0, delta=2e-2
+            )
+            self.assertAlmostEqual(float(t_td["no_amp_foot_clearance"][1].item()), 0.0, places=5)
+            self.assertAlmostEqual(float(t_td["no_amp_foot_clearance"][2].item()), 0.0, places=5)
+            self.assertAlmostEqual(
+                float(t_td["no_amp_foot_clearance"][3].item()), expected_td_3, delta=2e-2
+            )
+            self.assertTrue(
+                torch.allclose(env.ssr_rewards.feet_peak_clearance, torch.zeros(4, 2, device=device))
+            )
+
+            # 5. Exact C2 sagittal mirror invariance across ALL 24 locomotion reward terms
+            env.ssr_rewards.reset(torch.arange(4, device=device))
+            q_sym = q_def.unsqueeze(0).expand(4, -1).clone()
+            dq_sym = torch.zeros(4, NUM_ACTIONS, device=device)
+            # Arbitrary asymmetric state on env 0
+            q_sym[0, 0] += 0.20
+            q_sym[0, 1] += 0.11
+            q_sym[0, 2] -= 0.19
+            q_sym[0, 3] += 0.25
+            q_sym[0, 7] -= 0.04
+            q_sym[0, 8] += 0.08
+            q_sym[0, 12] += 0.22
+            q_sym[0, 13] += 0.30
+            q_sym[0, 14] -= 0.18
+            dq_sym[0, 0] = 1.2
+            dq_sym[0, 2] = -0.9
+            dq_sym[0, 12] = 2.4
+            dq_sym[0, 13] = -1.5
+            dq_sym[0, 18] = 0.8
+            # Env 1 is the exact sagittal mirror of env 0
+            q_sym[1] = mirror_joint_block(q_sym[0] - q_def) + q_def
+            dq_sym[1] = mirror_joint_block(dq_sym[0])
+
+            st_sym = torch.zeros(4, 13, device=device)
+            st_sym[:, 0] = flat_x
+            st_sym[:, 1] = flat_y
+            st_sym[:, 2] = 0.66
+            st_sym[:, 3] = 1.0
+            # Mirror velocities: vx -> vx, vy -> -vy, wz -> -wz
+            st_sym[0, 7:10] = torch.tensor([0.35, 0.12, 0.0], device=device)
+            st_sym[1, 7:10] = torch.tensor([0.35, -0.12, 0.0], device=device)
+            st_sym[0, 10:13] = torch.tensor([0.15, -0.10, 0.55], device=device)
+            st_sym[1, 10:13] = torch.tensor([-0.15, -0.10, -0.55], device=device)
+            robot.write_root_state_to_sim(st_sym)
+            robot.write_joint_state_to_sim(q_sym, dq_sym, joint_ids=jctrl.joint_ids)
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+
+            env.ssr_commands.commands[0] = torch.tensor([0.50, 0.18, 0.70], device=device)
+            env.ssr_commands.commands[1] = torch.tensor([0.50, -0.18, -0.70], device=device)
+            # Mirror contact & timer state (swap right <-> left)
+            env.ssr_rewards.prev_contacts[0] = torch.tensor([False, True], device=device)
+            env.ssr_rewards.prev_contacts[1] = torch.tensor([True, False], device=device)
+            env.ssr_rewards.feet_air_time[0] = torch.tensor([0.24, 0.0], device=device)
+            env.ssr_rewards.feet_air_time[1] = torch.tensor([0.0, 0.24], device=device)
+            env.ssr_rewards.feet_stance_time[0] = torch.tensor([0.0, 0.24], device=device)
+            env.ssr_rewards.feet_stance_time[1] = torch.tensor([0.24, 0.0], device=device)
+            env.ssr_rewards.feet_peak_clearance[0] = torch.tensor([0.035, 0.0], device=device)
+            env.ssr_rewards.feet_peak_clearance[1] = torch.tensor([0.0, 0.035], device=device)
+            env.foot_contacts_binary[0] = torch.tensor([False, True], device=device)
+            env.foot_contacts_binary[1] = torch.tensor([True, False], device=device)
+            # Zero out action buffers and contact forces for clean mirror comparison
+            jctrl.clipped_actions.zero_()
+            jctrl.prev_action.zero_()
+            jctrl.prev_prev_action.zero_()
+            jctrl.delayed_actions.zero_()
+            jctrl.torques.zero_()
+            env.foot_contact_forces_w.zero_()
+
+            tot_air, terms_air = env.ssr_rewards.compute_locomotion(env)
+            for name, val in terms_air.items():
+                self.assertAlmostEqual(
+                    float(val[0].item()),
+                    float(val[1].item()),
+                    places=4,
+                    msg=f"Airborne C2 mirror mismatch on term '{name}'",
+                )
+            self.assertAlmostEqual(float(tot_air[0].item()), float(tot_air[1].item()), places=4)
+
+            # Also check touchdown step (triggers no_amp_foot_clearance) for exact C2 symmetry
+            env.foot_contacts_binary[0] = torch.tensor([True, True], device=device)
+            env.foot_contacts_binary[1] = torch.tensor([True, True], device=device)
+            tot_td, terms_td = env.ssr_rewards.compute_locomotion(env)
+            self.assertLess(float(terms_td["no_amp_foot_clearance"][0].item()), -0.1)
+            for name, val in terms_td.items():
+                self.assertAlmostEqual(
+                    float(val[0].item()),
+                    float(val[1].item()),
+                    places=4,
+                    msg=f"Touchdown C2 mirror mismatch on term '{name}'",
+                )
+            self.assertAlmostEqual(float(tot_td[0].item()), float(tot_td[1].item()), places=4)
         finally:
             env.close()
 
