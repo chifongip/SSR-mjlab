@@ -569,14 +569,20 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             )
 
             # 2. feet_air_time dual-mode:
-            # (a) use_amp=False: progressive alternating ramp (0.12->0.32->0.40 s) gated by move_progress
-            from ssr_mjlab.tasks.rewards import NO_AMP_FEET_AIR_TIME_WEIGHT
+            # (a) use_amp=False: model-free wide plateau (0.12->0.22->0.70 s, stance < 1.20 s) +
+            # dense airborne excess penalty (> 0.70 s)
+            from ssr_mjlab.tasks.rewards import (
+                NO_AMP_AIR_TIME_LONG_WEIGHT,
+                NO_AMP_AIR_TIME_MAX,
+                NO_AMP_DOUBLE_FLIGHT_PENALTY,
+                NO_AMP_FEET_AIR_TIME_WEIGHT,
+            )
 
             robot = env.scene["robot"]
             base_state = torch.zeros(4, 13, device=device)
             base_state[:, :3] = robot.data.root_link_pos_w
             base_state[:, 3] = 1.0  # identity quaternion -> world vel == base vel
-            base_state[:, 7] = 0.8  # moving forward at cmd_vx = 0.8 m/s (move_progress == 1.0)
+            base_state[:, 7] = 0.8  # move_progress == 1.0 under cmd_vx = 0.8
             robot.write_root_state_to_sim(base_state)
             env.scene.write_data_to_sim()
             env.sim.forward()
@@ -591,16 +597,16 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             )
             env.ssr_rewards.reset(torch.arange(4, device=device))
 
-            # Choppy shuffling (cur_air = 0.10 <= 0.12) -> 0.0
+            # Bunny-hop uneven landings / 5 Hz shuffling (cur_air = 0.10 <= 0.12) -> 0.0 (zero 0+ moat)
             env.ssr_rewards.feet_air_time[:] = torch.tensor([0.08, 0.0], device=device)
             env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.10], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
-            _, t_shuf = env.ssr_rewards.compute_locomotion(env)
-            self.assertAlmostEqual(float(t_shuf["feet_air_time"][0].item()), 0.0, places=5)
+            _, t_chat = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_chat["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Mid-ramp swing (cur_air = 0.22 -> ramp = (0.22-0.12)/0.20 = 0.50 -> 0.20)
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.20, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
+            # Mid-ramp alternating swing (cur_air = 0.17 -> ramp = (0.17-0.12)/0.10 = 0.50 -> +0.175)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.15, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.15], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_mid = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(
@@ -609,16 +615,23 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 places=5,
             )
 
-            # Peak-ramp swing (cur_air = 0.32 in [0.32, 0.40), cur_stance = 0.32 < 0.50) -> +0.40
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.30], device=device)
-            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
-            _, t_peak = env.ssr_rewards.compute_locomotion(env)
-            self.assertAlmostEqual(
-                float(t_peak["feet_air_time"][0].item()), NO_AMP_FEET_AIR_TIME_WEIGHT, places=5
-            )
+            # Flat plateau across ALL operating swing durations (0.22, 0.32, 0.66 s) & slow stance (0.95 s < 1.20 s)
+            for cur_air, cur_stance in ((0.22, 0.25), (0.32, 0.35), (0.66, 0.95)):
+                env.ssr_rewards.feet_air_time[:] = torch.tensor(
+                    [cur_air - env.step_dt, 0.0], device=device
+                )
+                env.ssr_rewards.feet_stance_time[:] = torch.tensor(
+                    [0.0, cur_stance - env.step_dt], device=device
+                )
+                env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+                _, t_plat = env.ssr_rewards.compute_locomotion(env)
+                self.assertAlmostEqual(
+                    float(t_plat["feet_air_time"][0].item()),
+                    NO_AMP_FEET_AIR_TIME_WEIGHT,
+                    places=5,
+                )
 
-            # In-place marching before an obstacle (v_x = 0.0 under cmd_vx = 0.8) -> 0.0
+            # In-place marching (v_x = 0 under cmd_vx = 0.8) -> 0.0
             stall_state = base_state.clone()
             stall_state[:, 7] = 0.0
             robot.write_root_state_to_sim(stall_state)
@@ -631,7 +644,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             _, t_stall_air = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_stall_air["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Pure in-place turning (cmd = [0, 0, 0.8], omega_z = 0.8) still earns full +0.40
+            # Pure in-place turning (cmd = [0, 0, 0.8], omega_z = 0.8) earns full plateau +0.30
             turn_state = base_state.clone()
             turn_state[:, 7:10] = 0.0
             turn_state[:, 12] = 0.8
@@ -640,12 +653,14 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             env.sim.forward()
             env.scene.update(dt=0.0)
             env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.8], device=device)
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.30], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.28, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.28], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_turn = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(
-                float(t_turn["feet_air_time"][0].item()), NO_AMP_FEET_AIR_TIME_WEIGHT, places=5
+                float(t_turn["feet_air_time"][0].item()),
+                NO_AMP_FEET_AIR_TIME_WEIGHT,
+                places=5,
             )
 
             # Restore forward velocity & command for boundary checks
@@ -655,43 +670,67 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             env.scene.update(dt=0.0)
             env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
 
-            # Flamingo overly long swing (cur_air = 0.40 >= 0.40) -> 0.0
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.38, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
-            env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
-            _, t_flam = env.ssr_rewards.compute_locomotion(env)
-            self.assertAlmostEqual(float(t_flam["feet_air_time"][0].item()), 0.0, places=5)
-
-            # Single-leg marching (cur_stance = 0.50 >= 0.50) -> 0.0
+            # Single-leg hopping cap (cur_stance = 1.22 >= 1.20) -> 0.0
             env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.48], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 1.20], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_march = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_march["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Double flight (no stance) and double stance -> 0.0
+            # Double flight (bunny-hopping) BEFORE initial spawn contact -> 0.0; AFTER contact -> -0.80
+            env.ssr_rewards.has_foot_contact[:] = False
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.30], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([False, False], device=device)
+            _, t_spawn_hop = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(t_spawn_hop["feet_air_time"][0].item()), 0.0, places=5)
+
+            env.ssr_rewards.has_foot_contact[:] = True
             env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.30], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, False], device=device)
             _, t_hop = env.ssr_rewards.compute_locomotion(env)
-            self.assertAlmostEqual(float(t_hop["feet_air_time"][0].item()), 0.0, places=5)
+            self.assertAlmostEqual(
+                float(t_hop["feet_air_time"][0].item()),
+                -NO_AMP_DOUBLE_FLIGHT_PENALTY,
+                places=5,
+            )
 
             env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
             _, t_ds = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_ds["feet_air_time"][0].item()), 0.0, places=5)
 
-            # Zero-command standing -> 0.0 even if one foot is airborne
-            env.ssr_commands.set_fixed_command(0.0, 0.0)
-            env.ssr_commands.update(
-                0.0,
-                robot.data.root_link_quat_w,
-                env.ssr_curriculum.terrain_types,
-                env.ssr_curriculum.omnidirectional_mask,
-            )
-            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.30, 0.0], device=device)
-            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.20], device=device)
+            # Zero-command normal swing (0.30 s <= 0.70 s) -> 0.0
+            env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.0], device=device)
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.28, 0.0], device=device)
+            env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.28], device=device)
             env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
             _, t_zero = env.ssr_rewards.compute_locomotion(env)
             self.assertAlmostEqual(float(t_zero["feet_air_time"][0].item()), 0.0, places=5)
+
+            # Long-swing upper bound (> 0.70 s): dense airborne penalty active on moving AND zero cmds
+            expected_long = -NO_AMP_AIR_TIME_LONG_WEIGHT * (0.85 - NO_AMP_AIR_TIME_MAX)
+            for cmd_vec in ([0.8, 0.0, 0.0], [0.0, 0.0, 0.0]):
+                env.ssr_commands.commands[:] = torch.tensor(cmd_vec, device=device)
+                env.ssr_rewards.prev_contacts[:] = torch.tensor([False, True], device=device)
+                env.ssr_rewards.feet_air_time[:] = torch.tensor([0.83, 0.0], device=device)
+                env.ssr_rewards.feet_stance_time[:] = torch.tensor([0.0, 0.40], device=device)
+                env.foot_contacts_binary[:] = torch.tensor([False, True], device=device)
+                _, t_flam = env.ssr_rewards.compute_locomotion(env)
+                self.assertAlmostEqual(
+                    float(t_flam["feet_air_time"][0].item()), expected_long, places=4
+                )
+
+            # Double flight past 0.70 s stacks both-feet excess AND double-flight penalty
+            env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+            env.ssr_rewards.has_foot_contact[:] = True
+            env.ssr_rewards.feet_air_time[:] = torch.tensor([0.78, 0.78], device=device)
+            env.foot_contacts_binary[:] = torch.tensor([False, False], device=device)
+            _, t_dbl_long = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(
+                float(t_dbl_long["feet_air_time"][0].item()),
+                -2.0 * NO_AMP_AIR_TIME_LONG_WEIGHT * (0.80 - NO_AMP_AIR_TIME_MAX)
+                - NO_AMP_DOUBLE_FLIGHT_PENALTY,
+                places=4,
+            )
 
             # (b) use_amp=True: pure SSR Table 6 (20 terms, penalize excess air time > 0.4 s at touchdown)
             env.ssr_rewards.use_amp = True
@@ -1308,7 +1347,8 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
 
             env.ssr_commands.commands[0] = torch.tensor([0.50, 0.18, 0.70], device=device)
             env.ssr_commands.commands[1] = torch.tensor([0.50, -0.18, -0.70], device=device)
-            # Mirror contact & timer state (swap right <-> left)
+            # Mirror contact & timer state (swap right <-> left); test active positive plateau AND upper excess
+            env.ssr_rewards.has_foot_contact[:] = True
             env.ssr_rewards.prev_contacts[0] = torch.tensor([False, True], device=device)
             env.ssr_rewards.prev_contacts[1] = torch.tensor([True, False], device=device)
             env.ssr_rewards.feet_air_time[0] = torch.tensor([0.24, 0.0], device=device)
@@ -1328,6 +1368,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             env.foot_contact_forces_w.zero_()
 
             tot_air, terms_air = env.ssr_rewards.compute_locomotion(env)
+            self.assertGreater(float(terms_air["feet_air_time"][0].item()), 0.1)
             for name, val in terms_air.items():
                 self.assertAlmostEqual(
                     float(val[0].item()),
@@ -1337,10 +1378,29 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 )
             self.assertAlmostEqual(float(tot_air[0].item()), float(tot_air[1].item()), places=4)
 
-            # Also check touchdown step (triggers no_amp_foot_clearance) for exact C2 symmetry
+            # Check airborne excess (> 0.70 s) for exact C2 symmetry
+            env.ssr_rewards.feet_air_time[0] = torch.tensor([0.78, 0.0], device=device)
+            env.ssr_rewards.feet_air_time[1] = torch.tensor([0.0, 0.78], device=device)
+            tot_long, terms_long = env.ssr_rewards.compute_locomotion(env)
+            self.assertLess(float(terms_long["feet_air_time"][0].item()), -0.1)
+            self.assertAlmostEqual(
+                float(terms_long["feet_air_time"][0].item()),
+                float(terms_long["feet_air_time"][1].item()),
+                places=4,
+            )
+            self.assertAlmostEqual(float(tot_long[0].item()), float(tot_long[1].item()), places=4)
+
+            # Also check touchdown step (triggering no_amp_foot_clearance & contact_slippage) for exact C2 symmetry
+            env.ssr_rewards.prev_contacts[0] = torch.tensor([False, True], device=device)
+            env.ssr_rewards.prev_contacts[1] = torch.tensor([True, False], device=device)
+            env.ssr_rewards.feet_air_time[0] = torch.tensor([0.10, 0.0], device=device)
+            env.ssr_rewards.feet_air_time[1] = torch.tensor([0.0, 0.10], device=device)
+            env.ssr_rewards.feet_peak_clearance[0] = torch.tensor([0.035, 0.0], device=device)
+            env.ssr_rewards.feet_peak_clearance[1] = torch.tensor([0.0, 0.035], device=device)
             env.foot_contacts_binary[0] = torch.tensor([True, True], device=device)
             env.foot_contacts_binary[1] = torch.tensor([True, True], device=device)
             tot_td, terms_td = env.ssr_rewards.compute_locomotion(env)
+            self.assertAlmostEqual(float(terms_td["feet_air_time"][0].item()), 0.0, places=5)
             self.assertLess(float(terms_td["no_amp_foot_clearance"][0].item()), -0.1)
             for name, val in terms_td.items():
                 self.assertAlmostEqual(

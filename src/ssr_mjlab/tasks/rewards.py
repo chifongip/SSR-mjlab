@@ -31,10 +31,13 @@ MIN_FEET_DISTANCE_Y: float = 0.22
 SUPPORT_EPS_H: float = 0.03
 
 # Conditional No-AMP proxy guidance constants (active ONLY when use_amp=False)
-BIPED_AIR_TIME_MIN: float = 0.12  # filters 4.5 Hz choppy stepping
-BIPED_AIR_TIME_PEAK: float = 0.32  # linear ramp reaches 1.0 at 0.32 s (~2.5-3.0 Hz natural cadence)
-BIPED_MAX_STANCE_TIME: float = 0.50  # matches TARGET_AIR_TIME (0.40 s) + double support; blocks flamingo
-NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.40
+NO_AMP_AIR_TIME_MIN: float = 0.12  # rejects 0.06-0.10 s uneven bunny-hop landings & 5 Hz shuffling with zero 0+ moat
+NO_AMP_AIR_TIME_PEAK: float = 0.22  # 1.75x stronger early alternating gradient than 0.12->0.32 s while staying flatter
+NO_AMP_AIR_TIME_MAX: float = 0.70  # removes 0.40 s low-speed stair cliff (covers L13@0.3 0.66 s & 0.8 m gaps)
+NO_AMP_STANCE_TIME_MAX: float = 1.20  # permits slow DS weight transfer (up to T_step=1.2 s) while blocking 1-leg hopping
+NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.35  # breaks C2 bunny-hopping cleanly; slow stair alternating beats step-to
+NO_AMP_AIR_TIME_LONG_WEIGHT: float = 2.0  # dense airborne penalty (> 0.70 s) blocks flamingo across all cmds
+NO_AMP_DOUBLE_FLIGHT_PENALTY: float = 0.80  # kills C2 in-phase bunny-hopping (FL=0.30); <0.016/step on normal walking/gaps
 NO_AMP_LIN_VEL_FINE_WEIGHT: float = 0.50
 NO_AMP_SIGMA_V_FINE: float = 0.08  # relaxed from 0.05 to preserve natural +/-0.12 m/s bipedal sway
 NO_AMP_STALL_RATIO_DEADBAND: float = 0.60  # zero stall penalty during normal walking (v_proj >= 0.6 * cmd)
@@ -108,6 +111,7 @@ class SsrRewardComputer:
         self.feet_stance_time = torch.zeros(num_envs, 2, device=self.device)
         self.feet_peak_clearance = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
+        self.has_foot_contact = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
         self.last_rho_stance = torch.zeros(num_envs, 2, device=self.device)
         window_steps = max(1, round(0.2 / step_dt))  # 10 steps for 0.2 s
         self._single_support_hist = torch.zeros(
@@ -133,6 +137,7 @@ class SsrRewardComputer:
         self.feet_stance_time[env_ids] = 0.0
         self.feet_peak_clearance[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
+        self.has_foot_contact[env_ids] = False
         self.last_rho_stance[env_ids] = 0.0
         self._single_support_hist[env_ids] = False
 
@@ -250,8 +255,12 @@ class SsrRewardComputer:
             air_excess = (self.feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
             terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
         else:
-            # No-AMP progressive alternating swing ramp gated by actual command progress:
-            # rewards natural 0.32-0.40 s swings while blocking in-place marching before stairs/gaps.
+            # Model-free wide-plateau single-support swing reward (0.12->0.22->0.70 s) +
+            # dense airborne excess penalty (> 0.70 s):
+            # - 0.12 s floor rejects noisy 0.06-0.10 s bunny-hop landings & 5 Hz shuffling (zero 0+ moat).
+            # - 0.12->0.22 s ramp breaks C2 in-phase symmetry into genuine alternating single-leg swing.
+            # - 0.22->0.70 s plateau & stance<1.20 s eliminate the 0.40 s/0.50 s low-speed stair cliff.
+            # - Gated by move_progress to block in-place marching; dense >0.70 s penalty blocks flamingo.
             cmd_lin_norm = cmd[:, :2].norm(dim=-1)
             has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
             v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
@@ -268,22 +277,27 @@ class SsrRewardComputer:
                 contacts, cur_stance_time, torch.zeros_like(cur_stance_time)
             ).sum(dim=-1)
             air_ramp = (
-                (swing_air_t - BIPED_AIR_TIME_MIN)
-                / (BIPED_AIR_TIME_PEAK - BIPED_AIR_TIME_MIN)
+                (swing_air_t - NO_AMP_AIR_TIME_MIN)
+                / (NO_AMP_AIR_TIME_PEAK - NO_AMP_AIR_TIME_MIN)
             ).clamp(0.0, 1.0)
             valid_biped_swing = (
                 single_contact
                 & (~is_zero_cmd)
-                & (swing_air_t > BIPED_AIR_TIME_MIN)
-                & (swing_air_t < TARGET_AIR_TIME)
-                & (stance_t < BIPED_MAX_STANCE_TIME)
+                & (swing_air_t > NO_AMP_AIR_TIME_MIN)
+                & (swing_air_t < NO_AMP_AIR_TIME_MAX)
+                & (stance_t < NO_AMP_STANCE_TIME_MAX)
             )
-            terms["feet_air_time"] = (
+            swing_bonus = (
                 NO_AMP_FEET_AIR_TIME_WEIGHT
                 * air_ramp
                 * move_progress
                 * valid_biped_swing.to(torch.float32)
             )
+            long_excess = (cur_air_time - NO_AMP_AIR_TIME_MAX).clamp(min=0.0)
+            long_pen = -NO_AMP_AIR_TIME_LONG_WEIGHT * long_excess.sum(dim=-1)
+            both_air = (~contacts).all(dim=-1) & self.has_foot_contact.any(dim=-1)
+            double_flight_pen = -NO_AMP_DOUBLE_FLIGHT_PENALTY * both_air.to(torch.float32)
+            terms["feet_air_time"] = swing_bonus + long_pen + double_flight_pen
         f_xy = foot_force_w[:, :, :2].norm(dim=-1)
         f_z = foot_force_w[:, :, 2].abs()
         terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
@@ -327,12 +341,13 @@ class SsrRewardComputer:
                 (clear_deficit ** 2) * first_contact * had_swing * is_moving
             ).sum(dim=-1)
 
-        # Advance per-foot air, stance, and peak clearance trackers
+        # Advance per-foot air, stance, peak clearance, and contact history trackers
         self.feet_air_time = cur_air_time
         self.feet_stance_time = cur_stance_time
         self.feet_peak_clearance = torch.where(
             contacts, torch.zeros_like(peak_clear), peak_clear
         )
+        self.has_foot_contact |= contacts
         self.prev_contacts.copy_(contacts)
 
         total_l = torch.stack(list(terms.values()), dim=0).sum(dim=0)
