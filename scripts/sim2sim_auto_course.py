@@ -2,8 +2,8 @@
 
 Usage::
 
-    ./mjlab-env.sh run python scripts/sim2sim_auto_course.py /path/to/policy.onnx
-    ./mjlab-env.sh run python scripts/sim2sim_auto_course.py /path/to/model.pt --record
+    ./sim2sim-env.sh run python scripts/sim2sim_auto_course.py /path/to/policy.onnx
+    ./sim2sim-env.sh run python scripts/sim2sim_auto_course.py /path/to/model.pt --record
     ./mjlab-env.sh run python scripts/sim2sim_auto_course.py /path/to/model.pt --viewer --record
 """
 
@@ -16,106 +16,55 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 import argparse  # noqa: E402
 from collections import deque  # noqa: E402
-from dataclasses import dataclass  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 from pathlib import Path  # noqa: E402
-import subprocess  # noqa: E402
-import sys  # noqa: E402
 import tempfile  # noqa: E402
-import time  # noqa: E402
 
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
-import onnxruntime as ort  # noqa: E402
-from PIL import Image, ImageDraw, ImageFont  # noqa: E402
-from scipy.spatial.transform import Rotation  # noqa: E402
 
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
-    ACTION_CLIP,
-    CANONICAL_JOINT_NAMES,
     CONTROL_DECIMATION,
-    DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
-    DEFAULT_ROOT_QUAT_WXYZ,
     EFFORT_LIMITS_NM,
-    FOOT_SOLE_SITE_NAMES,
     JOINT_KD,
     JOINT_KP,
-    JOINT_SCALE,
-    NUM_ACTIONS,
-    OBS_CLIP,
-    OBS_SCALE_ANG_VEL,
-    OBS_SCALE_CMD,
-    OBS_SCALE_DOF_POS,
-    OBS_SCALE_DOF_VEL,
-    OBS_SCALE_PREV_ACTION,
     PHYSICS_DT,
-    TERMINATION_EXCLUDED_BODIES,
-    WAIST_CAMERA_MOUNT,
 )
-from ssr_mjlab.robots.x2_ultra.model import build_x2_ultra_spec  # noqa: E402
-from ssr_mjlab.terrains.config import TERRAIN_GEOM_GROUP  # noqa: E402
-from ssr_mjlab.terrains.generators import (  # noqa: E402
-    _TERRAIN_COLORS,
-    _add_box_geom,
-    _build_rough_slope,
-    _build_stairs,
+from ssr_mjlab.sim2sim.depth import CROP_SIZE, MujocoDepthCamera  # noqa: E402
+from ssr_mjlab.sim2sim.policy import (  # noqa: E402
+    SsrOnnxRunner as SsrSim2SimPolicy,
+    resolve_onnx_model as _resolve_onnx_model,
+)
+from ssr_mjlab.sim2sim.rate_limiter import RateLimiter  # noqa: E402
+from ssr_mjlab.sim2sim.scene import (  # noqa: E402
+    DEPTH_CAMERA_NAME as _DEPTH_CAMERA_NAME,
+    TERRAIN_SECTIONS,
+    CourseModelInfo,
+    add_camera_frustum_to_scene,
+    build_auto_course_model,
+    composite_overlay as _composite_overlay,
+    configure_render_options as _configure_render_options,
+    depth_to_overlay_rgb,
+    quat_rotate_inverse,
+    reset_robot_to_standing,
+    substep_max_illegal_force as _substep_max_illegal_force,
 )
 
-# Straight-line +X 5-category SSR validation course bounds (total ~30 m).
-TERRAIN_SECTIONS: tuple[tuple[str, float, float], ...] = (
-    ("slope", 1.50, 7.50),
-    ("stairs", 8.50, 11.80),
-    ("discrete", 12.80, 16.80),
-    ("gap", 17.80, 22.15),
-    ("platform", 23.15, 29.15),
-)
-
-_COURSE_HALF_WIDTH: float = 2.0
-_BORDER_WIDTH: float = 8.0
-_COURSE_X_MIN: float = -2.0
-_COURSE_X_MAX: float = 34.0
-_SLAB_BOT: float = -0.35
-_FLOOR_DEPTH: float = -2.0
-_FRICTION: float = 1.0
-
-_DEPTH_CAMERA_NAME: str = str(WAIST_CAMERA_MOUNT["site_name"])
-_RENDER_WIDTH: int = 64
-_RENDER_HEIGHT: int = 36
-_CROP_SIZE: int = int(WAIST_CAMERA_MOUNT["width"])  # 36
-_CROP_X0: int = (_RENDER_WIDTH - _CROP_SIZE) // 2  # 14 -> [14:50]
-
-_IDENTITY_MAT = np.eye(3, dtype=np.float64).ravel()
-_ZEROS_3 = np.zeros(3, dtype=np.float64)
-
-
-class RateLimiter:
-    """Real-time loop pacer for interactive MuJoCo viewer playback."""
-
-    def __init__(self, frequency_hz: float) -> None:
-        self.period = 1.0 / max(float(frequency_hz), 1e-6)
-        self._next_time = time.perf_counter()
-
-    def sleep(self) -> None:
-        self._next_time += self.period
-        now = time.perf_counter()
-        remaining = self._next_time - now
-        if remaining > 0.0:
-            time.sleep(remaining)
-        else:
-            self._next_time = now
-
-
-def quat_rotate_inverse(quat_wxyz: np.ndarray, vec: np.ndarray) -> np.ndarray:
-    """Rotate 3D vector ``vec`` from world frame into body frame defined by ``quat_wxyz``."""
-    w = float(quat_wxyz[0])
-    q_vec = np.asarray(quat_wxyz[1:4], dtype=np.float32)
-    v = np.asarray(vec, dtype=np.float32)
-    a = v * (2.0 * w * w - 1.0)
-    b = 2.0 * w * np.cross(q_vec, v)
-    c = 2.0 * float(np.dot(q_vec, v)) * q_vec
-    return (a - b + c).astype(np.float32, copy=False)
+__all__ = [
+    "CourseModelInfo",
+    "MujocoDepthCamera",
+    "RateLimiter",
+    "SsrSim2SimPolicy",
+    "TERRAIN_SECTIONS",
+    "add_camera_frustum_to_scene",
+    "build_arg_parser",
+    "build_auto_course_model",
+    "depth_to_overlay_rgb",
+    "quat_rotate_inverse",
+    "run",
+]
 
 
 def _quat_yaw(quat_wxyz: np.ndarray) -> float:
@@ -150,533 +99,6 @@ def _stage1_straight_line_command(
     vx = float(speed * math.cos(yaw))
     vy = float(-speed * math.sin(yaw))
     return (vx, vy, wz)
-
-
-def _configure_render_options(opt: mujoco.MjvOption, *, show_camera_viz: bool) -> None:
-    """Show robot visuals + SSR terrain group while hiding group-3 collision capsules."""
-    opt.geomgroup[0] = 1
-    opt.geomgroup[1] = 1
-    opt.geomgroup[2] = 1
-    opt.geomgroup[3] = 0
-    opt.geomgroup[TERRAIN_GEOM_GROUP] = 1
-    opt.flags[mujoco.mjtVisFlag.mjVIS_CAMERA] = int(show_camera_viz)
-
-
-def _add_scene_line(
-    scene: mujoco.MjvScene,
-    p1: np.ndarray,
-    p2: np.ndarray,
-    width: float,
-    rgba: tuple[float, float, float, float],
-) -> None:
-    if scene.ngeom >= scene.maxgeom:
-        return
-    geom = scene.geoms[scene.ngeom]
-    mujoco.mjv_initGeom(
-        geom,
-        mujoco.mjtGeom.mjGEOM_LINE,
-        _ZEROS_3,
-        _ZEROS_3,
-        _IDENTITY_MAT,
-        np.asarray(rgba, dtype=np.float32),
-    )
-    mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_LINE, width, p1, p2)
-    scene.ngeom += 1
-
-
-def add_camera_frustum_to_scene(
-    scene: mujoco.MjvScene,
-    mj_model: mujoco.MjModel,
-    mj_data: mujoco.MjData,
-    camera_name: str,
-    aspect: float = 1.0,
-    frustum_depth: float = 0.25,
-) -> None:
-    """Draw the policy-cropped camera frustum and optical axis into ``scene``."""
-    cam_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name)
-    if cam_id < 0 or scene.ngeom + 9 > scene.maxgeom:
-        return
-
-    cpos = mj_data.cam_xpos[cam_id]
-    cmat = mj_data.cam_xmat[cam_id].reshape(3, 3)
-    half_h = frustum_depth * math.tan(math.radians(float(mj_model.cam_fovy[cam_id])) * 0.5)
-    half_w = half_h * aspect
-    corners = [
-        cpos + cmat @ np.array((sx * half_w, sy * half_h, -frustum_depth), dtype=np.float64)
-        for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
-    ]
-    frustum_rgba = (0.2, 0.95, 0.35, 0.85)
-    for idx in range(4):
-        _add_scene_line(scene, cpos, corners[idx], 2.0, frustum_rgba)
-        _add_scene_line(scene, corners[idx], corners[(idx + 1) % 4], 2.0, frustum_rgba)
-
-    axis_end = cpos + cmat @ np.array((0.0, 0.0, -frustum_depth), dtype=np.float64)
-    _add_scene_line(scene, cpos, axis_end, 2.5, (1.0, 0.35, 0.25, 0.9))
-
-
-def depth_to_overlay_rgb(
-    depth_norm: np.ndarray,
-    scale: int = 4,
-    velocities: tuple[float, float, float] | None = None,
-) -> np.ndarray:
-    """Convert normalized SSR depth ``[H, W]`` in ``[0, 1]`` to an RGB uint8 HUD overlay."""
-    gray = np.round(np.clip(np.asarray(depth_norm, dtype=np.float32), 0.0, 1.0) * 255.0).astype(
-        np.uint8
-    )
-    if scale > 1:
-        gray = np.repeat(np.repeat(gray, scale, axis=0), scale, axis=1)
-    rgb = np.repeat(gray[:, :, None], 3, axis=2)
-
-    if velocities is not None:
-        vx, vy, vyaw = velocities
-        footer_h = 74
-        footer = Image.new("RGB", (rgb.shape[1], footer_h), (24, 28, 34))
-        draw = ImageDraw.Draw(footer)
-        font = ImageFont.load_default()
-        draw.text((8, 6), "Command Vel", fill=(150, 210, 255), font=font)
-        draw.text((8, 24), f"vx  : {vx:+.2f} m/s", fill=(235, 240, 245), font=font)
-        draw.text((8, 40), f"vy  : {vy:+.2f} m/s", fill=(235, 240, 245), font=font)
-        draw.text((8, 56), f"vyaw: {vyaw:+.2f} r/s", fill=(235, 240, 245), font=font)
-        footer_arr = np.array(footer, dtype=np.uint8)
-        footer_arr[0, :, :] = 140
-        rgb = np.concatenate((rgb, footer_arr), axis=0)
-
-    rgb[0, :, :] = 200
-    rgb[-1, :, :] = 200
-    rgb[:, 0, :] = 200
-    rgb[:, -1, :] = 200
-    return rgb
-
-
-def _composite_overlay(
-    frame_rgb: np.ndarray,
-    depth_norm: np.ndarray,
-    cmd_vel: tuple[float, float, float],
-) -> np.ndarray:
-    out = np.array(frame_rgb, copy=True)
-    ov = depth_to_overlay_rgb(depth_norm, scale=4, velocities=cmd_vel)
-    oh, ow = ov.shape[:2]
-    fh, fw = out.shape[:2]
-    margin = 12
-    if fw >= ow + margin and fh >= oh + margin:
-        out[margin : margin + oh, fw - ow - margin : fw - margin] = ov
-    return out
-
-
-@dataclass(frozen=True)
-class CourseModelInfo:
-    """Compiled MuJoCo model paired with canonical joint/body/site index lookups."""
-
-    mj_model: mujoco.MjModel
-    qpos_adr: np.ndarray  # [21] indices into mj_data.qpos
-    dof_adr: np.ndarray  # [21] indices into mj_data.qvel
-    torso_body_id: int
-    terrain_body_id: int
-    foot_site_ids: tuple[int, ...]
-    excluded_contact_body_ids: frozenset[int]
-
-
-def build_auto_course_model(*, seed: int = 42) -> CourseModelInfo:
-    """Build pure-MuJoCo 21-DoF X2 Ultra + 5-category +X SSR obstacle course."""
-    spec = build_x2_ultra_spec()
-
-    # Match MJLab MujocoCfg + SsrEnvCfg physics solver settings.
-    spec.option.timestep = PHYSICS_DT
-    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.option.solver = mujoco.mjtSolver.mjSOL_NEWTON
-    spec.option.iterations = 100
-    spec.option.ls_iterations = 50
-    spec.option.tolerance = 1e-8
-    spec.option.impratio = 1.0
-
-    # Ensure sufficient offscreen framebuffer & depth near/far range (0.02 m .. 100 m).
-    spec.stat.extent = 2.0
-    spec.visual.map.znear = 0.01
-    spec.visual.map.zfar = 50.0
-    spec.visual.global_.offwidth = max(int(spec.visual.global_.offwidth), 1280)
-    spec.visual.global_.offheight = max(int(spec.visual.global_.offheight), 720)
-    spec.visual.scale.camera = 0.02
-    spec.visual.headlight.diffuse = [0.65, 0.65, 0.65]
-    spec.visual.headlight.ambient = [0.30, 0.30, 0.30]
-    spec.visual.headlight.specular = [0.10, 0.10, 0.10]
-
-    # Add 21 motor actuators in exact CANONICAL_JOINT_NAMES order.
-    for name, effort in zip(CANONICAL_JOINT_NAMES, EFFORT_LIMITS_NM, strict=True):
-        spec.add_actuator(
-            name=name,
-            target=name,
-            trntype=mujoco.mjtTrn.mjTRN_JOINT,
-            ctrllimited=True,
-            ctrlrange=[-float(effort), float(effort)],
-        )
-
-    # Attach MuJoCo <camera> aligned 1-to-1 with waist_depth_camera site (+X forward -> -Z_cam).
-    pitch_rad = math.radians(float(WAIST_CAMERA_MOUNT["pitch_down_deg"]))
-    r_site = Rotation.from_euler("y", pitch_rad).as_matrix()
-    r_cam = np.column_stack((-r_site[:, 1], r_site[:, 2], -r_site[:, 0]))
-    q_xyzw = Rotation.from_matrix(r_cam).as_quat()
-    quat_wxyz = [float(q_xyzw[3]), float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2])]
-    spec.body(str(WAIST_CAMERA_MOUNT["parent_body"])).add_camera(
-        name=_DEPTH_CAMERA_NAME,
-        pos=list(WAIST_CAMERA_MOUNT["pos"]),  # type: ignore[arg-type]
-        quat=quat_wxyz,
-        fovy=float(WAIST_CAMERA_MOUNT["nominal_vfov_deg"]),
-    )
-
-    # Lighting and course terrain geometry.
-    spec.add_texture(
-        name="ssr_skybox",
-        type=mujoco.mjtTexture.mjTEXTURE_SKYBOX,
-        builtin=mujoco.mjtBuiltin.mjBUILTIN_GRADIENT,
-        rgb1=[0.35, 0.52, 0.72],
-        rgb2=[0.06, 0.08, 0.12],
-        width=256,
-        height=1536,
-    )
-    spec.worldbody.add_light(
-        pos=[15.0, -6.0, 12.0],
-        dir=[-0.2, 0.25, -1.0],
-        diffuse=[0.7, 0.7, 0.7],
-        type=mujoco.mjtLightType.mjLIGHT_DIRECTIONAL,
-    )
-
-    terrain_body = spec.worldbody.add_body(name="ssr_terrain", pos=[0.0, 0.0, 0.0])
-    ty0, ty1 = -_COURSE_HALF_WIDTH, _COURSE_HALF_WIDTH
-    rng = np.random.default_rng(seed)
-    dummy_grid = np.zeros((1, 1), dtype=np.float32)
-
-    border_rgba = _TERRAIN_COLORS["border"]
-    # Single flat surrounding ground level at z = 0.0 m on all 4 sides of the course.
-    full_x0 = _COURSE_X_MIN - _BORDER_WIDTH
-    full_x1 = _COURSE_X_MAX + _BORDER_WIDTH
-    full_y0 = ty0 - _BORDER_WIDTH
-    full_y1 = ty1 + _BORDER_WIDTH
-    for bx0, bx1, by0, by1 in (
-        (full_x0, _COURSE_X_MIN, full_y0, full_y1),
-        (_COURSE_X_MAX, full_x1, full_y0, full_y1),
-        (_COURSE_X_MIN, _COURSE_X_MAX, full_y0, ty0),
-        (_COURSE_X_MIN, _COURSE_X_MAX, ty1, full_y1),
-    ):
-        _add_box_geom(
-            terrain_body, bx0, bx1, by0, by1, _SLAB_BOT, 0.0, border_rgba, _FRICTION
-        )
-
-    # Flat pads: start (-2.00..1.50), transitions between sections, and finish (29.15..34.00).
-    for px0, px1, rgba in (
-        (_COURSE_X_MIN, 1.50, _TERRAIN_COLORS["slope"]),
-        (7.50, 8.50, _TERRAIN_COLORS["stairs"]),
-        (11.80, 12.80, _TERRAIN_COLORS["discrete"]),
-        (16.80, 17.80, _TERRAIN_COLORS["gap"]),
-        (22.15, 23.15, _TERRAIN_COLORS["platform"]),
-        (29.15, _COURSE_X_MAX, _TERRAIN_COLORS["platform"]),
-    ):
-        _add_box_geom(terrain_body, px0, px1, ty0, ty1, _SLAB_BOT, 0.0, rgba, _FRICTION)
-
-    # 1. Slope (1.50..7.50): 12 deg up/down ramp with +/- 1.5 cm continuous hfield roughness.
-    _build_rough_slope(
-        spec,
-        terrain_body,
-        dummy_grid,
-        1e6,
-        1e6,
-        1.0,
-        1.50,
-        7.50,
-        ty0,
-        ty1,
-        crest_z=2.0 * math.tan(math.radians(12.0)),
-        amp=0.015,
-        grid_spacing=0.05,
-        noise_scale=0.10,
-        edge_taper=0.15,
-        rgba=_TERRAIN_COLORS["slope"],
-        friction=_FRICTION,
-        rng=rng,
-        hfield_name="ssr_auto_course_slope",
-    )
-
-    # 2. Stairs (8.50..11.80): 4 steps up (0.15 m rise, 0.30 m tread -> 0.60 m), 0.90 m landing, 4 down.
-    _build_stairs(
-        terrain_body,
-        dummy_grid,
-        1e6,
-        1e6,
-        1.0,
-        8.50,
-        11.80,
-        ty0,
-        ty1,
-        tread=0.30,
-        rise=0.15,
-        slab_bot=_SLAB_BOT,
-        rgba=_TERRAIN_COLORS["stairs"],
-        friction=_FRICTION,
-        down_first=False,
-    )
-
-    # 3. Discrete (12.80..16.80): 0.50 m x 0.50 m blocks with +/- 6 cm (12 cm span) height variation.
-    disc_rgba = _TERRAIN_COLORS["discrete"]
-    for ix in range(8):
-        for iy in range(8):
-            bx0 = 12.80 + ix * 0.50
-            by0 = ty0 + iy * 0.50
-            z_top = float(rng.uniform(-0.06, 0.06))
-            z_bot = min(_FLOOR_DEPTH, z_top - 0.25)
-            _add_box_geom(
-                terrain_body, bx0, bx0 + 0.50, by0, by0 + 0.50, z_bot, z_top, disc_rgba, _FRICTION
-            )
-
-    # 4. Gap (17.80..22.15): 0.40 m and 0.55 m gaps (0.45 m deep) with 1.20 m bridge.
-    gap_rgba = _TERRAIN_COLORS["gap"]
-    gap_d = 0.45
-    for gx0, gx1 in ((17.80, 18.60), (19.00, 20.20), (20.75, 22.15)):
-        _add_box_geom(terrain_body, gx0, gx1, ty0, ty1, -gap_d - 0.25, 0.0, gap_rgba, _FRICTION)
-    for px0, px1 in ((18.60, 19.00), (20.20, 20.75)):
-        _add_box_geom(
-            terrain_body, px0, px1, ty0, ty1, -gap_d - 0.25, -gap_d, border_rgba, _FRICTION
-        )
-
-    # 5. Platform (23.15..29.15): 0.25 m and 0.35 m raised platforms separated by 2.0 m flat ground.
-    plat_rgba = _TERRAIN_COLORS["platform"]
-    _add_box_geom(terrain_body, 23.15, 25.15, ty0, ty1, _SLAB_BOT, 0.25, plat_rgba, _FRICTION)
-    _add_box_geom(terrain_body, 25.15, 27.15, ty0, ty1, _SLAB_BOT, 0.0, plat_rgba, _FRICTION)
-    _add_box_geom(terrain_body, 27.15, 29.15, ty0, ty1, _SLAB_BOT, 0.35, plat_rgba, _FRICTION)
-
-    mj_model = spec.compile()
-    qpos_adr = np.empty(NUM_ACTIONS, dtype=np.int64)
-    dof_adr = np.empty(NUM_ACTIONS, dtype=np.int64)
-    for i, jname in enumerate(CANONICAL_JOINT_NAMES):
-        jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, jname)
-        if jid < 0:
-            raise ValueError(f"Canonical joint missing in compiled model: {jname}")
-        qpos_adr[i] = mj_model.jnt_qposadr[jid]
-        dof_adr[i] = mj_model.jnt_dofadr[jid]
-
-    torso_body_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
-    terrain_body_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "ssr_terrain")
-    foot_site_ids = tuple(
-        mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SITE, sname)
-        for sname in FOOT_SOLE_SITE_NAMES
-    )
-    excluded_ids = frozenset(
-        bid
-        for bname in TERMINATION_EXCLUDED_BODIES
-        if (bid := mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, bname)) >= 0
-    )
-
-    return CourseModelInfo(
-        mj_model=mj_model,
-        qpos_adr=qpos_adr,
-        dof_adr=dof_adr,
-        torso_body_id=torso_body_id,
-        terrain_body_id=terrain_body_id,
-        foot_site_ids=foot_site_ids,
-        excluded_contact_body_ids=excluded_ids,
-    )
-
-
-class MujocoDepthCamera:
-    """Offscreen 64x36 -> 36x36 cropped metric depth renderer matching SSR Appendix D."""
-
-    def __init__(self, mj_model: mujoco.MjModel, camera_name: str) -> None:
-        self.mj_model = mj_model
-        self.camera_name = camera_name
-        if mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name) < 0:
-            raise ValueError(f"Camera not found in MuJoCo model: {camera_name}")
-        self.depth_min = float(WAIST_CAMERA_MOUNT["depth_min_m"])
-        self.depth_max = float(WAIST_CAMERA_MOUNT["depth_max_m"])
-        self._opt = mujoco.MjvOption()
-        mujoco.mjv_defaultOption(self._opt)
-        _configure_render_options(self._opt, show_camera_viz=False)
-        self._renderer: mujoco.Renderer | None = None
-
-    def render_normalized(self, mj_data: mujoco.MjData) -> np.ndarray:
-        """Return ``(36, 36)`` float32 normalized depth in ``[0.0, 1.0]``."""
-        if self._renderer is None:
-            self._renderer = mujoco.Renderer(
-                self.mj_model, height=_RENDER_HEIGHT, width=_RENDER_WIDTH
-            )
-            self._renderer.enable_depth_rendering()
-        self._renderer.update_scene(mj_data, camera=self.camera_name, scene_option=self._opt)
-        depth_full = self._renderer.render()
-        depth_crop = np.asarray(
-            depth_full[:, _CROP_X0 : _CROP_X0 + _CROP_SIZE], dtype=np.float32
-        )
-        depth_m = np.where(
-            (~np.isfinite(depth_crop)) | (depth_crop <= 0.0), self.depth_max, depth_crop
-        )
-        depth_m = np.clip(depth_m, self.depth_min, self.depth_max)
-        denom = max(self.depth_max - self.depth_min, 1e-6)
-        return ((depth_m - self.depth_min) / denom).astype(np.float32, copy=False)
-
-    def release(self) -> None:
-        if self._renderer is not None:
-            self._renderer.close()
-            self._renderer = None
-
-
-class SsrSim2SimPolicy:
-    """Pure ONNX Runtime 50 Hz SSR inference wrapper with 5-frame history and GRU state."""
-
-    def __init__(self, model_path: Path, *, action_delay: int = 0) -> None:
-        if action_delay < 0:
-            raise ValueError(f"action_delay must be >= 0, got {action_delay}")
-        self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-        inputs = {inp.name: inp for inp in self.session.get_inputs()}
-        expected_inputs = {"proprio_history", "depth", "gru_h_in"}
-        if set(inputs) != expected_inputs:
-            raise ValueError(
-                f"ONNX model {model_path} inputs {sorted(inputs)} do not match "
-                f"SSR contract {sorted(expected_inputs)}"
-            )
-        outputs = {out.name for out in self.session.get_outputs()}
-        expected_outputs = {"action_mean", "gru_h_out"}
-        if not expected_outputs.issubset(outputs):
-            raise ValueError(
-                f"ONNX model {model_path} outputs {sorted(outputs)} missing {sorted(expected_outputs)}"
-            )
-
-        self.history_len = int(inputs["proprio_history"].shape[1])
-        self.gru_dim = int(inputs["gru_h_in"].shape[1])
-        self.default_q = np.asarray(DEFAULT_JOINT_POS, dtype=np.float32)
-        self.action_scale = np.asarray(JOINT_SCALE, dtype=np.float32)
-        self.cmd_scale = np.asarray(OBS_SCALE_CMD, dtype=np.float32)
-        self.action_delay = int(action_delay)
-
-        self.gru_h = np.zeros((1, self.gru_dim), dtype=np.float32)
-        self.proprio_history = np.zeros((1, self.history_len, 72), dtype=np.float32)
-        self.last_action = np.zeros(NUM_ACTIONS, dtype=np.float32)
-        self._action_queue: deque[np.ndarray] = deque(maxlen=self.action_delay + 1)
-        self._history_initialized = False
-
-    def reset(self) -> None:
-        self.gru_h.fill(0.0)
-        self.proprio_history.fill(0.0)
-        self.last_action.fill(0.0)
-        self._action_queue.clear()
-        self._history_initialized = False
-
-    def build_proprio(
-        self,
-        base_quat_wxyz: np.ndarray,
-        base_ang_vel_b: np.ndarray,
-        cmd_vel: tuple[float, float, float],
-        q_canon: np.ndarray,
-        dq_canon: np.ndarray,
-    ) -> np.ndarray:
-        """Build SSR 72-D proprioception matching ``ssr_mjlab.tasks.observations``."""
-        omega_b = np.asarray(base_ang_vel_b, dtype=np.float32) * float(OBS_SCALE_ANG_VEL)
-        g_b = quat_rotate_inverse(base_quat_wxyz, np.array([0.0, 0.0, -1.0], dtype=np.float32))
-        cmd = np.asarray(cmd_vel, dtype=np.float32) * self.cmd_scale
-        q_rel = (
-            np.asarray(q_canon, dtype=np.float32) - self.default_q
-        ) * float(OBS_SCALE_DOF_POS)
-        dq = np.asarray(dq_canon, dtype=np.float32) * float(OBS_SCALE_DOF_VEL)
-        prev_act = self.last_action * float(OBS_SCALE_PREV_ACTION)
-        proprio = np.concatenate((omega_b, g_b, cmd, q_rel, dq, prev_act), axis=0)
-        return np.clip(proprio, -float(OBS_CLIP), float(OBS_CLIP)).astype(np.float32, copy=False)
-
-    def infer_target_q(
-        self,
-        base_quat_wxyz: np.ndarray,
-        base_ang_vel_b: np.ndarray,
-        cmd_vel: tuple[float, float, float],
-        q_canon: np.ndarray,
-        dq_canon: np.ndarray,
-        depth: np.ndarray,
-    ) -> np.ndarray:
-        """Push current proprioception, step ONNX policy, and return 21-DoF target positions."""
-        proprio = self.build_proprio(base_quat_wxyz, base_ang_vel_b, cmd_vel, q_canon, dq_canon)
-        if not self._history_initialized:
-            self.proprio_history[0, :, :] = proprio[None, :]
-            self._history_initialized = True
-        else:
-            if self.history_len > 1:
-                self.proprio_history[:, :-1, :] = self.proprio_history[:, 1:, :]
-            self.proprio_history[:, -1, :] = proprio
-
-        depth_in = np.asarray(depth, dtype=np.float32).reshape(1, 1, _CROP_SIZE, _CROP_SIZE)
-        action_mean, gru_h_out = self.session.run(
-            ["action_mean", "gru_h_out"],
-            {
-                "proprio_history": self.proprio_history,
-                "depth": depth_in,
-                "gru_h_in": self.gru_h,
-            },
-        )
-        self.gru_h = np.asarray(gru_h_out, dtype=np.float32)
-        clipped = np.clip(action_mean[0], -float(ACTION_CLIP), float(ACTION_CLIP)).astype(
-            np.float32, copy=False
-        )
-        self.last_action[:] = clipped
-
-        if self.action_delay > 0:
-            self._action_queue.append(clipped.copy())
-            delayed = (
-                self._action_queue[0]
-                if len(self._action_queue) > self.action_delay
-                else np.zeros_like(clipped)
-            )
-        else:
-            delayed = clipped
-        return (self.default_q + delayed * self.action_scale).astype(np.float32, copy=False)
-
-
-def _resolve_onnx_model(model_path: Path, tmp_dir: Path) -> Path:
-    """Validate ``model_path``, auto-exporting ``.pt`` checkpoints via ``scripts/export_onnx.py``."""
-    if not model_path.exists():
-        raise SystemExit(f"Model file not found: {model_path}")
-    if model_path.suffix.lower() != ".pt":
-        return model_path
-
-    repo_root = Path(__file__).resolve().parents[1]
-    export_script = repo_root / "scripts" / "export_onnx.py"
-    if not export_script.exists():
-        raise SystemExit(
-            f"'{model_path.name}' is a PyTorch checkpoint; export it to .onnx first:\n"
-            f"  ./mjlab-env.sh run python scripts/export_onnx.py --checkpoint {model_path} --output policy.onnx"
-        )
-    py_exe = repo_root / ".venv" / "bin" / "python"
-    if not py_exe.exists():
-        py_exe = Path(sys.executable)
-
-    onnx_path = tmp_dir / f"{model_path.stem}.onnx"
-    cmd = [
-        str(py_exe),
-        str(export_script),
-        "--checkpoint",
-        str(model_path),
-        "--output",
-        str(onnx_path),
-    ]
-    print(f"[sim2sim] Auto-exporting {model_path.name} -> {onnx_path} ...")
-    subprocess.run(cmd, check=True)
-    return onnx_path
-
-
-def _substep_max_illegal_force(info: CourseModelInfo, mj_data: mujoco.MjData) -> float:
-    """Return max terrain contact force (N) on robot links outside ``TERMINATION_EXCLUDED_BODIES``."""
-    terrain_bodies = (0, info.terrain_body_id)
-    max_force = 0.0
-    force6 = np.zeros(6, dtype=np.float64)
-    mj_model = info.mj_model
-    for idx in range(mj_data.ncon):
-        contact = mj_data.contact[idx]
-        b1 = int(mj_model.geom_bodyid[contact.geom1])
-        b2 = int(mj_model.geom_bodyid[contact.geom2])
-        if b1 in terrain_bodies and b2 not in terrain_bodies:
-            robot_body = b2
-        elif b2 in terrain_bodies and b1 not in terrain_bodies:
-            robot_body = b1
-        else:
-            continue
-        if robot_body in info.excluded_contact_body_ids:
-            continue
-        mujoco.mj_contactForce(mj_model, mj_data, idx, force6)
-        fmag = float(np.linalg.norm(force6[:3]))
-        if fmag > max_force:
-            max_force = fmag
-    return max_force
 
 
 def _update_viewer(
@@ -745,12 +167,7 @@ def run(args: argparse.Namespace) -> dict:
 
     policy = SsrSim2SimPolicy(args.model, action_delay=args.action_delay)
     policy.reset()
-
-    mj_data.qpos[:3] = args.spawn
-    mj_data.qpos[3:7] = DEFAULT_ROOT_QUAT_WXYZ
-    mj_data.qpos[info.qpos_adr] = DEFAULT_JOINT_POS
-    mj_data.qvel[:] = 0.0
-    mujoco.mj_forward(mj_model, mj_data)
+    reset_robot_to_standing(info, mj_data, args.spawn)
 
     kp = np.asarray(JOINT_KP, dtype=np.float64)
     kd = np.asarray(JOINT_KD, dtype=np.float64)
@@ -761,7 +178,7 @@ def run(args: argparse.Namespace) -> dict:
     depth_buffer: deque[np.ndarray] = deque(maxlen=depth_delay + 1)
     depth_period_s = 1.0 / max(float(args.depth_fps), 1e-6)
     next_depth_time = 0.0
-    depth = np.ones((_CROP_SIZE, _CROP_SIZE), dtype=np.float32)
+    depth = np.ones((CROP_SIZE, CROP_SIZE), dtype=np.float32)
 
     video_path: Path | None = args.video
     if args.record and video_path is None:
@@ -853,7 +270,10 @@ def run(args: argparse.Namespace) -> dict:
 
             step_illegal_force = 0.0
             for _ in range(CONTROL_DECIMATION):
-                torque = kp * (q_target - mj_data.qpos[info.qpos_adr]) - kd * mj_data.qvel[info.dof_adr]
+                torque = (
+                    kp * (q_target - mj_data.qpos[info.qpos_adr])
+                    - kd * mj_data.qvel[info.dof_adr]
+                )
                 mj_data.ctrl[:] = np.clip(torque, -effort_limit, effort_limit)
                 mujoco.mj_step(mj_model, mj_data)
                 step_illegal_force = max(

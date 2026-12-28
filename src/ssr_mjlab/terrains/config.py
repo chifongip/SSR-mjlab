@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 # Exact SSR Appendix A.1 Table 3 semantic terrain families (5 types)
 TERRAIN_TYPES: tuple[str, ...] = ("slope", "stairs", "discrete", "gap", "platform")
@@ -95,6 +97,8 @@ def assign_terrain_columns(
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
     """Deterministically assign `num_envs` across the 7 terrain columns matching `proportions`."""
+    import torch
+
     weights = torch.tensor(proportions, dtype=torch.float64)
     if (
         weights.ndim != 1
