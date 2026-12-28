@@ -38,13 +38,17 @@ NO_AMP_STANCE_TIME_MAX: float = 1.20  # permits slow DS weight transfer (up to T
 NO_AMP_FEET_AIR_TIME_WEIGHT: float = 0.35  # breaks C2 bunny-hopping cleanly; slow stair alternating beats step-to
 NO_AMP_AIR_TIME_LONG_WEIGHT: float = 2.0  # dense airborne penalty (> 0.70 s) blocks flamingo across all cmds
 NO_AMP_DOUBLE_FLIGHT_PENALTY: float = 0.80  # kills C2 in-phase bunny-hopping (FL=0.30); <0.016/step on normal walking/gaps
+NO_AMP_AIR_TIME_SHORT_WEIGHT: float = 2.5  # touchdown penalty for premature <0.22 s micro-shuffles; 0.0 on normal >=0.22 s strides
 NO_AMP_LIN_VEL_FINE_WEIGHT: float = 0.50
 NO_AMP_SIGMA_V_FINE: float = 0.08  # relaxed from 0.05 to preserve natural +/-0.12 m/s bipedal sway
 NO_AMP_STALL_RATIO_DEADBAND: float = 0.60  # zero stall penalty during normal walking (v_proj >= 0.6 * cmd)
 NO_AMP_STALL_PENALTY_WEIGHT: float = 0.60
 NO_AMP_FEET_LATERAL_QUAD_WEIGHT: float = 25.0  # -0.01 at 20 cm, -0.12 at 15 cm, -0.30 at 11 cm
-NO_AMP_TARGET_CLEARANCE_M: float = 0.08  # 8 cm peak swing clearance (natural arc for 1.31 m robot)
-NO_AMP_FOOT_CLEARANCE_WEIGHT: float = 3.0  # evaluated at first_contact on peak height only (MJLab style)
+NO_AMP_TARGET_CLEARANCE_M: float = 0.05  # 5.0 cm one-sided min-sole threshold -> ~4.0-4.5 cm brisk walking equilibrium
+NO_AMP_FOOT_CLEARANCE_WEIGHT: float = 0.25  # velocity-weighted one-sided mid-swing clearance (MJLab style, multi-terrain safe)
+NO_AMP_CLEARANCE_VEL_CAP: float = 2.0  # m/s cap prevents penalty spikes during fast swings / gap leaps
+NO_AMP_SOLE_HALF_SPAN_X: float = 0.094  # exact half-span of foot4_collision [-0.056, +0.132] relative to sole x=+0.038
+NO_AMP_SOLE_CAPSULE_RADIUS: float = 0.015  # exact radius of foot sole capsules (world-Z sphere bottom = center_z - r)
 
 # Canonical hip yaw/roll pairs merged into no_amp_joint_posture (exact C2 symmetry)
 HIP_YAW_INDICES: tuple[int, int] = (2, 8)
@@ -109,7 +113,6 @@ class SsrRewardComputer:
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
         self.feet_stance_time = torch.zeros(num_envs, 2, device=self.device)
-        self.feet_peak_clearance = torch.zeros(num_envs, 2, device=self.device)
         self.prev_contacts = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
         self.has_foot_contact = torch.zeros(num_envs, 2, dtype=torch.bool, device=self.device)
         self.last_rho_stance = torch.zeros(num_envs, 2, device=self.device)
@@ -127,6 +130,14 @@ class SsrRewardComputer:
         )
         self._hip_yaw_idx = torch.tensor(HIP_YAW_INDICES, dtype=torch.long, device=self.device)
         self._hip_roll_idx = torch.tensor(HIP_ROLL_INDICES, dtype=torch.long, device=self.device)
+        self._sole_end_offsets = torch.tensor(
+            [
+                [-NO_AMP_SOLE_HALF_SPAN_X, 0.0, NO_AMP_SOLE_CAPSULE_RADIUS],
+                [NO_AMP_SOLE_HALF_SPAN_X, 0.0, NO_AMP_SOLE_CAPSULE_RADIUS],
+            ],
+            dtype=torch.float32,
+            device=self.device,
+        )  # [2, 3]: rear (heel) and front (toe) capsule end sphere centers relative to *_foot_sole
 
         self._quad_offsets, self._quad_weights = build_gaussian_quadrature_5x5(self.device)
 
@@ -135,7 +146,6 @@ class SsrRewardComputer:
             return
         self.feet_air_time[env_ids] = 0.0
         self.feet_stance_time[env_ids] = 0.0
-        self.feet_peak_clearance[env_ids] = 0.0
         self.prev_contacts[env_ids] = False
         self.has_foot_contact[env_ids] = False
         self.last_rho_stance[env_ids] = 0.0
@@ -194,7 +204,7 @@ class SsrRewardComputer:
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)
 
-        # Compute current-step air, stance, and peak swing clearance (preserving pre-step values for first_contact)
+        # Compute current-step air and stance timers (preserving pre-step values for first_contact)
         cur_air_time = torch.where(
             contacts, torch.zeros_like(self.feet_air_time), self.feet_air_time + self.step_dt
         )
@@ -202,13 +212,6 @@ class SsrRewardComputer:
             contacts,
             self.feet_stance_time + self.step_dt,
             torch.zeros_like(self.feet_stance_time),
-        )
-        z_under_feet = torch.stack([z_foot_r, z_foot_l], dim=-1)
-        foot_clear = (foot_pos_w[:, :, 2] - z_under_feet).clamp(min=0.0)
-        peak_clear = torch.where(
-            ~contacts,
-            torch.maximum(self.feet_peak_clearance, foot_clear),
-            self.feet_peak_clearance,
         )
 
         terms: dict[str, torch.Tensor] = {}
@@ -256,11 +259,12 @@ class SsrRewardComputer:
             terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
         else:
             # Model-free wide-plateau single-support swing reward (0.12->0.22->0.70 s) +
-            # dense airborne excess penalty (> 0.70 s):
+            # dense airborne excess penalty (> 0.70 s) + double-flight + short-swing touchdown (< 0.22 s):
             # - 0.12 s floor rejects noisy 0.06-0.10 s bunny-hop landings & 5 Hz shuffling (zero 0+ moat).
             # - 0.12->0.22 s ramp breaks C2 in-phase symmetry into genuine alternating single-leg swing.
             # - 0.22->0.70 s plateau & stance<1.20 s eliminate the 0.40 s/0.50 s low-speed stair cliff.
             # - Gated by move_progress to block in-place marching; dense >0.70 s penalty blocks flamingo.
+            # - Quadratic <0.22 s touchdown penalty suppresses pre-edge micro-shuffles with 0.0 cost on >=0.22 s strides.
             cmd_lin_norm = cmd[:, :2].norm(dim=-1)
             has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
             v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
@@ -297,7 +301,21 @@ class SsrRewardComputer:
             long_pen = -NO_AMP_AIR_TIME_LONG_WEIGHT * long_excess.sum(dim=-1)
             both_air = (~contacts).all(dim=-1) & self.has_foot_contact.any(dim=-1)
             double_flight_pen = -NO_AMP_DOUBLE_FLIGHT_PENALTY * both_air.to(torch.float32)
-            terms["feet_air_time"] = swing_bonus + long_pen + double_flight_pen
+            short_deficit = (
+                1.0 - self.feet_air_time / NO_AMP_AIR_TIME_PEAK
+            ).clamp(min=0.0)
+            valid_short_td = (
+                first_contact
+                * (self.feet_air_time > 0.0).to(torch.float32)
+                * self.has_foot_contact.to(torch.float32)
+                * (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
+            )
+            short_td_pen = -NO_AMP_AIR_TIME_SHORT_WEIGHT * (
+                (short_deficit ** 2) * valid_short_td
+            ).sum(dim=-1)
+            terms["feet_air_time"] = (
+                swing_bonus + long_pen + double_flight_pen + short_td_pen
+            )
         f_xy = foot_force_w[:, :, :2].norm(dim=-1)
         f_z = foot_force_w[:, :, 2].abs()
         terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
@@ -333,20 +351,32 @@ class SsrRewardComputer:
             terms["no_amp_upper_body_vel"] = -(
                 self._upper_vel_w * (dq_upper ** 2)
             ).sum(dim=-1)
-            # MJLab-style one-sided touchdown peak clearance (preserves natural parabolic swing arcs)
-            clear_deficit = (1.0 - peak_clear / NO_AMP_TARGET_CLEARANCE_M).clamp(min=0.0)
-            had_swing = (self.feet_air_time > 0.0).to(torch.float32)
+            # Stateless one-sided horizontal-velocity-weighted 3-point sole clearance (heel, center, toe):
+            # exact sphere-bottom height (center_z - r) for arbitrary 3D foot pitch/roll; zero penalty >= 5 cm.
+            foot_quat_w = robot.data.site_quat_w[:, env.foot_site_ids, :]  # [N, 2, 4]
+            end_pts_w = foot_pos_w.unsqueeze(2) + quat_apply(
+                foot_quat_w.unsqueeze(2).expand(-1, -1, 2, -1),
+                self._sole_end_offsets.view(1, 1, 2, 3).expand(env.num_envs, 2, -1, -1),
+            )  # [N, 2, 2, 3] (heel, toe capsule end sphere centers)
+            z_end_ground = env.heightfield.sample_world(end_pts_w[..., :2])  # [N, 2, 2]
+            h_ends = (
+                end_pts_w[..., 2] - NO_AMP_SOLE_CAPSULE_RADIUS - z_end_ground
+            ).clamp(min=0.0)
+            z_under_feet = torch.stack([z_foot_r, z_foot_l], dim=-1)
+            h_center = (foot_pos_w[:, :, 2] - z_under_feet).clamp(min=0.0)
+            h_sole_min = torch.minimum(h_center, h_ends.amin(dim=-1))  # [N, 2]
+
+            clear_deficit = (1.0 - h_sole_min / NO_AMP_TARGET_CLEARANCE_M).clamp(min=0.0)
+            foot_vel_xy = foot_vel_w[:, :, :2].norm(dim=-1).clamp(max=NO_AMP_CLEARANCE_VEL_CAP)
+            is_swing = (~contacts).to(torch.float32)
             is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
             terms["no_amp_foot_clearance"] = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
-                (clear_deficit ** 2) * first_contact * had_swing * is_moving
+                (clear_deficit ** 2) * foot_vel_xy * is_swing * is_moving
             ).sum(dim=-1)
 
-        # Advance per-foot air, stance, peak clearance, and contact history trackers
+        # Advance per-foot air, stance, and contact history trackers
         self.feet_air_time = cur_air_time
         self.feet_stance_time = cur_stance_time
-        self.feet_peak_clearance = torch.where(
-            contacts, torch.zeros_like(peak_clear), peak_clear
-        )
         self.has_foot_contact |= contacts
         self.prev_contacts.copy_(contacts)
 
