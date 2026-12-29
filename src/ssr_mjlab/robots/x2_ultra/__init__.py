@@ -6,8 +6,11 @@ from typing import TYPE_CHECKING
 
 from ssr_mjlab.robots.x2_ultra.config import (
     ACTION_CLIP,
+    CAMERA_MOUNTS,
+    CAMERA_PRESETS,
     CANONICAL_JOINT_NAMES,
     CONTROL_DECIMATION,
+    DEFAULT_CAMERA_PRESET,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
@@ -18,6 +21,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     FOOT_SOLE_SITE_NAMES,
     HAND_BODY_NAMES,
     HAND_PALM_SITE_NAMES,
+    HEAD_CAMERA_MOUNT,
     JOINT_FRICTIONLOSS,
     JOINT_KD,
     JOINT_KP,
@@ -35,6 +39,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     STEP_DT,
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
+    get_camera_mount,
 )
 from ssr_mjlab.robots.x2_ultra.model import (
     build_x2_ultra_spec,
@@ -47,8 +52,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTION_CLIP",
+    "CAMERA_MOUNTS",
+    "CAMERA_PRESETS",
     "CANONICAL_JOINT_NAMES",
     "CONTROL_DECIMATION",
+    "DEFAULT_CAMERA_PRESET",
     "DEFAULT_JOINT_POS",
     "DEFAULT_ROOT_POS",
     "DEFAULT_ROOT_QUAT_WXYZ",
@@ -59,6 +67,7 @@ __all__ = [
     "FOOT_SOLE_SITE_NAMES",
     "HAND_BODY_NAMES",
     "HAND_PALM_SITE_NAMES",
+    "HEAD_CAMERA_MOUNT",
     "JOINT_FRICTIONLOSS",
     "JOINT_KD",
     "JOINT_KP",
@@ -79,6 +88,7 @@ __all__ = [
     "TERMINATION_EXCLUDED_BODIES",
     "WAIST_CAMERA_MOUNT",
     "build_x2_ultra_spec",
+    "get_camera_mount",
     "get_occluder_mesh_manifest",
     "make_x2_ultra_cfg",
 ]

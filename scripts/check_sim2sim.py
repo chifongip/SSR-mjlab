@@ -23,13 +23,16 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
+    CAMERA_PRESETS,
     CONTROL_DECIMATION,
+    DEFAULT_CAMERA_PRESET,
     DEFAULT_ROOT_POS,
     EFFORT_LIMITS_NM,
     JOINT_KD,
     JOINT_KP,
     NUM_ACTIONS,
     PHYSICS_DT,
+    get_camera_mount,
 )
 from ssr_mjlab.sim2sim.depth import CROP_SIZE, MujocoDepthCamera  # noqa: E402
 from ssr_mjlab.sim2sim.policy import (  # noqa: E402
@@ -39,25 +42,43 @@ from ssr_mjlab.sim2sim.policy import (  # noqa: E402
     resolve_onnx_model,
 )
 from ssr_mjlab.sim2sim.scene import (  # noqa: E402
-    DEPTH_CAMERA_NAME,
     build_sim2sim_model,
     quat_rotate_inverse,
     reset_robot_to_standing,
 )
 
 
+def _resolve_sim2sim_camera(cli_camera: str | None, model_camera: str | None) -> str:
+    if cli_camera is None:
+        return str(get_camera_mount(model_camera or DEFAULT_CAMERA_PRESET)["preset"])
+    req_cam = str(get_camera_mount(cli_camera)["preset"])
+    if model_camera is not None:
+        mod_cam = str(get_camera_mount(model_camera)["preset"])
+        if req_cam != mod_cam:
+            raise ValueError(
+                f"Camera preset mismatch: requested --camera {req_cam!r}, "
+                f"but ONNX model metadata specifies camera_preset={mod_cam!r}."
+            )
+    return req_cam
+
+
 def run(args: argparse.Namespace, model_path: Path) -> dict:
-    info = build_sim2sim_model(args.scene, seed=args.seed)
+    policy = SsrSim2SimPolicy(
+        SsrSim2SimConfig(model_path=model_path, action_delay=args.action_delay),
+        connect_ros=False,
+    )
+    camera_preset = _resolve_sim2sim_camera(
+        getattr(args, "camera", None), policy.runner.camera_preset
+    )
+    camera_name = str(get_camera_mount(camera_preset)["site_name"])
+
+    info = build_sim2sim_model(args.scene, seed=args.seed, camera_preset=camera_preset)
     mj_model = info.mj_model
     mj_data = mujoco.MjData(mj_model)
     mj_model.opt.timestep = PHYSICS_DT
     control_dt = PHYSICS_DT * CONTROL_DECIMATION
     assert mj_model.nu == NUM_ACTIONS
 
-    policy = SsrSim2SimPolicy(
-        SsrSim2SimConfig(model_path=model_path, action_delay=args.action_delay),
-        connect_ros=False,
-    )
     policy.mode = ControlMode.POLICY
     reset_robot_to_standing(info, mj_data, args.spawn)
 
@@ -66,7 +87,7 @@ def run(args: argparse.Namespace, model_path: Path) -> dict:
     limit = np.asarray(EFFORT_LIMITS_NM, dtype=np.float64)
     np.testing.assert_allclose(limit, mj_model.actuator_ctrlrange[:, 1])
 
-    camera = MujocoDepthCamera(mj_model, DEPTH_CAMERA_NAME)
+    camera = MujocoDepthCamera(mj_model, camera_name)
     depth_period_s = 1.0 / max(float(args.depth_fps), 1e-6)
     next_depth_time = 0.0
     depth = np.ones((CROP_SIZE, CROP_SIZE), dtype=np.float32)
@@ -139,7 +160,8 @@ def run(args: argparse.Namespace, model_path: Path) -> dict:
         "requested_steps": args.steps,
         "completed_steps": len(root_height),
         "fall_step": fall_step,
-        "camera_name": DEPTH_CAMERA_NAME,
+        "camera_preset": camera_preset,
+        "camera_name": camera_name,
         "depth_frames": len(depth_variation),
         "min_depth_frame_std": min(depth_variation),
         "min_root_z": min(root_height),
@@ -161,6 +183,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--scene",
         default="course",
         help="Scene preset ('course', 'flat') or custom XML path (default: course)",
+    )
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset (auto-resolved from model metadata when omitted; default: waist)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Seed for procedural course terrain")
     parser.add_argument("--steps", type=int, default=250, help="Control steps at 50 Hz")

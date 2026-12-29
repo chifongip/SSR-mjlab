@@ -13,7 +13,13 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from ssr_mjlab.robots.x2_ultra.config import DEFAULT_ROOT_POS, EFFORT_LIMITS_NM, NUM_ACTIONS
+from ssr_mjlab.robots.x2_ultra.config import (
+    DEFAULT_CAMERA_PRESET,
+    DEFAULT_ROOT_POS,
+    EFFORT_LIMITS_NM,
+    NUM_ACTIONS,
+    get_camera_mount,
+)
 from ssr_mjlab.sim2sim.bridge import AimdkRos2Bridge, ElasticBand
 from ssr_mjlab.sim2sim.depth import (
     CROP_SIZE,
@@ -26,7 +32,6 @@ from ssr_mjlab.sim2sim.depth import (
 )
 from ssr_mjlab.sim2sim.rate_limiter import RateLimiter
 from ssr_mjlab.sim2sim.scene import (
-    DEPTH_CAMERA_NAME,
     add_camera_frustum_to_scene,
     build_sim2sim_model,
     composite_overlay,
@@ -65,7 +70,19 @@ class SsrSim2SimSimulator:
         self._depth_lock = Lock()
 
         cam_cfg = self.config.get("CAMERA", {})
-        self.camera_name = str(cam_cfg.get("name", DEPTH_CAMERA_NAME))
+        raw_preset = cam_cfg.get("preset")
+        raw_name = cam_cfg.get("name")
+        if raw_preset is not None:
+            cam_mount = get_camera_mount(str(raw_preset))
+            self.camera_preset = str(cam_mount["preset"])
+        elif str(raw_name) == "head_depth_camera":
+            cam_mount = get_camera_mount("head")
+            self.camera_preset = "head"
+        else:
+            cam_mount = get_camera_mount(DEFAULT_CAMERA_PRESET)
+            self.camera_preset = str(cam_mount["preset"])
+        default_cam_name = str(cam_mount["site_name"])
+        self.camera_name = str(raw_name if raw_name is not None else default_cam_name)
         self.camera_frame_id = str(cam_cfg.get("frame_id", self.camera_name))
         self.camera_crop_size = int(cam_cfg.get("crop_size", CROP_SIZE))
         self.camera_near_clip = float(cam_cfg.get("near_clip", DEPTH_MIN_M))
@@ -130,8 +147,15 @@ class SsrSim2SimSimulator:
     ) -> None:
         scene_name = self.config.get("SCENE", "course")
         seed = int(self.config.get("TERRAIN_SEED", 42))
-        logger.info("Building sim2sim scene '%s' (seed=%d) ...", scene_name, seed)
-        self.info = build_sim2sim_model(scene_name, seed=seed)
+        logger.info(
+            "Building sim2sim scene '%s' (seed=%d, camera=%s) ...",
+            scene_name,
+            seed,
+            self.camera_preset,
+        )
+        self.info = build_sim2sim_model(
+            scene_name, seed=seed, camera_preset=self.camera_preset
+        )
         self.mj_model = self.info.mj_model
         self.mj_data = mujoco.MjData(self.mj_model)
         self.mj_model.opt.timestep = self.sim_dt

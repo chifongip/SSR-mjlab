@@ -25,12 +25,15 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
+    CAMERA_PRESETS,
     CONTROL_DECIMATION,
+    DEFAULT_CAMERA_PRESET,
     DEFAULT_ROOT_POS,
     EFFORT_LIMITS_NM,
     JOINT_KD,
     JOINT_KP,
     PHYSICS_DT,
+    get_camera_mount,
 )
 from ssr_mjlab.sim2sim.depth import CROP_SIZE, MujocoDepthCamera  # noqa: E402
 from ssr_mjlab.sim2sim.policy import (  # noqa: E402
@@ -110,12 +113,13 @@ def _update_viewer(
     *,
     show_camera_viz: bool,
     show_depth_overlay: bool,
+    camera_name: str = _DEPTH_CAMERA_NAME,
 ) -> None:
     if show_camera_viz and getattr(viewer, "user_scn", None) is not None:
         with viewer.lock():
             viewer.user_scn.ngeom = 0
             add_camera_frustum_to_scene(
-                viewer.user_scn, mj_model, mj_data, _DEPTH_CAMERA_NAME, aspect=1.0
+                viewer.user_scn, mj_model, mj_data, camera_name, aspect=1.0
             )
     if show_depth_overlay:
         vp = viewer.viewport
@@ -145,13 +149,14 @@ def _record_frame(
     *,
     show_camera_viz: bool,
     show_depth_overlay: bool,
+    camera_name: str = _DEPTH_CAMERA_NAME,
 ) -> None:
     rec_cam.lookat[:] = mj_data.xpos[torso_id].copy()
     rec_cam.distance, rec_cam.azimuth, rec_cam.elevation = 3.2, 90.0, -20.0
     renderer.update_scene(mj_data, camera=rec_cam, scene_option=rec_opt)
     if show_camera_viz:
         add_camera_frustum_to_scene(
-            renderer.scene, mj_model, mj_data, _DEPTH_CAMERA_NAME, aspect=1.0
+            renderer.scene, mj_model, mj_data, camera_name, aspect=1.0
         )
     frame_rgb = renderer.render()
     if show_depth_overlay:
@@ -159,21 +164,40 @@ def _record_frame(
     writer.append_data(frame_rgb)
 
 
+def _resolve_sim2sim_camera(cli_camera: str | None, model_camera: str | None) -> str:
+    if cli_camera is None:
+        return str(get_camera_mount(model_camera or DEFAULT_CAMERA_PRESET)["preset"])
+    req_cam = str(get_camera_mount(cli_camera)["preset"])
+    if model_camera is not None:
+        mod_cam = str(get_camera_mount(model_camera)["preset"])
+        if req_cam != mod_cam:
+            raise ValueError(
+                f"Camera preset mismatch: requested --camera {req_cam!r}, "
+                f"but ONNX model metadata specifies camera_preset={mod_cam!r}."
+            )
+    return req_cam
+
+
 def run(args: argparse.Namespace) -> dict:
-    info = build_auto_course_model(seed=args.seed)
+    policy = SsrSim2SimPolicy(args.model, action_delay=args.action_delay)
+    policy.reset()
+    camera_preset = _resolve_sim2sim_camera(
+        getattr(args, "camera", None), policy.camera_preset
+    )
+    camera_name = str(get_camera_mount(camera_preset)["site_name"])
+
+    info = build_auto_course_model(seed=args.seed, camera_preset=camera_preset)
     mj_model = info.mj_model
     mj_data = mujoco.MjData(mj_model)
     control_dt = PHYSICS_DT * CONTROL_DECIMATION  # 0.02 s (50 Hz)
 
-    policy = SsrSim2SimPolicy(args.model, action_delay=args.action_delay)
-    policy.reset()
     reset_robot_to_standing(info, mj_data, args.spawn)
 
     kp = np.asarray(JOINT_KP, dtype=np.float64)
     kd = np.asarray(JOINT_KD, dtype=np.float64)
     effort_limit = np.asarray(EFFORT_LIMITS_NM, dtype=np.float64)
 
-    depth_camera = MujocoDepthCamera(mj_model, _DEPTH_CAMERA_NAME)
+    depth_camera = MujocoDepthCamera(mj_model, camera_name)
     depth_delay = int(args.depth_delay)
     depth_buffer: deque[np.ndarray] = deque(maxlen=depth_delay + 1)
     depth_period_s = 1.0 / max(float(args.depth_fps), 1e-6)
@@ -333,6 +357,7 @@ def run(args: argparse.Namespace) -> dict:
                     cmd_vel,
                     show_camera_viz=not args.no_camera_viz,
                     show_depth_overlay=not args.no_depth_overlay,
+                    camera_name=camera_name,
                 )
             if rec_renderer is not None and writer is not None:
                 _record_frame(
@@ -347,6 +372,7 @@ def run(args: argparse.Namespace) -> dict:
                     cmd_vel,
                     show_camera_viz=not args.no_camera_viz,
                     show_depth_overlay=not args.no_depth_overlay,
+                    camera_name=camera_name,
                 )
 
             if ever_fell and not args.allow_fall:
@@ -370,6 +396,8 @@ def run(args: argparse.Namespace) -> dict:
     return {
         "passed": course_completed,
         "course_completed": course_completed,
+        "camera_preset": camera_preset,
+        "camera_name": camera_name,
         "completed_steps": completed_steps,
         "elapsed_sim_s": float(mj_data.time),
         "fall_step": fall_step,
@@ -391,6 +419,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("model", type=Path, help="Exported SSR .onnx model (or .pt checkpoint)")
+    ap.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset (auto-resolved from model metadata when omitted; default: waist)",
+    )
     ap.add_argument("--seed", type=int, default=42, help="Seed for discrete/rough course terrain")
     ap.add_argument("--speed", type=float, default=0.8, help="Forward command velocity (m/s)")
     ap.add_argument(

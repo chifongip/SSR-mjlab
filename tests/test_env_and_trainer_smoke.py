@@ -13,7 +13,12 @@ import onnx
 import torch
 import torch.multiprocessing as mp
 
-from ssr_mjlab.learning import RolloutStorage, SsrTrainCfg, SsrTrainer
+from ssr_mjlab.learning import (
+    RolloutStorage,
+    SsrTrainCfg,
+    SsrTrainer,
+    resolve_checkpoint_camera_preset,
+)
 from ssr_mjlab.learning.distributed import (
     DistContext,
     all_reduce_grads,
@@ -1146,6 +1151,100 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         w4_diff = float((ppo.amp.discriminators[4][0].weight - w4_before).abs().max().item())
         self.assertGreater(w0_diff, 0.0)
         self.assertEqual(w4_diff, 0.0)
+
+    def test_head_camera_checkpoint_metadata_and_mismatch_guard(self) -> None:
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.assertEqual(resolve_checkpoint_camera_preset(None, None), "waist")
+        self.assertEqual(resolve_checkpoint_camera_preset(None, "head"), "head")
+        self.assertEqual(resolve_checkpoint_camera_preset({}, None), "waist")
+        with self.assertRaises(ValueError):
+            resolve_checkpoint_camera_preset({"camera_preset": "head"}, "waist")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            tcfg = SsrTerrainCfg(num_levels=4, seed=7)
+            ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device=device)
+
+            head_env = SsrEnv(
+                make_ssr_env_cfg(
+                    num_envs=4,
+                    terrain_cfg=tcfg,
+                    camera_preset="head",
+                    enable_depth=True,
+                    enable_dr=True,
+                    use_amp=False,
+                    spatial_broadphase=False,
+                    seed=7,
+                ),
+                device=device,
+            )
+            ckpt_path = tmp_dir / "head_run" / "model_000001.pt"
+            onnx_path = tmp_dir / "head_policy.onnx"
+            try:
+                self.assertEqual(head_env.cfg.camera_preset, "head")
+                self.assertEqual(head_env.cfg.depth_cfg.parent_body, "torso_link")
+                self.assertEqual(head_env.cfg.depth_cfg.delay_steps_range, (0, 2))
+                train_cfg = SsrTrainCfg(
+                    num_envs=4,
+                    num_steps_per_iter=4,
+                    max_iterations=1,
+                    num_learning_epochs=1,
+                    num_mini_batches=2,
+                    camera_preset="head",
+                    log_dir=str(tmp_dir / "head_run"),
+                    save_interval=1,
+                )
+                trainer = SsrTrainer(head_env, train_cfg, ctx)
+                trainer.train(max_iterations=1)
+                self.assertTrue(ckpt_path.exists())
+                ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                self.assertEqual(ckpt["camera_preset"], "head")
+                self.assertEqual(resolve_checkpoint_camera_preset(ckpt, None), "head")
+
+                export_ssr_onnx(
+                    trainer.ppo.encoder,
+                    trainer.ppo.estimator,
+                    trainer.ppo.actor,
+                    onnx_path,
+                    camera_preset="head",
+                )
+                model_proto = onnx.load(str(onnx_path))
+                meta = {p.key: p.value for p in model_proto.metadata_props}
+                self.assertEqual(meta.get("camera_preset"), "head")
+                trainer.close()
+            finally:
+                head_env.close()
+
+            # Loading a head checkpoint into a waist trainer must raise ValueError
+            waist_env = SsrEnv(
+                make_ssr_env_cfg(
+                    num_envs=4,
+                    terrain_cfg=tcfg,
+                    camera_preset="waist",
+                    enable_depth=False,
+                    enable_dr=False,
+                    use_amp=False,
+                    spatial_broadphase=False,
+                    seed=7,
+                ),
+                device=device,
+            )
+            try:
+                waist_trainer = SsrTrainer(
+                    waist_env,
+                    SsrTrainCfg(
+                        num_envs=4,
+                        num_steps_per_iter=4,
+                        max_iterations=1,
+                        log_dir=str(tmp_dir / "waist_run"),
+                    ),
+                    ctx,
+                )
+                with self.assertRaises(ValueError):
+                    waist_trainer.load_checkpoint(ckpt_path)
+                waist_trainer.close()
+            finally:
+                waist_env.close()
 
 
 if __name__ == "__main__":

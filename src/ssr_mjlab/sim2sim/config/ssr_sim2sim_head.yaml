@@ -1,0 +1,54 @@
+# SSR-mjlab MuJoCo + ROS 2 (aimdk_msgs) sim2sim configuration for the head Gemini 335 camera.
+# Robot physics, 21-DoF canonical ordering, Table 14 gains, and head Gemini 335 pose come
+# directly from ssr_mjlab.robots.x2_ultra (HEAD_CAMERA_MOUNT) so sim2sim stays 1-to-1 with training.
+SCENE: course
+TERRAIN_SEED: 42
+SIMULATE_DT: 0.005
+VIEWER_DT: 0.02
+ENABLE_ELASTIC_BAND: true
+BAND_ATTACHED_LINK: torso_link
+USE_RENDERER: true
+USE_JOYSTICK: true
+JOYSTICK_TYPE: xbox
+JOYSTICK_DEVICE: 0
+SHOW_CAMERA_VIZ: true
+SHOW_DEPTH_OVERLAY: true
+
+ROS:
+  domain_id: 0
+  topics:
+    leg_state: /aima/hal/joint/leg/state
+    waist_state: /aima/hal/joint/waist/state
+    arm_state: /aima/hal/joint/arm/state
+    head_state: /aima/hal/joint/head/state
+    leg_command: /aima/hal/joint/leg/command
+    waist_command: /aima/hal/joint/waist/command
+    arm_command: /aima/hal/joint/arm/command
+    head_command: /aima/hal/joint/head/command
+    imu_state: /aima/hal/imu/torso/state
+    cmd_vel: /aima/mc/locomotion/velocity
+    depth_image: /camera/depth/image_rect_raw
+    joy: /joy
+
+CAMERA:
+  preset: head
+  name: head_depth_camera
+  frame_id: head_depth_camera
+  render_width: 64
+  render_height: 36
+  crop_size: 36
+  near_clip: 0.1
+  far_clip: 3.0
+  frame_rate: 60
+  depth_delay: 1
+  rotate_180: false
+
+POLICY:
+  rl_rate: 50.0
+  init_steps: 250
+  action_delay: 0
+  max_vx_fwd: 1.2
+  max_vx_bwd: 1.0
+  max_vy: 0.4
+  max_wz: 1.2
+  stick_deadzone: 0.05

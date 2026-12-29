@@ -13,7 +13,11 @@ import mujoco
 import numpy as np
 import trimesh
 
-from ssr_mjlab.robots.x2_ultra.config import WAIST_CAMERA_MOUNT
+from ssr_mjlab.robots.x2_ultra.config import (
+    CAMERA_PRESETS,
+    DEFAULT_CAMERA_PRESET,
+    get_camera_mount,
+)
 from ssr_mjlab.robots.x2_ultra.model import (
     DECIMATED_MESH_DIR,
     build_x2_ultra_spec,
@@ -139,8 +143,11 @@ def prepare_decimated_meshes(output_dir: Path = DECIMATED_MESH_DIR) -> tuple[int
     return total_dec, instance_faces
 
 
-def render_camera_mount_check(out_png: Path) -> None:
+def render_camera_mount_check(
+    out_png: Path, *, camera_preset: str = DEFAULT_CAMERA_PRESET
+) -> None:
     """Render side/top diagnostic plot of X2 Ultra 21-DoF links, capsules, and camera frustum."""
+    cam_mount = get_camera_mount(camera_preset)
     spec = build_x2_ultra_spec()
     model = spec.compile()
     data = mujoco.MjData(model)
@@ -157,7 +164,7 @@ def render_camera_mount_check(out_png: Path) -> None:
     mujoco.mj_forward(model, data)
 
     site_id = mujoco.mj_name2id(
-        model, mujoco.mjtObj.mjOBJ_SITE, str(WAIST_CAMERA_MOUNT["site_name"])
+        model, mujoco.mjtObj.mjOBJ_SITE, str(cam_mount["site_name"])
     )
     cam_pos = data.site_xpos[site_id]
     cam_mat = data.site_xmat[site_id].reshape(3, 3)
@@ -184,10 +191,11 @@ def render_camera_mount_check(out_png: Path) -> None:
             axes[0].scatter(sample[:, 0], sample[:, 2], s=1.5, alpha=0.35, c="#3b6ea5")
             axes[1].scatter(sample[:, 0], sample[:, 1], s=1.5, alpha=0.35, c="#3b6ea5")
 
-    # Draw camera position & frustum rays (optical axis = local +X rotated by +50 deg pitch down)
-    hfov = np.deg2rad(float(WAIST_CAMERA_MOUNT["nominal_hfov_deg"]) * 0.5)
-    vfov = np.deg2rad(float(WAIST_CAMERA_MOUNT["nominal_vfov_deg"]) * 0.5)
-    ray_len = 1.6
+    # Draw camera position & frustum rays
+    hfov = np.deg2rad(float(cam_mount["nominal_hfov_deg"]) * 0.5)
+    vfov = np.deg2rad(float(cam_mount["nominal_vfov_deg"]) * 0.5)
+    is_head = cam_mount["preset"] == "head"
+    ray_len = 2.0 if is_head else 1.6
     corners_local = [
         np.array([1.0, np.tan(hfov), np.tan(vfov)]),
         np.array([1.0, -np.tan(hfov), np.tan(vfov)]),
@@ -208,18 +216,21 @@ def render_camera_mount_check(out_png: Path) -> None:
         ax.set_aspect("equal")
         ax.grid(True, alpha=0.3)
 
+    pitch_deg = float(cam_mount["pitch_down_deg"])
+    cam_label = str(cam_mount["preset"]).capitalize()
+    sensor_label = "Gemini 335" if is_head else "D435i"
     axes[0].axhline(0.0, color="black", lw=1.0, ls="--")
-    axes[0].set_title("Side View (XZ) — X2 Ultra + 50 deg Waist Camera")
+    axes[0].set_title(f"Side View (XZ) — X2 Ultra + {pitch_deg:.1f} deg {cam_label} Camera")
     axes[0].set_xlabel("X (m)")
     axes[0].set_ylabel("Z (m)")
-    axes[0].set_xlim(-0.5, 1.8)
+    axes[0].set_xlim(-0.5, 2.2 if is_head else 1.8)
     axes[0].set_ylim(-0.05, 1.45)
 
-    axes[1].set_title("Top View (XY) — Center-Cropped D435i FoV")
+    axes[1].set_title(f"Top View (XY) — Center-Cropped {sensor_label} FoV")
     axes[1].set_xlabel("X (m)")
     axes[1].set_ylabel("Y (m)")
-    axes[1].set_xlim(-0.5, 1.8)
-    axes[1].set_ylim(-0.9, 0.9)
+    axes[1].set_xlim(-0.5, 2.2 if is_head else 1.8)
+    axes[1].set_ylim(-1.05 if is_head else -0.9, 1.05 if is_head else 0.9)
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
@@ -231,10 +242,16 @@ def render_camera_mount_check(out_png: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare decimated AgiBot X2 Ultra assets.")
     parser.add_argument("--camera-check-png", type=Path, default=None)
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=DEFAULT_CAMERA_PRESET,
+        help="Camera preset to plot when --camera-check-png is given.",
+    )
     args = parser.parse_args()
     prepare_decimated_meshes()
     if args.camera_check_png is not None:
-        render_camera_mount_check(args.camera_check_png)
+        render_camera_mount_check(args.camera_check_png, camera_preset=args.camera)
 
 
 if __name__ == "__main__":

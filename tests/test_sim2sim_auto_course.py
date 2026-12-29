@@ -207,6 +207,74 @@ class TestSim2SimAutoCourse(unittest.TestCase):
             )
             self.assertTrue(onnx_path.exists())
 
+    def test_head_camera_auto_course_and_metadata_auto_resolve(self) -> None:
+        export_mod = _load_export_onnx_module()
+        encoder = EquivariantEncoder(5).eval()
+        estimator = VelocityEstimator(5).eval()
+        actor = MoEActor().eval()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            onnx_path = tmp / "head_policy.onnx"
+            out_json = tmp / "head_auto_course.json"
+            export_mod.export_ssr_onnx(
+                encoder,
+                estimator,
+                actor,
+                onnx_path,
+                history_len=5,
+                camera_preset="head",
+                verify=True,
+            )
+
+            # Without --camera, script auto-resolves head preset from ONNX metadata.
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "sim2sim_auto_course.py"),
+                    str(onnx_path),
+                    "--max-steps",
+                    "25",
+                    "--stand-steps",
+                    "10",
+                    "--allow-fall",
+                    "--output",
+                    str(out_json),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            summary = json.loads(out_json.read_text())
+            self.assertEqual(summary["camera_preset"], "head")
+            self.assertEqual(summary["camera_name"], "head_depth_camera")
+            self.assertGreater(summary["depth_frames"], 0)
+            self.assertGreater(summary["min_depth_frame_std"], 0.0)
+
+            # Explicitly requesting --camera waist on a head ONNX must fail loudly.
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "sim2sim_auto_course.py"),
+                    str(onnx_path),
+                    "--camera",
+                    "waist",
+                    "--max-steps",
+                    "10",
+                    "--stand-steps",
+                    "5",
+                    "--allow-fall",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("Camera preset mismatch", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

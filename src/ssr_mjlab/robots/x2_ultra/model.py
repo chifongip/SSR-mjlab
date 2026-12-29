@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation
 
 from ssr_mjlab import DOCS_ROOT, PACKAGE_ROOT, get_x2_source_dir
 from ssr_mjlab.robots.x2_ultra.config import (
+    CAMERA_MOUNTS,
     CANONICAL_JOINT_NAMES,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
@@ -24,7 +25,6 @@ from ssr_mjlab.robots.x2_ultra.config import (
     JOINT_FRICTIONLOSS,
     JOINT_SOFT_LIMIT_FACTOR,
     TERMINATION_EXCLUDED_BODIES,
-    WAIST_CAMERA_MOUNT,
 )
 
 if TYPE_CHECKING:
@@ -325,23 +325,23 @@ def _add_ssr_sites_and_weld_waist(root: ET.Element) -> None:
             {"name": f"{side}_hand", "pos": _fmt_vec(palm_center), "size": "0.01"},
         )
 
-    # Waist depth camera site on waist_yaw_link (pitched down 50 deg about +Y from +X forward).
-    # Note: Warp kernel rays shoot along local [tx, ty, 1] or [tx, ty, -1] explicitly in frame;
-    # Here the camera site's +X points along optical forward axis (matching base link frame)
-    # pitched downward +50 deg about +Y.
-    cam_pos = WAIST_CAMERA_MOUNT["pos"]
-    cam_pitch_rad = np.deg2rad(float(WAIST_CAMERA_MOUNT["pitch_down_deg"]))
-    cam_rot = Rotation.from_euler("y", cam_pitch_rad)
-    ET.SubElement(
-        bodies[str(WAIST_CAMERA_MOUNT["parent_body"])],
-        "site",
-        {
-            "name": str(WAIST_CAMERA_MOUNT["site_name"]),
-            "pos": _fmt_vec(cam_pos),
-            "quat": _fmt_vec(_rot_to_quat_wxyz(cam_rot)),
-            "size": "0.015",
-        },
-    )
+    # Depth camera sites for all supported camera mounts (waist D435i on waist_yaw_link,
+    # head Gemini 335 on torso_link). Each site's +X points along optical forward pitched
+    # downward by pitch_down_deg about +Y.
+    for mount in CAMERA_MOUNTS.values():
+        cam_pos = mount["pos"]
+        cam_pitch_rad = np.deg2rad(float(mount["pitch_down_deg"]))
+        cam_rot = Rotation.from_euler("y", cam_pitch_rad)
+        ET.SubElement(
+            bodies[str(mount["parent_body"])],
+            "site",
+            {
+                "name": str(mount["site_name"]),
+                "pos": _fmt_vec(cam_pos),
+                "quat": _fmt_vec(_rot_to_quat_wxyz(cam_rot)),
+                "size": "0.015",
+            },
+        )
 
 
 def _prune_excluded_joints_and_xml_sections(root: ET.Element) -> None:

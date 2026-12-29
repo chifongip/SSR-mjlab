@@ -42,11 +42,14 @@ def preprocess_depth_image(
     target_size: int = CROP_SIZE,
     near_clip: float = DEPTH_MIN_M,
     far_clip: float = DEPTH_MAX_M,
+    rotate_180: bool = False,
+    masked_valid_pooling: bool = True,
 ) -> np.ndarray:
     """Convert raw depth (``32FC1`` m or ``16UC1`` mm) to normalized ``(target_size, target_size)``.
 
-    Matches SSR Appendix D (RealSense D435i 640x360 -> proportional resize to height 36 -> center
-    crop 36x36) while cleaning invalid pixels prior to downsampling so 0-depth holes do not bleed.
+    Matches SSR Appendix D (640x360 -> square center crop -> 36x36) with optional 180-degree
+    rotation (for upside-down head-mounted Gemini 335 streams) and Masked-Valid downsampling so
+    invalid 0-depth edge holes do not bias obstacle borders toward ``far_clip``.
     """
     enc = encoding.upper()
     if enc == "16UC1":
@@ -59,15 +62,72 @@ def preprocess_depth_image(
     if depth_m.ndim != 2:
         raise ValueError(f"Expected 2D depth image, got shape {depth_m.shape}")
 
-    # Clean invalid / out-of-range readings before any spatial resampling.
-    depth_m = np.where((~np.isfinite(depth_m)) | (depth_m <= 0.0), float(far_clip), depth_m)
-    depth_m = np.clip(depth_m, float(near_clip), float(far_clip))
+    if rotate_180:
+        depth_m = depth_m[::-1, ::-1]
 
+    near = float(near_clip)
+    far = float(far_clip)
     h, w = depth_m.shape
+
+    if masked_valid_pooling:
+        valid = np.isfinite(depth_m) & (depth_m > 0.0)
+        depth_valid = np.where(valid, np.clip(depth_m, near, far), 0.0).astype(
+            np.float32, copy=False
+        )
+        if (h, w) == (target_size, target_size):
+            depth_out = np.where(valid, depth_valid, far).astype(np.float32, copy=False)
+            return normalize_depth_meters(depth_out, near_clip=near, far_clip=far)
+
+        # Center-crop horizontally to a square before pooling (e.g. 640x360 -> 360x360, 64x36 -> 36x36).
+        if w > h:
+            x0 = (w - h) // 2
+            depth_valid = depth_valid[:, x0 : x0 + h]
+            valid = valid[:, x0 : x0 + h]
+        ch, cw = depth_valid.shape
+
+        if (ch, cw) == (target_size, target_size):
+            depth_out = np.where(valid, depth_valid, far).astype(np.float32, copy=False)
+        elif ch % target_size == 0 and cw % target_size == 0:
+            bh = ch // target_size
+            bw = cw // target_size
+            d_sum = depth_valid.reshape(target_size, bh, target_size, bw).sum(axis=(1, 3))
+            v_cnt = valid.reshape(target_size, bh, target_size, bw).sum(axis=(1, 3)).astype(
+                np.float32
+            )
+            depth_out = np.where(v_cnt > 0.0, d_sum / np.maximum(v_cnt, 1.0), far).astype(
+                np.float32, copy=False
+            )
+        else:
+            resampling = (
+                PILImage.Resampling.BOX
+                if (ch > target_size or cw > target_size)
+                else PILImage.Resampling.BILINEAR
+            )
+            d_sum = np.asarray(
+                PILImage.fromarray(np.ascontiguousarray(depth_valid), mode="F").resize(
+                    (target_size, target_size), resampling
+                ),
+                dtype=np.float32,
+            )
+            v_wt = np.asarray(
+                PILImage.fromarray(
+                    np.ascontiguousarray(valid.astype(np.float32)), mode="F"
+                ).resize((target_size, target_size), resampling),
+                dtype=np.float32,
+            )
+            depth_out = np.where(v_wt > 1e-6, d_sum / np.maximum(v_wt, 1e-6), far).astype(
+                np.float32, copy=False
+            )
+        return normalize_depth_meters(depth_out, near_clip=near, far_clip=far)
+
+    # Legacy mode: fill invalid readings before bilinear spatial resampling.
+    depth_m = np.where((~np.isfinite(depth_m)) | (depth_m <= 0.0), far, depth_m)
+    depth_m = np.clip(depth_m, near, far)
+
     if (h, w) != (target_size, target_size):
         if h != target_size:
             scaled_w = max(target_size, int(round(w * (target_size / float(h)))))
-            pil = PILImage.fromarray(depth_m, mode="F")
+            pil = PILImage.fromarray(np.ascontiguousarray(depth_m), mode="F")
             pil = pil.resize((scaled_w, target_size), PILImage.Resampling.BILINEAR)
             depth_m = np.asarray(pil, dtype=np.float32)
             h, w = depth_m.shape
@@ -75,11 +135,11 @@ def preprocess_depth_image(
             x0 = (w - target_size) // 2
             depth_m = depth_m[:, x0 : x0 + target_size]
         elif w < target_size:
-            pil = PILImage.fromarray(depth_m, mode="F")
+            pil = PILImage.fromarray(np.ascontiguousarray(depth_m), mode="F")
             pil = pil.resize((target_size, target_size), PILImage.Resampling.BILINEAR)
             depth_m = np.asarray(pil, dtype=np.float32)
 
-    return normalize_depth_meters(depth_m, near_clip=near_clip, far_clip=far_clip)
+    return normalize_depth_meters(depth_m, near_clip=near, far_clip=far)
 
 
 def meters_to_ros_image(
@@ -113,6 +173,8 @@ def ros_image_to_normalized_depth(
     target_size: int = CROP_SIZE,
     near_clip: float = DEPTH_MIN_M,
     far_clip: float = DEPTH_MAX_M,
+    rotate_180: bool = False,
+    masked_valid_pooling: bool = True,
 ) -> np.ndarray:
     """Decode a ROS 2 ``sensor_msgs/msg/Image`` (``32FC1`` or ``16UC1``) to normalized ``[0, 1]``."""
     enc = str(msg.encoding).upper()
@@ -145,6 +207,8 @@ def ros_image_to_normalized_depth(
         target_size=target_size,
         near_clip=near_clip,
         far_clip=far_clip,
+        rotate_180=rotate_180,
+        masked_valid_pooling=masked_valid_pooling,
     )
 
 

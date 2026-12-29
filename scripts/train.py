@@ -7,10 +7,16 @@ from pathlib import Path
 
 import torch
 
-from ssr_mjlab.learning import SsrTrainCfg, SsrTrainer, resolve_run_log_dir
+from ssr_mjlab.learning import (
+    SsrTrainCfg,
+    SsrTrainer,
+    resolve_checkpoint_camera_preset,
+    resolve_run_log_dir,
+)
 from ssr_mjlab.learning.config import VALID_PRECISIONS, configure_torch_precision
 from ssr_mjlab.learning.distributed import cleanup_distributed, init_distributed
 from ssr_mjlab.models.amp import MotionClipDataset, make_synthetic_amp_dataset
+from ssr_mjlab.robots.x2_ultra.config import CAMERA_PRESETS
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
 from ssr_mjlab.terrains import SsrTerrainCfg
 
@@ -60,6 +66,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", type=Path, default=None, help="Checkpoint path to resume training.")
     parser.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging on rank 0.")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset ('waist' default, or 'head'; auto-resolved from --resume when omitted).",
+    )
     parser.add_argument("--no-depth", action="store_true", help="Disable Warp depth rendering.")
     parser.add_argument("--no-dr", action="store_true", help="Disable Table 10 domain randomization.")
     parser.add_argument("--no-broadphase", action="store_true", help="Disable TerrainBroadphase NXN optimization.")
@@ -92,6 +104,14 @@ def main() -> None:
         rank_seed = args.seed + dist_ctx.rank * 100
         torch.manual_seed(rank_seed)
 
+        resume_meta = (
+            torch.load(args.resume, map_location="cpu", weights_only=True)
+            if args.resume is not None
+            else None
+        )
+        camera_preset = resolve_checkpoint_camera_preset(resume_meta, args.camera)
+        del resume_meta
+
         terrain_cfg = SsrTerrainCfg(
             num_levels=args.num_levels,
             seed=args.seed,
@@ -99,6 +119,7 @@ def main() -> None:
         env_cfg = make_ssr_env_cfg(
             num_envs=envs_per_rank,
             terrain_cfg=terrain_cfg,
+            camera_preset=camera_preset,
             enable_depth=not args.no_depth,
             enable_dr=not args.no_dr,
             use_amp=args.use_amp,
@@ -129,6 +150,7 @@ def main() -> None:
             max_iterations=args.max_iterations,
             use_amp=args.use_amp,
             amp_dataset_dir=str(args.amp_dataset_dir) if args.amp_dataset_dir else None,
+            camera_preset=camera_preset,
             log_dir=str(run_log_dir),
             run_name=args.run_name,
             save_interval=args.save_interval,
@@ -148,7 +170,7 @@ def main() -> None:
             print(
                 f"[INFO] Logging experiment in directory: {run_log_dir}\n"
                 f"[train] world_size={dist_ctx.world_size}, envs_per_rank={envs_per_rank}, "
-                f"use_amp={args.use_amp}, precision={precision}, "
+                f"camera={camera_preset}, use_amp={args.use_amp}, precision={precision}, "
                 f"compile={not args.no_compile}, device={dist_ctx.device}"
             )
         target_iters = (

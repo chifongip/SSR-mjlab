@@ -13,8 +13,9 @@ import logging
 from pathlib import Path
 import tempfile
 
+from ssr_mjlab.robots.x2_ultra.config import CAMERA_PRESETS, DEFAULT_CAMERA_PRESET
 from ssr_mjlab.sim2sim.policy import SsrSim2SimConfig, SsrSim2SimPolicy, resolve_onnx_model
-from ssr_mjlab.sim2sim.scene import DEFAULT_CONFIG_PATH, load_config
+from ssr_mjlab.sim2sim.scene import get_sim2sim_config_path, load_config
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -27,7 +28,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to exported SSR .onnx policy (or .pt checkpoint, auto-exported to temp .onnx)",
     )
-    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    ap.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Sim2sim YAML config path (defaults to ssr_sim2sim.yaml or ssr_sim2sim_head.yaml)",
+    )
+    ap.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Select camera config preset ('waist' default, or 'head')",
+    )
     ap.add_argument(
         "--input",
         choices=("joystick", "keyboard"),
@@ -64,10 +76,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     args = build_arg_parser().parse_args()
-    raw_cfg = load_config(args.config)
+    cfg_path = (
+        args.config
+        if args.config is not None
+        else get_sim2sim_config_path(args.camera or DEFAULT_CAMERA_PRESET)
+    )
+    raw_cfg = load_config(cfg_path)
     ros_cfg = raw_cfg.get("ROS", {})
     cam_cfg = raw_cfg.get("CAMERA", {})
     pol_cfg = raw_cfg.get("POLICY", {})
+    expected_cam = str(args.camera or cam_cfg.get("preset", DEFAULT_CAMERA_PRESET))
 
     domain_id = args.domain_id
     if domain_id is None and not args.inherit_ros_env:
@@ -83,6 +101,7 @@ def main() -> None:
             depth_required=not args.allow_missing_depth,
             near_clip=float(cam_cfg.get("near_clip", 0.1)),
             far_clip=float(cam_cfg.get("far_clip", 3.0)),
+            rotate_depth_180=bool(cam_cfg.get("rotate_180", False)),
             rl_rate=float(args.rl_rate if args.rl_rate is not None else pol_cfg.get("rl_rate", 50.0)),
             init_steps=int(pol_cfg.get("init_steps", 250)),
             action_delay=int(
@@ -103,6 +122,13 @@ def main() -> None:
             stick_deadzone=float(pol_cfg.get("stick_deadzone", 0.05)),
         )
         policy = SsrSim2SimPolicy(cfg)
+        model_cam = policy.runner.camera_preset
+        if model_cam is not None and model_cam != expected_cam:
+            logger.warning(
+                "Camera preset mismatch: model metadata says '%s' but sim2sim config expects '%s'!",
+                model_cam,
+                expected_cam,
+            )
         policy.run()
 
 

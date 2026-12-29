@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from ssr_mjlab.robots.x2_ultra.config import DEFAULT_CAMERA_PRESET
+
 VALID_PRECISIONS: tuple[str, ...] = ("fp32", "tf32", "bf16")
 
 
@@ -69,9 +71,10 @@ class SsrTrainCfg:
     amp_gp_coef: float = 20.0
     amp_batch_size: int = 2048
 
-    # Architecture dimensions
+    # Architecture & perception dimensions
     proprio_history_len: int = 5
     amp_history_len: int = 5
+    camera_preset: str = DEFAULT_CAMERA_PRESET
 
     # Runtime execution & precision
     precision: str = "bf16"  # "fp32" | "tf32" | "bf16" (autocast on hidden linear/conv; output heads/VAE/Normal/losses/KL/GAE FP32)

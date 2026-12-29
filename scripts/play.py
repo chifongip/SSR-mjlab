@@ -7,9 +7,11 @@ from pathlib import Path
 
 import torch
 
+from ssr_mjlab.learning import resolve_checkpoint_camera_preset
 from ssr_mjlab.learning.config import configure_torch_precision
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.robots.x2_ultra.config import CAMERA_PRESETS
 from ssr_mjlab.tasks import (
     SsrEnv,
     SsrNativeViewer,
@@ -31,6 +33,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Roll out an SSR checkpoint on a selected terrain.")
     terrain_choices = (*TERRAIN_COLUMNS, *TERRAIN_NAME_ALIASES.keys())
     parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset (auto-resolved from checkpoint metadata when omitted).",
+    )
     parser.add_argument("--terrain", choices=terrain_choices, default="stairs_up")
     parser.add_argument("--level", type=int, default=10)
     parser.add_argument("--num-levels", type=int, default=20)
@@ -48,6 +56,13 @@ def main() -> None:
     configure_torch_precision("fp32")
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    ckpt = (
+        torch.load(args.checkpoint, map_location=device, weights_only=True)
+        if args.checkpoint is not None
+        else None
+    )
+    camera_preset = resolve_checkpoint_camera_preset(ckpt, args.camera)
+
     tcfg = SsrTerrainCfg(
         num_levels=args.num_levels,
         seed=args.seed,
@@ -55,6 +70,7 @@ def main() -> None:
     env_cfg = make_ssr_env_cfg(
         num_envs=1,
         terrain_cfg=tcfg,
+        camera_preset=camera_preset,
         enable_depth=True,
         enable_dr=False,
         use_amp=False,
@@ -77,8 +93,7 @@ def main() -> None:
         encoder = EquivariantEncoder(env_cfg.proprio_history_len).to(device).eval()
         estimator = VelocityEstimator(env_cfg.proprio_history_len).to(device).eval()
         actor = MoEActor().to(device).eval()
-        if args.checkpoint is not None:
-            ckpt = torch.load(args.checkpoint, map_location=device, weights_only=True)
+        if ckpt is not None:
             encoder.load_state_dict(ckpt["encoder"])
             estimator.load_state_dict(ckpt["estimator"])
             actor.load_state_dict(ckpt["actor"])
@@ -152,7 +167,7 @@ def main() -> None:
 
         pos = env.scene["robot"].data.root_link_pos_w[0].tolist()
         print(
-            f"[play] terrain={col_name} (col={col_idx}) "
+            f"[play] camera={camera_preset} terrain={col_name} (col={col_idx}) "
             f"level={clamped_level} final_pos={[round(x, 3) for x in pos]} "
             f"total_r_l={total_reward:.3f}"
         )

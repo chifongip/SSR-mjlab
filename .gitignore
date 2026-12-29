@@ -16,10 +16,15 @@ build/
 runs/
 out/
 
-# Non-essential reference / generated files in docs/
+# Non-essential reference / generated files in docs/ and local hardware artifacts
 docs/camera_mount_check.png
+docs/head_camera_mount_check.png
 docs/robot_camera_mount.png
 docs/x2_constants.py
+docs/Gemini 330 series Datasheet-V2.0.pdf
+docs/gemini_330_series*.launch.py
+assets/robots/x2_ultra/factory_calibration_params.yml
+scripts/collect_x2_head_rgbd_info.py
 
 # OS / Editor
 .DS_Store

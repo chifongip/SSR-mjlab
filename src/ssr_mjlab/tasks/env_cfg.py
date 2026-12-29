@@ -15,7 +15,9 @@ from mjlab.viewer import ViewerConfig
 
 from ssr_mjlab.robots.x2_ultra.config import (
     CONTROL_DECIMATION,
+    DEFAULT_CAMERA_PRESET,
     PHYSICS_DT,
+    get_camera_mount,
 )
 from ssr_mjlab.robots.x2_ultra.joint_control import SsrJointControlCfg
 from ssr_mjlab.robots.x2_ultra.model import get_termination_contact_bodies, make_x2_ultra_cfg
@@ -29,6 +31,7 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     """Environment configuration for SSR training and evaluation."""
 
     terrain_cfg: SsrTerrainCfg = field(default_factory=SsrTerrainCfg)
+    camera_preset: str = DEFAULT_CAMERA_PRESET
     depth_cfg: SsrDepthCameraCfg = field(default_factory=SsrDepthCameraCfg)
     enable_depth: bool = True
     enable_domain_randomization: bool = True
@@ -51,6 +54,7 @@ def make_ssr_env_cfg(
     *,
     num_envs: int = 4096,
     terrain_cfg: SsrTerrainCfg | None = None,
+    camera_preset: str = DEFAULT_CAMERA_PRESET,
     enable_depth: bool = True,
     enable_dr: bool = True,
     enable_proprio_noise: bool = False,
@@ -62,8 +66,9 @@ def make_ssr_env_cfg(
     episode_length_s: float = 20.0,
 ) -> SsrEnvCfg:
     """Build a complete SsrEnvCfg for training, evaluation, or unit tests."""
+    canonical_cam = str(get_camera_mount(camera_preset)["preset"])
     tcfg = terrain_cfg or SsrTerrainCfg()
-    dcfg = SsrDepthCameraCfg(enable_randomization=enable_dr)
+    dcfg = SsrDepthCameraCfg.from_preset(canonical_cam, enable_randomization=enable_dr)
 
     cfg = SsrEnvCfg(
         scene=SceneCfg(
@@ -131,6 +136,7 @@ def make_ssr_env_cfg(
             geom_group=(1, 1, 1, 0, 1, 0),
         ),
         terrain_cfg=tcfg,
+        camera_preset=canonical_cam,
         depth_cfg=dcfg,
         enable_depth=enable_depth,
         enable_domain_randomization=enable_dr,

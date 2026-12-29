@@ -11,8 +11,14 @@ import onnx
 import torch
 import torch.nn as nn
 
+from ssr_mjlab.learning import resolve_checkpoint_camera_preset
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.robots.x2_ultra.config import (
+    CAMERA_PRESETS,
+    DEFAULT_CAMERA_PRESET,
+    get_camera_mount,
+)
 
 
 class SsrOnnxPolicy(nn.Module):
@@ -51,8 +57,10 @@ def export_ssr_onnx(
     output_path: Path,
     *,
     history_len: int = 5,
+    camera_preset: str = DEFAULT_CAMERA_PRESET,
     verify: bool = True,
 ) -> Path:
+    canonical_cam = str(get_camera_mount(camera_preset)["preset"])
     policy = SsrOnnxPolicy(
         copy.deepcopy(encoder).cpu().eval(),
         copy.deepcopy(estimator).cpu().eval(),
@@ -80,8 +88,16 @@ def export_ssr_onnx(
         dynamo=False,
     )
 
+    model = onnx.load(str(output_path))
+    for prop in list(model.metadata_props):
+        if prop.key == "camera_preset":
+            model.metadata_props.remove(prop)
+    meta = model.metadata_props.add()
+    meta.key = "camera_preset"
+    meta.value = canonical_cam
+    onnx.save(model, str(output_path))
+
     if verify:
-        model = onnx.load(str(output_path))
         onnx.checker.check_model(model)
         try:
             import onnxruntime as ort
@@ -133,19 +149,37 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=None, help="Trained .pt checkpoint.")
     parser.add_argument("--output", type=Path, default=Path("runs/ssr_x2_ultra/policy.onnx"))
     parser.add_argument("--history-len", type=int, default=5)
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Camera preset metadata to embed (auto-resolved from checkpoint when omitted).",
+    )
     args = parser.parse_args()
 
     encoder = EquivariantEncoder(args.history_len)
     estimator = VelocityEstimator(args.history_len)
     actor = MoEActor()
-    if args.checkpoint is not None:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    ckpt = (
+        torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if args.checkpoint is not None
+        else None
+    )
+    camera_preset = resolve_checkpoint_camera_preset(ckpt, args.camera)
+    if ckpt is not None:
         encoder.load_state_dict(ckpt["encoder"])
         estimator.load_state_dict(ckpt["estimator"])
         actor.load_state_dict(ckpt["actor"])
 
-    out = export_ssr_onnx(encoder, estimator, actor, args.output, history_len=args.history_len)
-    print(f"[export_onnx] Exported verified ONNX policy to {out}")
+    out = export_ssr_onnx(
+        encoder,
+        estimator,
+        actor,
+        args.output,
+        history_len=args.history_len,
+        camera_preset=camera_preset,
+    )
+    print(f"[export_onnx] Exported verified ONNX policy (camera={camera_preset}) to {out}")
 
 
 if __name__ == "__main__":

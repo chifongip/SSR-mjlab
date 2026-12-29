@@ -235,6 +235,10 @@ class SsrOnnxRunner:
 
         self.history_len = int(inputs["proprio_history"].shape[1])
         self.gru_dim = int(inputs["gru_h_in"].shape[1])
+        meta_map = self.session.get_modelmeta().custom_metadata_map or {}
+        self.camera_preset: str | None = (
+            str(meta_map["camera_preset"]) if "camera_preset" in meta_map else None
+        )
         self.default_q = np.asarray(DEFAULT_JOINT_POS, dtype=np.float32)
         self.action_scale = np.asarray(JOINT_SCALE, dtype=np.float32)
         self.cmd_scale = np.asarray(OBS_SCALE_CMD, dtype=np.float32)
@@ -330,6 +334,7 @@ class SsrSim2SimConfig:
     depth_required: bool = True
     near_clip: float = DEPTH_MIN_M
     far_clip: float = DEPTH_MAX_M
+    rotate_depth_180: bool = False
     rl_rate: float = 50.0
     init_steps: int = 250
     action_delay: int = 0
@@ -545,6 +550,7 @@ class SsrSim2SimPolicy:
                 target_size=CROP_SIZE,
                 near_clip=self.config.near_clip,
                 far_clip=self.config.far_clip,
+                rotate_180=self.config.rotate_depth_180,
             )
         except Exception as exc:
             logger.warning("Failed to decode depth image: %s", exc)

@@ -181,7 +181,20 @@ TERMINATION_EXCLUDED_BODIES: tuple[str, ...] = (
 _D435I_HFOV_RAD = math.radians(87.0)
 _D435I_CROP_HFOV_DEG = math.degrees(2.0 * math.atan((36.0 / 64.0) * math.tan(0.5 * _D435I_HFOV_RAD)))
 
+# Head-mounted Orbbec Gemini 335 depth camera configuration (60 Hz HW D2C 640x360 -> 360x360 -> 36x36).
+# Intrinsics from live 60 Hz HW D2C capture (depth aligned to head_rgbd_rgb optical frame, rectified D=0);
+# extrinsics from factory_calibration_params.yml (head_rgbd_rgb in base_link, mapped to torso_link at
+# head_pitch=0, head_yaw=0, symmetrized to y=0 / roll=0 / yaw=0 to preserve strict C2 equivariance).
+_GEMINI335_FX_640 = 345.4602966308594
+_GEMINI335_FY_640 = 345.59625244140625
+_GEMINI335_CROP_HFOV_DEG = math.degrees(2.0 * math.atan(180.0 / _GEMINI335_FX_640))  # ~55.0430 deg
+_GEMINI335_CROP_VFOV_DEG = math.degrees(2.0 * math.atan(180.0 / _GEMINI335_FY_640))  # ~55.0245 deg
+
+DEFAULT_CAMERA_PRESET: str = "waist"
+CAMERA_PRESETS: tuple[str, ...] = ("waist", "head")
+
 WAIST_CAMERA_MOUNT: dict[str, object] = {
+    "preset": "waist",
     "site_name": "waist_depth_camera",
     "parent_body": "waist_yaw_link",
     "pos": (0.12, 0.0, 0.095),
@@ -192,10 +205,53 @@ WAIST_CAMERA_MOUNT: dict[str, object] = {
     "depth_max_m": 3.0,
     "width": 36,
     "height": 36,
-    # Table 10 randomization bounds
+    # Table 10 randomization bounds (docs/SSR_Paper.pdf p. 17)
     "pos_noise_m": (-0.01, 0.01),
     "rot_noise_deg": (-1.0, 1.0),
     "hfov_noise_deg": (-1.0, 1.0),
     "vfov_noise_deg": (-1.0, 1.0),
+    "delay_steps_range": (0, 0),
     "self_occluded_noise_std_m": 0.1,
+    "exclude_occluder_bodies": (),
 }
+
+HEAD_CAMERA_MOUNT: dict[str, object] = {
+    "preset": "head",
+    "site_name": "head_depth_camera",
+    "parent_body": "torso_link",
+    # Factory head_rgbd_rgb t_baselink=[+0.065958, -0.011183, +0.504998], torso_link z=+0.155071 ->
+    # z_torso=+0.349927 m; nominal y=0, roll=0, yaw=0 for strict C2 equivariance.
+    "pos": (0.065958, 0.0, 0.349927),
+    "pitch_down_deg": 42.1026,
+    "nominal_hfov_deg": _GEMINI335_CROP_HFOV_DEG,  # ~55.0430 deg
+    "nominal_vfov_deg": _GEMINI335_CROP_VFOV_DEG,  # ~55.0245 deg
+    "depth_min_m": 0.1,
+    "depth_max_m": 3.0,
+    "width": 36,
+    "height": 36,
+    # Per-axis DR covering factory lateral/angle offsets + waist_pitch compliance + 60 Hz HW D2C latency
+    "pos_noise_m": ((-0.015, 0.015), (-0.020, 0.020), (-0.015, 0.015)),
+    "rot_noise_deg": ((-1.5, 1.5), (-2.0, 2.0), (-1.5, 1.5)),
+    "hfov_noise_deg": (-1.0, 1.0),
+    "vfov_noise_deg": (-1.0, 1.0),
+    "delay_steps_range": (0, 2),
+    "self_occluded_noise_std_m": 0.1,
+    # Exclude rigidly attached parent torso_link (which includes merged head_yaw/head_pitch shells)
+    # so pos DR does not clip the camera housing/collar while keeping arms, pelvis, waist, and legs active.
+    "exclude_occluder_bodies": ("torso_link",),
+}
+
+CAMERA_MOUNTS: dict[str, dict[str, object]] = {
+    "waist": WAIST_CAMERA_MOUNT,
+    "head": HEAD_CAMERA_MOUNT,
+}
+
+
+def get_camera_mount(preset: str = DEFAULT_CAMERA_PRESET) -> dict[str, object]:
+    """Return camera mount metadata dict for a canonical preset ('waist' or 'head')."""
+    key = str(preset).strip().lower()
+    if key not in CAMERA_MOUNTS:
+        raise ValueError(
+            f"Unknown camera preset {preset!r}; expected one of {CAMERA_PRESETS}"
+        )
+    return CAMERA_MOUNTS[key]
