@@ -2,6 +2,10 @@
 
 MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid Traversal Toward the Open World* (CoRL 2026) on the **AgiBot X2 Ultra** humanoid (`21` policy-controlled DoFs with `2` head joints excluded during training).
 
+<p align="center">
+  <img src="docs/auto_course.gif" alt="MuJoCo sim2sim auto-course demo: AgiBot X2 Ultra traversing slope, stairs, discrete blocks, gaps, and platforms" width="640">
+</p>
+
 ## Key Features
 
 - **Robot (`src/ssr_mjlab/robots/x2_ultra/`)**: Built from the vendored official AgiBot X2 Ultra MJCF/URDF (`assets/robots/x2_ultra/`) with `head_yaw_joint` and `head_pitch_joint` excluded (head inertia merged into `torso_link`), `waist_pitch/roll` and `6` wrist joints welded, fitted capsule collision geometry (including `7` parallel foot sole capsules), `HOME_KEYFRAME` default pose, and exact Table 14 PD gains and action scales (`50 Hz`).
