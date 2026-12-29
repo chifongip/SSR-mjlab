@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
-import trimesh
+
+if TYPE_CHECKING:
+    import trimesh
 
 from ssr_mjlab.terrains.config import (
     TERRAIN_COLUMN_TO_TYPE,
@@ -677,6 +680,8 @@ def generate_ssr_terrain(spec: mujoco.MjSpec, cfg: SsrTerrainCfg) -> GeneratedTe
 
 def _hfield_to_trimesh(mj_model: mujoco.MjModel, geom_idx: int) -> trimesh.Trimesh:
     """Convert a MuJoCo mjGEOM_HFIELD into a local-frame solid trimesh matching mj_ray."""
+    import trimesh
+
     hid = int(mj_model.geom_dataid[geom_idx])
     nrow = int(mj_model.hfield_nrow[hid])
     ncol = int(mj_model.hfield_ncol[hid])
@@ -722,6 +727,8 @@ def _hfield_to_trimesh(mj_model: mujoco.MjModel, geom_idx: int) -> trimesh.Trime
 
 def build_terrain_trimesh(mj_model: mujoco.MjModel) -> trimesh.Trimesh:
     """Concatenate all static terrain geoms into one world-space triangle mesh for Warp ray-casting."""
+    import trimesh
+
     data = mujoco.MjData(mj_model)
     mujoco.mj_forward(mj_model, data)
 

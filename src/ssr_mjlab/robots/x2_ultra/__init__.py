@@ -1,5 +1,9 @@
 """AgiBot X2 Ultra (21 policy DoF) robot asset and PD controller."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from ssr_mjlab.robots.x2_ultra.config import (
     ACTION_CLIP,
     CANONICAL_JOINT_NAMES,
@@ -32,12 +36,14 @@ from ssr_mjlab.robots.x2_ultra.config import (
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
 )
-from ssr_mjlab.robots.x2_ultra.joint_control import SsrJointControl, SsrJointControlCfg
 from ssr_mjlab.robots.x2_ultra.model import (
     build_x2_ultra_spec,
     get_occluder_mesh_manifest,
     make_x2_ultra_cfg,
 )
+
+if TYPE_CHECKING:
+    from ssr_mjlab.robots.x2_ultra.joint_control import SsrJointControl, SsrJointControlCfg
 
 __all__ = [
     "ACTION_CLIP",
@@ -76,3 +82,11 @@ __all__ = [
     "get_occluder_mesh_manifest",
     "make_x2_ultra_cfg",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("SsrJointControl", "SsrJointControlCfg"):
+        from ssr_mjlab.robots.x2_ultra import joint_control
+
+        return getattr(joint_control, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,6 +1,9 @@
 """7-column (5 semantic terrain families) x 20-level curriculum terrain atlas and broadphase."""
 
-from ssr_mjlab.terrains.broadphase import TerrainBroadphase
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from ssr_mjlab.terrains.config import (
     DEFAULT_TERRAIN_PROPORTIONS,
     HEIGHT_RESOLUTION,
@@ -25,7 +28,10 @@ from ssr_mjlab.terrains.generators import (
     build_terrain_trimesh,
     generate_ssr_terrain,
 )
-from ssr_mjlab.terrains.heights import TerrainHeightField
+
+if TYPE_CHECKING:
+    from ssr_mjlab.terrains.broadphase import TerrainBroadphase
+    from ssr_mjlab.terrains.heights import TerrainHeightField
 
 __all__ = [
     "DEFAULT_TERRAIN_PROPORTIONS",
@@ -51,3 +57,15 @@ __all__ = [
     "generate_ssr_terrain",
     "resolve_terrain_column",
 ]
+
+
+def __getattr__(name: str):
+    if name == "TerrainBroadphase":
+        from ssr_mjlab.terrains.broadphase import TerrainBroadphase
+
+        return TerrainBroadphase
+    if name == "TerrainHeightField":
+        from ssr_mjlab.terrains.heights import TerrainHeightField
+
+        return TerrainHeightField
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

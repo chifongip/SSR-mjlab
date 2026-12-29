@@ -1,0 +1,30 @@
+[project]
+name = "ssr-mjlab-sim2sim"
+version = "0.1.0"
+description = "Standalone Python 3.10 UV environment for SSR-mjlab ROS 2 Humble MuJoCo sim2sim"
+# ROS 2 Humble rclpy and aimdk_msgs prebuilt bindings target CPython 3.10 on Ubuntu 22.04.
+requires-python = "==3.10.*"
+dependencies = [
+    "glfw",
+    "imageio",
+    "imageio-ffmpeg==0.6.0",
+    "mujoco==3.17.0",
+    "numpy",
+    "onnxruntime",
+    "pillow",
+    "pygame==2.6.1",
+    "pyyaml",
+    "scipy",
+    "ssr-mjlab",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = ["GitPython>=3.1.59", "lxml>=6.1.0"]
+
+[tool.uv.sources]
+ssr-mjlab = { path = "..", editable = true }

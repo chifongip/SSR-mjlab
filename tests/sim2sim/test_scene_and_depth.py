@@ -1,0 +1,230 @@
+"""Tests for SSR-mjlab MuJoCo sim2sim scenes, depth camera, preprocessing, and viewer helpers."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+
+import mujoco
+import numpy as np
+import pytest
+
+from ssr_mjlab.robots.x2_ultra.config import (
+    CANONICAL_JOINT_NAMES,
+    DEFAULT_JOINT_POS,
+    DEFAULT_ROOT_POS,
+    EFFORT_LIMITS_NM,
+    JOINT_ARMATURE,
+    JOINT_FRICTIONLOSS,
+    NUM_ACTIONS,
+    TERMINATION_EXCLUDED_BODIES,
+    WAIST_CAMERA_MOUNT,
+)
+from ssr_mjlab.robots.x2_ultra.model import build_x2_ultra_spec
+from ssr_mjlab.sim2sim.depth import (
+    CROP_SIZE,
+    MujocoDepthCamera,
+    normalize_depth_meters,
+    preprocess_depth_image,
+)
+from ssr_mjlab.sim2sim.scene import (
+    DEFAULT_CONFIG_PATH,
+    DEPTH_CAMERA_NAME,
+    DEPTH_OCCLUDER_GEOM_GROUP,
+    TERRAIN_SECTIONS,
+    add_camera_frustum_to_scene,
+    build_sim2sim_model,
+    depth_to_overlay_rgb,
+    load_config,
+    reset_robot_to_standing,
+)
+from ssr_mjlab.terrains.config import TERRAIN_GEOM_GROUP
+
+
+@pytest.fixture(scope="module")
+def course_info():
+    return build_sim2sim_model("course", seed=42)
+
+
+@pytest.fixture(scope="module")
+def flat_info():
+    return build_sim2sim_model("flat")
+
+
+def test_course_scene_matches_training_x2_ultra_spec(course_info) -> None:
+    model = course_info.mj_model
+    train_model = build_x2_ultra_spec().compile()
+
+    assert model.nu == NUM_ACTIONS == 21
+    assert model.ncam == 1
+    assert len(course_info.excluded_contact_body_ids) == len(TERMINATION_EXCLUDED_BODIES)
+    assert len(course_info.foot_site_ids) == 2
+
+    # Static terrain attaches to worldbody (body 0), so nbody and stat.meanmass match robot only.
+    assert model.nbody == train_model.nbody
+    assert model.stat.meanmass == pytest.approx(train_model.stat.meanmass, rel=1e-4)
+    assert model.stat.meanmass < 5.0
+    np.testing.assert_allclose(model.stat.center, (0.0, 0.0, 0.5), atol=1e-6)
+    # Dual-LOD: group 1 preserves full exterior CAD visual meshes while group 5 holds <15k depth proxies.
+    g1_faces = sum(
+        int(model.mesh_facenum[model.geom_dataid[gid]])
+        for gid in range(model.ngeom)
+        if model.geom_group[gid] == 1 and model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_MESH
+    )
+    g5_faces = sum(
+        int(model.mesh_facenum[model.geom_dataid[gid]])
+        for gid in range(model.ngeom)
+        if model.geom_group[gid] == DEPTH_OCCLUDER_GEOM_GROUP
+        and model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_MESH
+    )
+    assert g1_faces > 500_000, "Group 1 must preserve full-detail exterior visual meshes"
+    assert 0 < g5_faces < 20_000, f"Group 5 depth proxies should be <20k faces, got {g5_faces}"
+    for bidx in range(1, train_model.nbody):
+        bname = mujoco.mj_id2name(train_model, mujoco.mjtObj.mjOBJ_BODY, bidx)
+        sim_bidx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, bname)
+        assert sim_bidx >= 0
+        assert model.body_mass[sim_bidx] == pytest.approx(train_model.body_mass[bidx], rel=1e-5)
+
+    # All group-3 collision geoms match build_x2_ultra_spec() contact properties 1-to-1.
+    train_col = [gid for gid in range(train_model.ngeom) if train_model.geom_group[gid] == 3]
+    sim_col = [gid for gid in range(model.ngeom) if model.geom_group[gid] == 3]
+    assert len(sim_col) == len(train_col)
+    for t_gid in train_col:
+        gname = mujoco.mj_id2name(train_model, mujoco.mjtObj.mjOBJ_GEOM, t_gid)
+        s_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+        assert s_gid >= 0
+        assert model.geom_contype[s_gid] == train_model.geom_contype[t_gid]
+        assert model.geom_conaffinity[s_gid] == train_model.geom_conaffinity[t_gid]
+        assert model.geom_condim[s_gid] == train_model.geom_condim[t_gid]
+        assert model.geom_priority[s_gid] == train_model.geom_priority[t_gid]
+
+    # Elastic band perturbation force arrow must render at full ~1 m height (not squashed by terrain mass).
+    data = mujoco.MjData(model)
+    reset_robot_to_standing(course_info, data, DEFAULT_ROOT_POS)
+    data.xfrc_applied[course_info.torso_body_id, :3] = (0.0, 0.0, 364.0)
+    opt = mujoco.MjvOption()
+    mujoco.mjv_defaultOption(opt)
+    opt.flags[mujoco.mjtVisFlag.mjVIS_PERTFORCE] = True
+    cam_v = mujoco.MjvCamera()
+    mujoco.mjv_defaultCamera(cam_v)
+    scn = mujoco.MjvScene(model, maxgeom=2000)
+    mujoco.mjv_updateScene(model, data, opt, mujoco.MjvPerturb(), cam_v, mujoco.mjtCatBit.mjCAT_ALL, scn)
+    arrow_lengths = [
+        float(scn.geoms[i].size[2])
+        for i in range(scn.ngeom)
+        if scn.geoms[i].type == mujoco.mjtGeom.mjGEOM_ARROW
+    ]
+    assert arrow_lengths and max(arrow_lengths) > 0.5
+
+    # Canonical 21 joints, actuator order, effort limits, armature, and frictionloss.
+    for i, jname in enumerate(CANONICAL_JOINT_NAMES):
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        assert jid >= 0
+        assert int(course_info.qpos_adr[i]) == int(model.jnt_qposadr[jid])
+        assert int(course_info.dof_adr[i]) == int(model.jnt_dofadr[jid])
+        assert mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i) == jname
+        dof = int(course_info.dof_adr[i])
+        assert model.dof_armature[dof] == pytest.approx(JOINT_ARMATURE)
+        assert model.dof_frictionloss[dof] == pytest.approx(JOINT_FRICTIONLOSS)
+
+    np.testing.assert_allclose(model.actuator_ctrlrange[:, 1], EFFORT_LIMITS_NM)
+    assert int((model.geom_group == TERRAIN_GEOM_GROUP).sum()) > 10
+    assert [name for name, _, _ in TERRAIN_SECTIONS] == [
+        "slope",
+        "stairs",
+        "discrete",
+        "gap",
+        "platform",
+    ]
+
+
+def test_flat_scene_and_custom_xml_config_resolution(flat_info, tmp_path: Path) -> None:
+    model = flat_info.mj_model
+    assert model.nu == NUM_ACTIONS
+    floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    assert floor_id >= 0
+    assert model.geom_group[floor_id] == TERRAIN_GEOM_GROUP
+
+    default_cfg = load_config(DEFAULT_CONFIG_PATH)
+    assert default_cfg["SCENE"] == "course"
+    assert default_cfg["SIMULATE_DT"] == pytest.approx(0.005)
+    assert default_cfg["VIEWER_DT"] == pytest.approx(0.02)
+
+    rel_cfg = tmp_path / "rel.yaml"
+    rel_cfg.write_text("SCENE: custom_scene.xml\n")
+    assert load_config(rel_cfg)["SCENE"] == str((tmp_path / "custom_scene.xml").resolve())
+
+
+def test_depth_camera_symmetry_slant_distance_and_preprocessing(flat_info) -> None:
+    model = flat_info.mj_model
+    data = mujoco.MjData(model)
+    reset_robot_to_standing(flat_info, data, DEFAULT_ROOT_POS)
+
+    cam = MujocoDepthCamera(model, DEPTH_CAMERA_NAME)
+    try:
+        depth_m = cam.render_meters(data)
+        depth_norm = cam.render_normalized(data)
+    finally:
+        cam.release()
+
+    assert depth_m.shape == (CROP_SIZE, CROP_SIZE) and depth_m.dtype == np.float32
+    assert depth_norm.shape == (CROP_SIZE, CROP_SIZE) and depth_norm.dtype == np.float32
+    assert np.isfinite(depth_m).all() and np.isfinite(depth_norm).all()
+    assert float(depth_norm.min()) >= 0.0 and float(depth_norm.max()) <= 1.0
+    assert float(depth_norm.std()) > 0.01
+
+    # Flat-floor depth must be strictly left-right symmetric.
+    assert float(np.abs(depth_norm - depth_norm[:, ::-1]).max()) < 1e-5
+
+    # Center pixel matches analytical flat-floor slant distance ~0.842 / sin(50 deg).
+    expected_m = 0.842 / math.sin(math.radians(float(WAIST_CAMERA_MOUNT["pitch_down_deg"])))
+    assert float(depth_m[18, 18]) == pytest.approx(expected_m, abs=0.05)
+    np.testing.assert_allclose(depth_norm, normalize_depth_meters(depth_m), atol=1e-6)
+
+    # Preprocess RealSense-style 640x360 16UC1 (millimeters) with 0-depth holes -> 36x36 [0, 1].
+    raw_mm = np.full((360, 640), 1550, dtype=np.uint16)  # 1.55 m -> normalized 0.5
+    raw_mm[0:10, 0:10] = 0  # invalid pixel -> clipped to far_clip (3.0 m)
+    norm_from_16u = preprocess_depth_image(
+        raw_mm, encoding="16UC1", target_size=36, near_clip=0.1, far_clip=3.0
+    )
+    assert norm_from_16u.shape == (36, 36) and norm_from_16u.dtype == np.float32
+    assert float(norm_from_16u[18, 18]) == pytest.approx((1.55 - 0.1) / 2.9, abs=1e-4)
+
+
+def test_camera_frustum_and_depth_overlay(flat_info) -> None:
+    model = flat_info.mj_model
+    data = mujoco.MjData(model)
+    reset_robot_to_standing(flat_info, data, DEFAULT_ROOT_POS)
+
+    cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, DEPTH_CAMERA_NAME)
+    waist_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "waist_yaw_link")
+    expected_pos = data.xpos[waist_id] + data.xmat[waist_id].reshape(3, 3) @ np.asarray(
+        WAIST_CAMERA_MOUNT["pos"], dtype=np.float64
+    )
+    np.testing.assert_allclose(data.cam_xpos[cam_id], expected_pos, atol=1e-6)
+
+    scene = mujoco.MjvScene(model, maxgeom=64)
+    frustum_depth = 0.25
+    add_camera_frustum_to_scene(
+        scene, model, data, DEPTH_CAMERA_NAME, aspect=1.0, frustum_depth=frustum_depth
+    )
+    assert scene.ngeom == 9
+    axis_geom = scene.geoms[8]
+    expected_axis = np.array([math.cos(math.radians(50.0)), 0.0, -math.sin(math.radians(50.0))])
+    np.testing.assert_allclose(axis_geom.mat[:, 2], expected_axis, atol=1e-4)
+
+    # Capacity guard & unknown camera guard.
+    small_scene = mujoco.MjvScene(model, maxgeom=5)
+    add_camera_frustum_to_scene(small_scene, model, data, DEPTH_CAMERA_NAME)
+    assert small_scene.ngeom == 0
+    add_camera_frustum_to_scene(scene, model, data, "missing_camera")
+    assert scene.ngeom == 9
+
+    frame = np.full((36, 36), 0.25, dtype=np.float32)
+    rgb = depth_to_overlay_rgb(frame, scale=4, velocities=(0.8, -0.2, 0.3))
+    assert rgb.shape == (36 * 4 + 74, 36 * 4, 3) and rgb.dtype == np.uint8
+    assert rgb[36 * 4 + 2 : -1, 1:-1].max() > 150
+    np.testing.assert_allclose(data.qpos[flat_info.qpos_adr], DEFAULT_JOINT_POS, atol=1e-6)

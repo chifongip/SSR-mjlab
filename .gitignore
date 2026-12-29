@@ -1,6 +1,7 @@
 # Virtual environments & uv cache
 .venv/
 .uv-cache/
+sim2sim/.aimdk_msgs/
 
 # Python caches & build artifacts
 __pycache__/

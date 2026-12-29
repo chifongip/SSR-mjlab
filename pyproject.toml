@@ -7,7 +7,7 @@ name = "ssr-mjlab"
 version = "0.1.0"
 description = "Reproduction of SSR (CoRL 2026) on AgiBot X2 Ultra in MJLab"
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.10,<3.15"
 dependencies = [
     "mjlab==1.6.0; python_version >= '3.11'",
     "onnxruntime",

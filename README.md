@@ -46,17 +46,61 @@ tensorboard --logdir runs/ssr_x2_4gpu
 ./mjlab-env.sh run python scripts/eval.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt
 ```
 
-## Sim2Sim Acceptance Testing
+## MuJoCo Sim2Sim (ROS 2 Humble + `aimdk_msgs`)
 
-Standalone pure-MuJoCo (`200 Hz`) + ONNX Runtime (`50 Hz`) straight-line traversal test across all `5` SSR terrain categories (`slope`, `stairs`, `discrete`, `gap`, `platform`; ~`30 m` along `+X`) with offscreen `64×36 → 36×36` waist depth rendering (decoupled from `SsrEnv` / Warp). Passing a `.pt` checkpoint automatically exports a temporary `.onnx` model via `scripts/export_onnx.py`.
+Dual-process interactive MuJoCo sim2sim (`200 Hz` physics + `50/60 Hz` offscreen `64×36 → 36×36` waist depth camera + `50 Hz` standalone ONNX Runtime policy) communicating over **ROS 2 Humble** using AgiBot's official [`aimdk_msgs`](https://github.com/chifongip/aimdk_msgs) interfaces (`/aima/hal/joint/{leg,waist,arm,head}/{state,command}`, `/aima/hal/imu/torso/state`, `/aima/mc/locomotion/velocity`, `/camera/depth/image_rect_raw`, `/joy`).
+
+Sync the standalone Python 3.10 sim2sim environment and fetch prebuilt `aimdk_msgs` (leaves the root Python 3.13 MJLab training `.venv` untouched):
 
 ```bash
-# Headless acceptance test with MP4 recording (saved to runs/sim2sim/auto_course.mp4) and JSON report
-./mjlab-env.sh run python scripts/sim2sim_auto_course.py \
-  runs/ssr_x2_4gpu/model_020000.pt --speed 1.0 --record --output runs/sim2sim/auto_course.json
+./sim2sim-env.sh setup
+```
 
-# Test a pre-exported ONNX model with live MuJoCo passive viewer
-./mjlab-env.sh run python scripts/sim2sim_auto_course.py \
+> **Safety Isolation**: By default, `./sim2sim-env.sh` clears `FASTRTPS_DEFAULT_PROFILES_FILE`, sets `ROS_LOCALHOST_ONLY=1`, and isolates `ROS_DOMAIN_ID=0` so local sim2sim traffic never leaks onto a physical X2 robot network. Pass `--inherit-ros-env` (or `SSR_SIM2SIM_KEEP_ROS_ENV=1`) to intentionally use the host's ROS 2 / DDS configuration.
+
+Run the MuJoCo simulator and standalone 50 Hz SSR policy in two terminals (`--model-path` accepts either `.onnx` or a `.pt` checkpoint, auto-exporting `.pt` via `scripts/export_onnx.py`):
+
+```bash
+# Terminal 1: MuJoCo simulator (5-category 30 m course by default; auto-detects Xbox pad)
+./sim2sim-env.sh sim
+# Optional: flat ground, disable built-in joystick, custom spawn, 60 Hz D435i rate, or hide overlays
+./sim2sim-env.sh sim --scene flat --no-joystick
+./sim2sim-env.sh sim --spawn 8.0 0 0.68 --depth-fps 60
+./sim2sim-env.sh sim --no-camera-viz --no-depth-overlay
+
+# Terminal 2: Standalone 50 Hz SSR ONNX policy
+./sim2sim-env.sh policy --model-path runs/ssr_x2_4gpu/model_020000.pt
+# Or with terminal keyboard control:
+./sim2sim-env.sh policy --model-path runs/ssr_x2_4gpu/policy.onnx --input keyboard
+```
+
+| Action | Xbox controller (`/joy`) | Policy terminal (`--input keyboard`) |
+| :--- | :--- | :--- |
+| Initialize stand pose & reset GRU/history | `A` + `X` | `i` |
+| Start SSR policy | `Start` | `]` |
+| Stop policy (hold pose & reset GRU/history) | `B` + `Y` | `o` |
+| Toggle stand / walk | `RT` (`R2`) | `=` |
+| Zero velocity & clear fixed-X | `LT` (`L2`) | `z` |
+| Drive forward/back (`vx`) & lateral (`vy`) | Left stick (`ly` / `lx`) | `w`/`s` (`vx`), `a`/`d` (`vy`) |
+| Drive yaw (`wz`) | Right stick (`rx`) | `q`/`e` (`wz`) |
+| Fixed forward speed / KP scale tuning | `A+up/down`, `LB+RB`, `Y/A+left/right`, `A+Y` | — |
+
+In the MuJoCo window, `7`/`8` raise/lower the elastic band, `9` toggles/releases it, `3`–`6` move its anchor, and `R` toggles follow-camera recording to `runs/sim2sim/simulation.mp4`.
+
+Headless validation & automated 5-category course testing (`slope`, `stairs`, `discrete`, `gap`, `platform`; ~`30 m` along `+X`):
+
+```bash
+# Run sim2sim unit & live ROS 2 loopback integration tests
+./sim2sim-env.sh run pytest -v tests/sim2sim
+
+# Quick headless closed-loop sanity check (JSON metrics + trajectory trace)
+./sim2sim-env.sh run python scripts/check_sim2sim.py \
+  runs/ssr_x2_4gpu/model_020000.pt --output runs/sim2sim/headless.json
+
+# Full 30 m straight-line acceptance test with MP4 recording (works in both sim2sim-env.sh and mjlab-env.sh)
+./sim2sim-env.sh run python scripts/sim2sim_auto_course.py \
+  runs/ssr_x2_4gpu/model_020000.pt --speed 1.0 --record --output runs/sim2sim/auto_course.json
+./sim2sim-env.sh run python scripts/sim2sim_auto_course.py \
   runs/ssr_x2_4gpu/policy.onnx --speed 1.0 --viewer --record
 ```
 
