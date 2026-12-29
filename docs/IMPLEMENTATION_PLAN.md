@@ -14,7 +14,7 @@
   - **訓練中排除 2 個頭部關節**（`head_yaw_joint`、`head_pitch_joint`），將頭部連桿質量（合計 `1.7193 kg`）與幾何固定合併至 `torso_link`；同時焊接 `waist_pitch_joint`、`waist_roll_joint` 與左右手腕 6 軸至父連桿，形成與論文完全一致的 **21 DoF** 策略控制模型。
   - 物理碰撞幾何參考 [x2_ultra_no_head.xml](x2_ultra_no_head.xml) 的精調膠囊體（含足底 7 根平行膠囊 `r=0.015 m`）；Warp 自遮擋深度渲染使用官方真實連桿 STL 的 `<1 mm` 降面網格（全身 `< 15,000` 三角形）。
   - 預設站姿 $\theta^{\text{def}}$ 採用 [x2_constants.py](x2_constants.py) 中的 `HOME_KEYFRAME`；PD 增益與動作縮放嚴格採用論文 **Table 14**。
-- **AMP 模組政策**：完整實作論文第 3.4 節之**地形專屬多鑑別器 AMP（5 個地形鑑別器、5 幀 63 維特徵、LSGAN + 梯度懲罰 $w^{\text{gp}}=20.0$、權重衰減 `1e-4`、`MotionClipDataset` 介面）**並以合成資料通過完整單元測試；因論文未公開運動捕捉資料集，預設配置 **`use_amp: bool = False`**（$r^s \equiv 0$、$w_s = 0.0$、略過鑑別器更新），對齊論文 Sec. 4.1 的 `NoStyle` 消融基準，未來補入 `.npz` 動作資料集即可無痛開啟。
+- **AMP 模組政策**：完整實作論文第 3.4 節之**地形專屬多鑑別器 AMP（5 個地形鑑別器、5 幀 63 維特徵、LSGAN + 梯度懲罰 $w^{\text{gp}}=20.0$、權重衰減 `1e-4`、`AmpObsNormalizer`、`AmpReplayBuffer`、`MotionClipDataset` 均衡採樣）**，並已以公開 AMASS `SMPL-X N` 建置完成 70 段（140 檔 $C_2$ 鏡像）5 地形資料集 [assets/amp_dataset/](../assets/amp_dataset/)（詳見 [AMP_DATASET.md](AMP_DATASET.md)）。預設配置仍維持 **`use_amp: bool = False`**（$r^s \equiv 0$、$w_s = 0.0$、略過鑑別器更新）以保留 `NoStyle` 基準與向後相容，透過 `--use-amp true` 即可啟用完整 5 地形 AMP 訓練。
 - **硬體與分散式訓練**：
   - 本機（NVIDIA RTX 4090 Laptop 16 GiB）負責程式碼開發、單元測試、深度影像目視檢查與小規模訓練煙霧測試。
   - 完整訓練於 **4× NVIDIA RTX 6000 Ada Pro（4× 48 GiB）** 執行。

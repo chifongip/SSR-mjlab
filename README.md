@@ -11,7 +11,7 @@ MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid 
 - **Robot (`src/ssr_mjlab/robots/x2_ultra/`)**: Built from the vendored official AgiBot X2 Ultra MJCF/URDF (`assets/robots/x2_ultra/`) with `head_yaw_joint` and `head_pitch_joint` excluded (head inertia merged into `torso_link`), `waist_pitch/roll` and `6` wrist joints welded, fitted capsule collision geometry (including `7` parallel foot sole capsules), `HOME_KEYFRAME` default pose, and exact Table 14 PD gains and action scales (`50 Hz`).
 - **Curriculum Terrains & Broadphase (`src/ssr_mjlab/terrains/`)**: `5` terrain families (`slope`, `stairs`, `discrete`, `gap`, `platform`) × `20` difficulty levels (`8 m × 4 m` tiles), `2.5 cm` vectorized GPU heightfield, and `TerrainBroadphase` (`NXN`) to avoid 4096-env sweep-and-prune overflow.
 - **Depth Camera (`src/ssr_mjlab/sensors/`)**: NVIDIA Warp implementation of SSR Algorithm 1 on a waist-mounted (`waist_yaw_link`, `50 deg` downward pitch) D435i camera using decimated true link meshes (`< 15,000` triangles total) with per-env pose/FoV randomization and self-occluded pixel noise.
-- **Networks & Learning (`src/ssr_mjlab/models/`, `src/ssr_mjlab/learning/`)**: Exact $C_2$-equivariant recurrent cross-modal encoder (`EqMLP`, `EqCNN`, `EqGRU`), `VelocityEstimator`, 5-expert `MoEActor`, 3-head `MultiCritic`, `FootholdImaginationModel` (activated once `global_mean_terrain_level > 2`), Latent-Space Symmetry Augmentation, and a full 5-terrain Multi-Discriminator AMP implementation (disabled by default via `use_amp=False` since the paper did not release its motion dataset).
+- **Networks & Learning (`src/ssr_mjlab/models/`, `src/ssr_mjlab/learning/`)**: Exact $C_2$-equivariant recurrent cross-modal encoder (`EqMLP`, `EqCNN`, `EqGRU`), `VelocityEstimator`, 5-expert `MoEActor`, 3-head `MultiCritic`, `FootholdImaginationModel` (activated once `global_mean_terrain_level > 2`), Latent-Space Symmetry Augmentation, and a full 5-terrain Multi-Discriminator AMP pipeline backed by the curated 70-clip (140 $C_2$-mirrored files) AMASS `SMPL-X N` Table 11 dataset at `assets/amp_dataset/` (see [`docs/AMP_DATASET.md`](docs/AMP_DATASET.md); `use_amp=False` remains the default for backward compatibility).
 
 ## Environment Setup & Asset Preparation
 
@@ -38,6 +38,13 @@ MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid 
 # Full training on 4x NVIDIA RTX 6000 Ada Pro (4096 total envs = 1024 envs/GPU)
 ./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
   --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_4gpu --run-name main
+
+# Full training with 5-terrain Multi-Discriminator AMP enabled (see docs/AMP_DATASET.md)
+./mjlab-env.sh run python scripts/audit_amp_dataset.py assets/amp_dataset
+./mjlab-env.sh run python scripts/visualize_amp_clip.py assets/amp_dataset --unique --auto-advance --speed 1.5
+./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
+  --num-envs 4096 --max-iterations 20000 --use-amp true --amp-dataset-dir assets/amp_dataset \
+  --log-dir runs/ssr_x2_4gpu_amp --run-name amp_5terrain
 
 # Monitor TensorBoard across timestamped runs
 tensorboard --logdir runs/ssr_x2_4gpu
@@ -133,5 +140,6 @@ MPLCONFIGDIR=/tmp/mpl ./mjlab-env.sh run python scripts/inspect_scene.py \
 
 ## Documentation
 
+- [AMP_DATASET.md](docs/AMP_DATASET.md)
 - [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - [RL_TASK_SETUP_AND_DEVIATIONS.md](docs/RL_TASK_SETUP_AND_DEVIATIONS.md)
