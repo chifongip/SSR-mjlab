@@ -62,12 +62,16 @@ class SsrTrainCfg:
     kl_coef: float = 1.0
     vel_mse_coef: float = 2.0
 
-    # Multi-Discriminator AMP (Sec. 3.4, Table 9 — disabled by default)
+    # Multi-Discriminator AMP (Sec. 3.4, Table 9 — opt-in via use_amp=True)
     use_amp: bool = False
     amp_dataset_dir: str | None = None
+    amp_normalize_obs: bool = True
+    amp_balanced_sampling: bool = True
     amp_weight_decay: float = 1e-4
     amp_gp_coef: float = 20.0
-    amp_batch_size: int = 2048
+    amp_batch_size: int = 4096  # Global AMP batch size across all DDP ranks (~820/terrain)
+    amp_num_updates: int = 4  # World-size-invariant AMP discriminator steps per PPO iteration
+    amp_replay_buffer_size: int = 500_000  # Global policy replay buffer capacity (<=0 disables)
 
     # Architecture dimensions
     proprio_history_len: int = 5

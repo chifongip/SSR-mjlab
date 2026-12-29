@@ -45,6 +45,16 @@ class SsrTrainer:
         self.device = torch.device(dist_ctx.device)
         self.iteration = 0
 
+        env_cfg = getattr(env, "cfg", None)
+        if env_cfg is not None and hasattr(env_cfg, "use_amp") and bool(env_cfg.use_amp) != bool(cfg.use_amp):
+            raise ValueError(
+                f"AMP configuration mismatch: env.cfg.use_amp={env_cfg.use_amp} != train_cfg.use_amp={cfg.use_amp}"
+            )
+        if cfg.use_amp and amp_dataset is None:
+            raise ValueError(
+                "SsrTrainer with use_amp=True requires a non-None amp_dataset."
+            )
+
         self.ppo = SsrPPO(cfg, dist_ctx, amp_dataset=amp_dataset)
         for mod in (
             self.ppo.encoder,
@@ -67,6 +77,7 @@ class SsrTrainer:
             env.num_envs,
             self.device,
             proprio_history_len=cfg.proprio_history_len,
+            amp_history_len=cfg.amp_history_len,
             depth_shape=(1, env.cfg.depth_cfg.height, env.cfg.depth_cfg.width),
         )
 

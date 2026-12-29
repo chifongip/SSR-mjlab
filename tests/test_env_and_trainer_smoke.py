@@ -91,7 +91,7 @@ def _ddp_amp_worker(rank: int, world_size: int, port: int, out_queue) -> None:
         from ssr_mjlab.models.amp import TerrainMultiDiscriminatorAMP
 
         torch.manual_seed(42 + rank)
-        amp = TerrainMultiDiscriminatorAMP()
+        amp = TerrainMultiDiscriminatorAMP(normalize_obs=True)
         broadcast_module(amp, ctx)
         ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, seed=0, device="cpu")
         opt = torch.optim.Adam(amp.parameters(), lr=5e-4, weight_decay=1e-4)
@@ -102,16 +102,23 @@ def _ddp_amp_worker(rank: int, world_size: int, port: int, out_queue) -> None:
             if rank == 0
             else torch.tensor([2, 3, 4, 4], dtype=torch.long)
         )
-        policy_psi = torch.randn(len(t_ids), 315)
+        policy_psi = torch.randn(len(t_ids), 315) + float(rank)
         expert_psi = ds.sample(t_ids)
+        amp.update_normalizer(expert_psi, policy_psi, dist_ctx=ctx)
         loss, _ = amp.compute_discriminator_loss(expert_psi, policy_psi, t_ids, gp_coef=20.0)
         opt.zero_grad()
         loss.backward()
         all_reduce_grads(amp, ctx)
         opt.step()
 
+        assert amp.normalizer is not None
         weights = [d[0].weight.detach().clone() for d in amp.discriminators]
-        out_queue.put((rank, weights))
+        norm_state = (
+            amp.normalizer.mean.detach().clone(),
+            amp.normalizer.var.detach().clone(),
+            float(amp.normalizer.count.item()),
+        )
+        out_queue.put((rank, weights, norm_state))
     finally:
         cleanup_distributed(ctx)
 
@@ -496,10 +503,13 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         manager = mp.Manager()
         q = manager.Queue()
         mp.spawn(_ddp_amp_worker, args=(2, port, q), nprocs=2, join=True)
-        _, w0 = q.get(timeout=30)
-        _, w1 = q.get(timeout=30)
+        _, w0, n0 = q.get(timeout=30)
+        _, w1, n1 = q.get(timeout=30)
         for tid in range(5):
             self.assertTrue(torch.allclose(w0[tid], w1[tid], atol=1e-6), f"Disc {tid} desync")
+        self.assertTrue(torch.allclose(n0[0], n1[0], atol=1e-6), "AMP normalizer mean desync")
+        self.assertTrue(torch.allclose(n0[1], n1[1], atol=1e-6), "AMP normalizer var desync")
+        self.assertAlmostEqual(n0[2], n1[2], places=5)
 
     def test_ppo_adaptive_kl_not_crushed_by_asymmetric_actor(self) -> None:
         from ssr_mjlab.learning.ppo_ssr import SsrPPO
@@ -1146,6 +1156,118 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         w4_diff = float((ppo.amp.discriminators[4][0].weight - w4_before).abs().max().item())
         self.assertGreater(w0_diff, 0.0)
         self.assertEqual(w4_diff, 0.0)
+
+    def test_amp_trainer_config_validation_checkpoint_and_nan_resilience(self) -> None:
+        mock_depth = type("MockDepth", (), {"height": 36, "width": 36})()
+        mock_cfg_amp = type("MockCfg", (), {"depth_cfg": mock_depth, "use_amp": True})()
+        mock_cfg_noamp = type("MockCfg", (), {"depth_cfg": mock_depth, "use_amp": False})()
+        mock_cur = type(
+            "MockCur",
+            (),
+            {
+                "terrain_levels": torch.zeros(4, dtype=torch.long),
+                "cleared_max_level": torch.zeros(4, dtype=torch.bool),
+                "foothold_active": False,
+                "terrain_types": torch.tensor([0, 1, 2, 3], dtype=torch.long),
+                "num_rows": 20,
+                "num_envs": 4,
+                "_refresh_tile_cache": lambda self: None,
+            },
+        )()
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Missing amp_dataset with use_amp=True must fail fast
+            env_amp = type("MockEnv", (), {"num_envs": 4, "ssr_curriculum": mock_cur, "cfg": mock_cfg_amp})()
+            tcfg_amp = SsrTrainCfg(
+                num_envs=4, num_steps_per_iter=4, num_learning_epochs=1, num_mini_batches=2,
+                use_amp=True, amp_num_updates=2, amp_batch_size=8, log_dir=tmp,
+            )
+            with self.assertRaises(ValueError):
+                SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=None)
+
+            # 2) env.cfg.use_amp != train_cfg.use_amp must fail fast
+            env_noamp = type("MockEnv", (), {"num_envs": 4, "ssr_curriculum": mock_cur, "cfg": mock_cfg_noamp})()
+            with self.assertRaises(ValueError):
+                SsrTrainer(env_noamp, tcfg_amp, ctx, amp_dataset=ds)
+
+            # 3) AMP update with injected NaN row keeps normalizer & weights finite + checkpoint round-trip
+            trainer = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+            try:
+                storage = trainer.storage
+                storage.clear(torch.zeros(4, 256))
+                for step in range(4):
+                    obs_a = torch.randn(4, 123)
+                    priv = torch.randn(4, 375)
+                    amp_o = torch.randn(4, 315)
+                    if step == 0:
+                        amp_o[0, 0] = float("nan")
+                    with torch.no_grad():
+                        act, logp, mean = trainer.ppo.actor.act(obs_a)
+                        std = trainer.ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                        v_l, v_f, v_s = trainer.ppo.critics(priv)
+                    storage.add(
+                        proprio=torch.randn(4, 72),
+                        next_proprio=torch.randn(4, 72),
+                        proprio_history=torch.randn(4, 5, 72),
+                        depth=torch.rand(4, 1, 36, 36),
+                        privileged=priv,
+                        actor_obs=obs_a,
+                        actions=act,
+                        old_log_probs=logp,
+                        old_means=mean,
+                        old_stds=std,
+                        values_l=v_l,
+                        values_f=v_f,
+                        values_s=v_s,
+                        rewards_l=torch.ones(4) * 0.02,
+                        rewards_f=torch.ones(4) * 0.02,
+                        rewards_s=torch.ones(4) * 0.01,
+                        dones=torch.zeros(4, dtype=torch.bool),
+                        time_outs=torch.zeros(4, dtype=torch.bool),
+                        root_pos_w=torch.zeros(4, 3),
+                        root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(4, 4),
+                        foot_sole_pos_w=torch.zeros(4, 2, 3),
+                        foot_contacts=torch.ones(4, 2, dtype=torch.bool),
+                        amp_obs=amp_o,
+                        terrain_types=torch.tensor([0, 1, 2, 3], dtype=torch.long),
+                    )
+                storage.compute_future_foothold_targets()
+                storage.compute_returns_and_advantages(
+                    torch.zeros(4), torch.zeros(4), torch.zeros(4),
+                    gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.2,
+                )
+                m = trainer.ppo.update(storage)
+                self.assertIn("loss_amp", m)
+                self.assertTrue(torch.isfinite(torch.tensor(m["loss_amp"])))
+                assert trainer.ppo.amp is not None and trainer.ppo.amp.normalizer is not None
+                assert trainer.ppo.amp_replay_buffer is not None
+                self.assertEqual(len(trainer.ppo.amp_replay_buffer), 15)  # 16 - 1 NaN row
+                self.assertTrue(torch.isfinite(trainer.ppo.amp.normalizer.mean).all())
+                self.assertTrue(torch.isfinite(trainer.ppo.amp.normalizer.var).all())
+
+                ckpt = Path(tmp) / "amp_ckpt.pt"
+                trainer.save_checkpoint(ckpt)
+                trainer2 = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+                try:
+                    trainer2.load_checkpoint(ckpt)
+                    assert trainer2.ppo.amp is not None and trainer2.ppo.amp.normalizer is not None
+                    self.assertTrue(
+                        torch.allclose(
+                            trainer.ppo.amp.normalizer.mean, trainer2.ppo.amp.normalizer.mean
+                        )
+                    )
+                    self.assertTrue(
+                        torch.allclose(
+                            trainer.ppo.amp.discriminators[0][0].weight,
+                            trainer2.ppo.amp.discriminators[0][0].weight,
+                        )
+                    )
+                finally:
+                    trainer2.close()
+            finally:
+                trainer.close()
 
 
 if __name__ == "__main__":

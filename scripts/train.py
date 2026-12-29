@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from ssr_mjlab import REPO_ROOT
 from ssr_mjlab.learning import SsrTrainCfg, SsrTrainer, resolve_run_log_dir
 from ssr_mjlab.learning.config import VALID_PRECISIONS, configure_torch_precision
 from ssr_mjlab.learning.distributed import cleanup_distributed, init_distributed
@@ -31,7 +32,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-iterations", type=int, default=20000, help="Number of PPO iterations.")
     parser.add_argument("--num-steps", type=int, default=24, help="Rollout horizon per iteration.")
     parser.add_argument("--use-amp", type=_str_to_bool, default=False, help="Enable 5-terrain AMP (default: false).")
-    parser.add_argument("--amp-dataset-dir", type=Path, default=None, help="Directory with <terrain>/*.npz motion clips.")
+    parser.add_argument(
+        "--amp-dataset-dir",
+        type=Path,
+        default=None,
+        help="Directory with <terrain>/*.npz motion clips (defaults to assets/amp_dataset when --use-amp true).",
+    )
+    parser.add_argument("--amp-normalize-obs", type=_str_to_bool, default=True, help="Enable RunningMeanStd normalization on AMP inputs (default: true).")
+    parser.add_argument("--amp-balanced-sampling", type=_str_to_bool, default=True, help="Sample uniformly across clips per terrain (default: true).")
+    parser.add_argument("--amp-batch-size", type=int, default=4096, help="Global AMP discriminator batch size across all ranks (default: 4096).")
+    parser.add_argument("--amp-num-updates", type=int, default=4, help="AMP discriminator gradient steps per iteration (default: 4).")
+    parser.add_argument("--amp-replay-buffer-size", type=int, default=500_000, help="Global AMP policy replay buffer size across ranks; <=0 disables (default: 500000).")
     parser.add_argument("--synthetic-amp", action="store_true", help="Use synthetic AMP clips for testing.")
     parser.add_argument(
         "--log-dir",
@@ -109,10 +120,20 @@ def main() -> None:
         env = SsrEnv(env_cfg, device=dist_ctx.device)
 
         amp_dataset: MotionClipDataset | None = None
+        resolved_amp_dir: Path | None = args.amp_dataset_dir
         if args.use_amp:
-            if args.amp_dataset_dir is not None:
+            if resolved_amp_dir is None and not args.synthetic_amp:
+                default_amp_dir = REPO_ROOT / "assets" / "amp_dataset"
+                if default_amp_dir.is_dir():
+                    resolved_amp_dir = default_amp_dir
+                    if dist_ctx.is_main:
+                        print(f"[train] Using default AMP dataset: {resolved_amp_dir}")
+            if resolved_amp_dir is not None:
                 amp_dataset = MotionClipDataset.from_directory(
-                    args.amp_dataset_dir, device=dist_ctx.device
+                    resolved_amp_dir,
+                    history_len=env_cfg.amp_history_len,
+                    device=dist_ctx.device,
+                    balanced_sampling=args.amp_balanced_sampling,
                 )
             elif args.synthetic_amp:
                 amp_dataset = make_synthetic_amp_dataset(device=dist_ctx.device)
@@ -128,7 +149,12 @@ def main() -> None:
             num_steps_per_iter=args.num_steps,
             max_iterations=args.max_iterations,
             use_amp=args.use_amp,
-            amp_dataset_dir=str(args.amp_dataset_dir) if args.amp_dataset_dir else None,
+            amp_dataset_dir=str(resolved_amp_dir) if resolved_amp_dir else None,
+            amp_normalize_obs=args.amp_normalize_obs,
+            amp_balanced_sampling=args.amp_balanced_sampling,
+            amp_batch_size=args.amp_batch_size,
+            amp_num_updates=args.amp_num_updates,
+            amp_replay_buffer_size=args.amp_replay_buffer_size,
             log_dir=str(run_log_dir),
             run_name=args.run_name,
             save_interval=args.save_interval,
@@ -159,9 +185,10 @@ def main() -> None:
         history = trainer.train(max_iterations=target_iters)
         if dist_ctx.is_main and history:
             last = history[-1]
+            style_str = f" | r_s={last['mean_reward_s']:.4f}" if args.use_amp else ""
             print(
                 f"[train] finished iter={trainer.iteration} | "
-                f"r_l={last['mean_reward_l']:.4f} | "
+                f"r_l={last['mean_reward_l']:.4f}{style_str} | "
                 f"mean_lvl={last['global_mean_terrain_level']:.2f} | "
                 f"foothold={bool(last['foothold_active'])} | fps={last['fps']:.0f}"
             )

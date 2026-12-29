@@ -46,6 +46,9 @@ _LOSS_KEY_MAP: dict[str, str] = {
     "loss_velocity": "velocity",
     "loss_foothold_nll": "foothold_nll",
     "loss_amp": "amp",
+    "loss_amp_expert": "amp_expert",
+    "loss_amp_policy": "amp_policy",
+    "loss_amp_gp": "amp_gp",
 }
 
 
@@ -174,6 +177,10 @@ class SsrLogger:
         )
         # Per-iteration imagined foothold sigma accumulator: [sum_mean_sigma, count]
         self._iter_foothold_sigma = torch.zeros(2, dtype=torch.float64, device=self.device)
+        # Per-iteration per-terrain AMP style reward sums [num_terrains, 2]: (sum_r_s, count)
+        self._iter_style_stats = torch.zeros(
+            len(TERRAIN_TYPES), 2, dtype=torch.float64, device=self.device
+        )
 
         # Per-iteration accumulators for step extras (cleared after each log())
         self._reward_term_sums: dict[str, float] = {}
@@ -318,6 +325,20 @@ class SsrLogger:
             self._iter_foothold_sigma[0] += float(sigma_mean)
             self._iter_foothold_sigma[1] += 1.0
 
+        # Accumulate per-terrain AMP style reward when enabled (zero GPU-CPU sync)
+        if (
+            self.cfg.use_amp
+            and isinstance(final_obs, dict)
+            and isinstance(final_obs.get("terrain_type"), torch.Tensor)
+        ):
+            t_types_s = final_obs["terrain_type"].to(device=self.device, dtype=torch.long)
+            self._iter_style_stats[:, 0].index_add_(
+                0, t_types_s, r_s.to(device=self.device, dtype=torch.float64)
+            )
+            self._iter_style_stats[:, 1].index_add_(
+                0, t_types_s, torch.ones_like(r_s, device=self.device, dtype=torch.float64)
+            )
+
         # Accumulate per-term locomotion reward breakdown (rank 0)
         if not self.disable_logs:
             reward_terms = extras.get("reward_terms")
@@ -354,6 +375,7 @@ class SsrLogger:
             dist.all_reduce(self._iter_ep_stats, op=dist.ReduceOp.SUM)
             dist.all_reduce(self._iter_foothold_stats, op=dist.ReduceOp.SUM)
             dist.all_reduce(self._iter_foothold_sigma, op=dist.ReduceOp.SUM)
+            dist.all_reduce(self._iter_style_stats, op=dist.ReduceOp.SUM)
             ep_count = float(self._iter_ep_stats[5].item())
             if not self.disable_logs and ep_count > 0.0:
                 inv_cnt = 1.0 / ep_count
@@ -365,9 +387,11 @@ class SsrLogger:
                 self.lenbuffer.append(float(self._iter_ep_stats[4].item()) * inv_cnt)
         foothold_stats_cpu = self._iter_foothold_stats.detach().cpu().clone()
         foothold_sigma_cpu = self._iter_foothold_sigma.detach().cpu().clone()
+        style_stats_cpu = self._iter_style_stats.detach().cpu().clone()
         self._iter_ep_stats.zero_()
         self._iter_foothold_stats.zero_()
         self._iter_foothold_sigma.zero_()
+        self._iter_style_stats.zero_()
 
         if self.disable_logs:
             return {}
@@ -410,7 +434,7 @@ class SsrLogger:
             scalars[tag] = float(val)
             curriculum_lines += f"{f'{tag}:':>{pad}} {val:.4f}\n"
 
-        # 4. Loss/*
+        # 4. Loss/*, Policy/*, AMP/*
         loss_entries: list[tuple[str, float]] = []
         for raw_key, val in loss_dict.items():
             if raw_key == "ppo_lr":
@@ -418,10 +442,21 @@ class SsrLogger:
             if raw_key.startswith("policy/"):
                 scalars[f"Policy/{raw_key.split('/', 1)[1]}"] = float(val)
                 continue
+            if raw_key.startswith("amp/"):
+                scalars[f"AMP/{raw_key.split('/', 1)[1]}"] = float(val)
+                continue
             clean_key = _LOSS_KEY_MAP.get(raw_key, raw_key)
             scalars[f"Loss/{clean_key}"] = float(val)
             loss_entries.append((clean_key, float(val)))
         scalars["Loss/learning_rate"] = float(learning_rate)
+
+        if self.cfg.use_amp:
+            for tid, tname in enumerate(TERRAIN_TYPES):
+                cnt = float(style_stats_cpu[tid, 1].item())
+                if cnt > 0.0:
+                    scalars[f"AMP/style_reward_{tname}"] = (
+                        float(style_stats_cpu[tid, 0].item()) / cnt
+                    )
 
         # 5. Policy/* & Foothold/*
         mean_std = float(action_std.mean().item())
@@ -522,6 +557,15 @@ class SsrLogger:
 
             for loss_name, loss_val in loss_entries:
                 log_string += f"{f'Mean {loss_name} loss:':>{pad}} {loss_val:.4f}\n"
+            if (
+                self.cfg.use_amp
+                and "AMP/expert_d" in scalars
+                and "AMP/policy_d" in scalars
+            ):
+                log_string += (
+                    f"{'AMP D(expert / policy):':>{pad}} "
+                    f"{scalars['AMP/expert_d']:+.3f} / {scalars['AMP/policy_d']:+.3f}\n"
+                )
             log_string += f"{'Learning rate:':>{pad}} {learning_rate:.6f}\n"
 
             if mean_ep_reward is not None and mean_ep_len is not None:

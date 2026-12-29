@@ -12,11 +12,14 @@ from ssr_mjlab.learning.config import SsrTrainCfg, configure_torch_precision
 from ssr_mjlab.learning.distributed import (
     CoalescedGradAllReducer,
     DistContext,
-    all_reduce_mean,
     all_reduce_tensor_mean,
 )
 from ssr_mjlab.learning.storage import RolloutStorage
-from ssr_mjlab.models.amp import MotionClipDataset, TerrainMultiDiscriminatorAMP
+from ssr_mjlab.models.amp import (
+    AmpReplayBuffer,
+    MotionClipDataset,
+    TerrainMultiDiscriminatorAMP,
+)
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.foothold import FootholdImaginationModel, gaussian_nll_loss
 from ssr_mjlab.models.moe_actor import MoEActor
@@ -31,6 +34,7 @@ from ssr_mjlab.models.symmetry import (
     mirror_velocity,
 )
 from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP
+from ssr_mjlab.terrains.config import TERRAIN_TYPES
 
 
 class SsrPPO:
@@ -56,9 +60,15 @@ class SsrPPO:
         self.critics = MultiCritic().to(self.device)
         self.foothold = FootholdImaginationModel().to(self.device)
         self.amp = (
-            TerrainMultiDiscriminatorAMP().to(self.device) if cfg.use_amp else None
+            TerrainMultiDiscriminatorAMP(
+                history_len=cfg.amp_history_len,
+                normalize_obs=cfg.amp_normalize_obs,
+            ).to(self.device)
+            if cfg.use_amp
+            else None
         )
         self.amp_dataset = amp_dataset
+        self.amp_replay_buffer: AmpReplayBuffer | None = None
 
         # Table 9: four separate Adam optimizers initialized at lr = 5e-4 (standard rsl_rl PPO optimizer).
         self.opt_ppo = torch.optim.Adam(
@@ -546,43 +556,139 @@ class SsrPPO:
             and self._amp_reducer is not None
         ):
             amp_updates = 0
-            amp_loss_acc = torch.zeros(1, device=self.device)
+            num_terrains = self.amp.num_terrains
+            amp_scalar_acc = torch.zeros(6, device=self.device, dtype=torch.float32)
+            amp_t_exp_acc = torch.zeros(num_terrains, device=self.device, dtype=torch.float32)
+            amp_t_pol_acc = torch.zeros(num_terrains, device=self.device, dtype=torch.float32)
+            amp_t_cnt_acc = torch.zeros(num_terrains, device=self.device, dtype=torch.float32)
             total_samples = storage.num_steps * storage.num_envs
             flat_amp = storage.amp_obs.reshape(total_samples, -1)
             flat_t = storage.terrain_types.reshape(total_samples)
-            perm = torch.randperm(total_samples, device=self.device)
-            num_amp_batches = max(1, math.ceil(total_samples / max(1, cfg.amp_batch_size)))
-            for idx in torch.tensor_split(perm, num_amp_batches):
-                if len(idx) == 0:
-                    continue
-                policy_psi = flat_amp[idx]
-                t_ids = flat_t[idx]
+
+            finite_mask = torch.isfinite(flat_amp).all(dim=-1)
+            valid_amp = flat_amp[finite_mask]
+            valid_t = flat_t[finite_mask]
+
+            # Update RunningMeanStd normalizer once per iteration on fresh (expert, policy) samples
+            # so stats never double-count replay draws or drift mid-iteration.
+            fresh_expert = self.amp_dataset.sample(valid_t)
+            self.amp.update_normalizer(fresh_expert, valid_amp, dist_ctx=self.dist_ctx)
+
+            # Lazily allocate per-rank policy replay buffer (bounded for small smoke/unit runs)
+            if cfg.amp_replay_buffer_size > 0:
+                if self.amp_replay_buffer is None:
+                    per_rank_cap = max(
+                        total_samples,
+                        math.ceil(cfg.amp_replay_buffer_size / max(1, self.dist_ctx.world_size)),
+                    )
+                    per_rank_cap = min(per_rank_cap, max(1, total_samples * 10))
+                    self.amp_replay_buffer = AmpReplayBuffer(
+                        capacity=per_rank_cap,
+                        obs_dim=flat_amp.shape[-1],
+                        device=self.device,
+                    )
+                self.amp_replay_buffer.insert(valid_amp, valid_t)
+
+            per_rank_batch = max(
+                1, math.ceil(cfg.amp_batch_size / max(1, self.dist_ctx.world_size))
+            )
+            num_amp_updates = max(1, int(cfg.amp_num_updates))
+            for _ in range(num_amp_updates):
+                if self.amp_replay_buffer is not None and len(self.amp_replay_buffer) > 0:
+                    bsize = min(per_rank_batch, len(self.amp_replay_buffer))
+                    policy_psi, t_ids = self.amp_replay_buffer.sample(bsize)
+                elif len(valid_amp) > 0:
+                    bsize = min(per_rank_batch, len(valid_amp))
+                    ridx = torch.randint(0, len(valid_amp), (bsize,), device=self.device)
+                    policy_psi, t_ids = valid_amp[ridx], valid_t[ridx]
+                else:
+                    policy_psi = flat_amp[:0]
+                    t_ids = flat_t[:0]
+
                 expert_psi = self.amp_dataset.sample(t_ids)
-                loss_amp, _ = self.amp.compute_discriminator_loss(
-                    expert_psi,
-                    policy_psi,
-                    t_ids,
-                    gp_coef=cfg.amp_gp_coef,
-                    compute_stats=False,
+                loss_amp, stat5, exp_t_mean, pol_t_mean, valid_t_mask = (
+                    self.amp._compute_discriminator_loss_core(
+                        expert_psi,
+                        policy_psi,
+                        t_ids,
+                        gp_coef=cfg.amp_gp_coef,
+                        need_stats=True,
+                    )
                 )
+
                 self.opt_amp.zero_grad(set_to_none=True)
                 loss_amp.backward()
                 self._amp_reducer.reduce()
+                assert valid_t_mask is not None
+                global_t_valid = valid_t_mask.to(dtype=torch.float32).clone()
+                all_reduce_tensor_mean(global_t_valid, self.dist_ctx)
+                amp_grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.amp.parameters(), cfg.max_grad_norm
+                )
+                # Pack global terrain presence + finite-grad flag into ONE host sync; IEEE-754 NaN propagates identically across ranks
+                guard_vals = torch.cat(
+                    (
+                        global_t_valid,
+                        torch.isfinite(amp_grad_norm).to(dtype=torch.float32).reshape(1),
+                    )
+                ).tolist()
+                if guard_vals[-1] < 0.5:
+                    warnings.warn(
+                        "Non-finite AMP discriminator loss/gradient detected; skipping optimizer step.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
                 # Skip weight_decay on discriminators with zero samples globally across all ranks (Sec. 3.4, Table 9)
-                global_t_counts = torch.bincount(
-                    t_ids, minlength=self.amp.num_terrains
-                ).to(torch.float32)
-                all_reduce_tensor_mean(global_t_counts, self.dist_ctx)
-                if not bool((global_t_counts > 0.0).all().item()):
-                    for tid, cnt in enumerate(global_t_counts.tolist()):
-                        if cnt <= 0.0:
-                            for p in self.amp.discriminators[tid].parameters():
-                                p.grad = None
-                torch.nn.utils.clip_grad_norm_(self.amp.parameters(), cfg.max_grad_norm)
+                for tid in range(self.amp.num_terrains):
+                    if guard_vals[tid] == 0.0:
+                        for p in self.amp.discriminators[tid].parameters():
+                            p.grad = None
                 self.opt_amp.step()
-                amp_loss_acc += loss_amp.detach()
+                with torch.no_grad():
+                    amp_scalar_acc[0] += loss_amp.detach().float()
+                    assert (
+                        stat5 is not None
+                        and exp_t_mean is not None
+                        and pol_t_mean is not None
+                        and valid_t_mask is not None
+                    )
+                    amp_scalar_acc[1:6] += stat5.float()
+                    t_valid_f = valid_t_mask.to(torch.float32)
+                    amp_t_exp_acc += exp_t_mean.float() * t_valid_f
+                    amp_t_pol_acc += pol_t_mean.float() * t_valid_f
+                    amp_t_cnt_acc += t_valid_f
                 amp_updates += 1
-            metrics["loss_amp"] = float((amp_loss_acc / max(amp_updates, 1)).item())
+
+            # Pack all 6 global + 3*num_terrains per-terrain diagnostics into ONE deadlock-free all_reduce
+            denom_amp = float(max(amp_updates, 1))
+            t_has = (amp_t_cnt_acc > 0.0).to(torch.float32)
+            t_denom = amp_t_cnt_acc.clamp(min=1.0)
+            amp_pack = torch.cat(
+                (
+                    amp_scalar_acc / denom_amp,
+                    (amp_t_exp_acc / t_denom) * t_has,
+                    (amp_t_pol_acc / t_denom) * t_has,
+                    t_has,
+                )
+            )
+            all_reduce_tensor_mean(amp_pack, self.dist_ctx)
+            vals = amp_pack.tolist()
+            metrics["loss_amp"] = float(vals[0])
+            if amp_updates > 0:
+                metrics["loss_amp_expert"] = float(vals[1])
+                metrics["loss_amp_policy"] = float(vals[2])
+                metrics["loss_amp_gp"] = float(vals[3])
+                metrics["amp/expert_d"] = float(vals[4])
+                metrics["amp/policy_d"] = float(vals[5])
+                for tid in range(min(num_terrains, len(TERRAIN_TYPES))):
+                    g_w = vals[6 + 2 * num_terrains + tid]
+                    if g_w > 0.0:
+                        tname = TERRAIN_TYPES[tid]
+                        metrics[f"amp/expert_d_{tname}"] = float(vals[6 + tid] / g_w)
+                        metrics[f"amp/policy_d_{tname}"] = float(
+                            vals[6 + num_terrains + tid] / g_w
+                        )
 
         metrics["ppo_lr"] = float(self.ppo_lr)
         return metrics

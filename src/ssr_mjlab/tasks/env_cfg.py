@@ -36,7 +36,7 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     spatial_broadphase: bool = True
     use_kinematics_post_step: bool = True  # Use lightweight kinematics+com_vel graph after decimation (6x->4x solves)
     compile_env_kernels: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
-    use_amp: bool = False  # Disabled by default until an AMP dataset is attached
+    use_amp: bool = False  # Opt-in via --use-amp true --amp-dataset-dir assets/amp_dataset
     proprio_history_len: int = 5
     amp_history_len: int = 5
     contact_force_threshold_n: float = 1.0

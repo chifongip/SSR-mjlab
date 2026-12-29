@@ -240,6 +240,63 @@ class TestSsrLogger(unittest.TestCase):
             self.assertIsInstance(loaded, dict)
             self.assertEqual(loaded["foot_contact_force_threshold_n"], 1.0)
 
+    def test_logger_amp_diagnostics_and_per_terrain_style_rewards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "amp_diag_check"
+            cfg = SsrTrainCfg(
+                num_envs=5,
+                num_steps_per_iter=2,
+                max_iterations=1,
+                use_amp=True,
+                log_dir=str(log_dir),
+                log_interval=0,
+            )
+            ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+            logger = SsrLogger(log_dir, cfg, None, num_envs=5, dist_ctx=ctx, device="cpu")
+            logger.init_logging_writer()
+
+            rewards = {
+                "locomotion": torch.ones(5),
+                "foothold": torch.ones(5),
+                "style": torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5]),
+            }
+            dones = torch.zeros(5, dtype=torch.bool)
+            extras = {
+                "final_obs": {"terrain_type": torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)}
+            }
+            logger.process_env_step(rewards, dones, extras)
+            scalars = logger.log(
+                it=1,
+                start_it=0,
+                total_it=1,
+                collect_time=0.1,
+                learn_time=0.1,
+                loss_dict={
+                    "loss_amp": 0.9,
+                    "loss_amp_expert": 0.3,
+                    "loss_amp_policy": 0.4,
+                    "loss_amp_gp": 0.2,
+                    "amp/expert_d": 0.6,
+                    "amp/policy_d": -0.2,
+                    "amp/expert_d_slope": 0.65,
+                    "ppo_lr": 5e-4,
+                },
+                learning_rate=5e-4,
+                action_std=torch.ones(21) * 0.5,
+                step_rewards={"locomotion": 1.0, "foothold": 1.0, "style": 0.3},
+                curriculum_stats={"terrain_levels/mean": 1.0},
+            )
+            logger.close()
+
+            self.assertAlmostEqual(scalars["Loss/amp_expert"], 0.3, places=5)
+            self.assertAlmostEqual(scalars["Loss/amp_policy"], 0.4, places=5)
+            self.assertAlmostEqual(scalars["Loss/amp_gp"], 0.2, places=5)
+            self.assertAlmostEqual(scalars["AMP/expert_d"], 0.6, places=5)
+            self.assertAlmostEqual(scalars["AMP/policy_d"], -0.2, places=5)
+            self.assertAlmostEqual(scalars["AMP/expert_d_slope"], 0.65, places=5)
+            self.assertAlmostEqual(scalars["AMP/style_reward_slope"], 0.1, places=5)
+            self.assertAlmostEqual(scalars["AMP/style_reward_platform"], 0.5, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

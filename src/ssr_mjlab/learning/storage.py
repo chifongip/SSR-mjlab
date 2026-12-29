@@ -21,6 +21,7 @@ class RolloutStorage:
         device: torch.device | str,
         *,
         proprio_history_len: int = 5,
+        amp_history_len: int = 5,
         depth_shape: tuple[int, int, int] = (1, 36, 36),
         gru_hidden_dim: int = 256,
     ):
@@ -72,7 +73,7 @@ class RolloutStorage:
         self.foothold_targets = torch.zeros(t, n, 2, 2, device=self.device)
         self.foothold_valid = torch.zeros(t, n, 2, dtype=torch.bool, device=self.device)
 
-        self.amp_obs = torch.zeros(t, n, 315, device=self.device)
+        self.amp_obs = torch.zeros(t, n, 63 * amp_history_len, device=self.device)
         self.terrain_types = torch.zeros(t, n, dtype=torch.long, device=self.device)
         self.step_idx = 0
 
