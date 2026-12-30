@@ -188,6 +188,31 @@ class SsrCommandManager:
         self.commands.copy_(torch.where(omnidirectional_mask.unsqueeze(-1), self.omni_cmd, cmd_s1))
         return self.commands
 
+    def update_subset(
+        self,
+        env_ids: torch.Tensor,
+        root_quat_wxyz_sub: torch.Tensor,
+        omnidirectional_mask_sub: torch.Tensor,
+    ) -> None:
+        """Re-project commands for a subset of freshly reset environments (dt=0, no timer advance)."""
+        if len(env_ids) == 0:
+            return
+        self.omnidirectional_mask[env_ids] = omnidirectional_mask_sub
+        yaw = _root_yaw(root_quat_wxyz_sub)
+        fwd = self.world_fwd_speed[env_ids]
+        vx_s1 = fwd * torch.cos(yaw)
+        vy_s1 = -fwd * torch.sin(yaw)
+        wz_s1 = (self.heading_gain * _wrap_to_pi(self.target_heading[env_ids] - yaw)).clamp(
+            -1.0, 1.0
+        )
+        cmd_s1 = torch.stack([vx_s1, vy_s1, wz_s1], dim=-1)
+        cmd_s1 = torch.where(
+            self.is_standing[env_ids].unsqueeze(-1), torch.zeros_like(cmd_s1), cmd_s1
+        )
+        self.commands[env_ids] = torch.where(
+            omnidirectional_mask_sub.unsqueeze(-1), self.omni_cmd[env_ids], cmd_s1
+        )
+
     def debug_vis(self, visualizer: DebugVisualizer, robot: Entity) -> None:
         """Draw target command and actual base velocity arrows (matching MJLab/CReF convention)."""
         if not self.debug_vis_enabled:

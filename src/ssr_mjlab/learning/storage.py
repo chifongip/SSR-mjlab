@@ -238,20 +238,23 @@ class RolloutStorage:
             gamma,
             gae_lambda,
         )
-        adv_s, ret_s = self._gae(
-            self.rewards_s,
-            self.values_s,
-            self.boot_values_s,
-            last_v_s,
-            self.dones,
-            self.time_outs,
-            gamma,
-            gae_lambda,
-        )
-
         self.returns_l.copy_(ret_l)
         self.returns_f.copy_(ret_f)
-        self.returns_s.copy_(ret_s)
+        if w_s > 0.0:
+            adv_s, ret_s = self._gae(
+                self.rewards_s,
+                self.values_s,
+                self.boot_values_s,
+                last_v_s,
+                self.dones,
+                self.time_outs,
+                gamma,
+                gae_lambda,
+            )
+            self.returns_s.copy_(ret_s)
+        else:
+            adv_s = None
+            self.returns_s.zero_()
 
         def _norm(x: torch.Tensor) -> torch.Tensor:
             if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:

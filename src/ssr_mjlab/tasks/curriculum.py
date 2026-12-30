@@ -53,13 +53,24 @@ class SsrCurriculum:
         self.spawn_y_jitter: float = 0.6
         self._refresh_tile_cache()
 
-    def update_live_tile_metadata(self, root_xy: torch.Tensor) -> None:
+    def update_live_tile_metadata(
+        self, root_xy: torch.Tensor, *, env_ids: torch.Tensor | None = None
+    ) -> None:
         """Refresh active tile type/slope/gap metadata based on each robot's current XY."""
+        if env_ids is None:
+            t_type, is_slope, gap_ref_z = self.hf.query_tile_metadata(root_xy)
+            self.terrain_types.copy_(t_type)
+            self.is_slope.copy_(is_slope)
+            self.gap_ref_z.copy_(gap_ref_z)
+            self.exited_terrain.copy_(root_xy[:, 0] >= self.hf.atlas_x1)
+            return
+        if len(env_ids) == 0:
+            return
         t_type, is_slope, gap_ref_z = self.hf.query_tile_metadata(root_xy)
-        self.terrain_types.copy_(t_type)
-        self.is_slope.copy_(is_slope)
-        self.gap_ref_z.copy_(gap_ref_z)
-        self.exited_terrain.copy_(root_xy[:, 0] >= self.hf.atlas_x1)
+        self.terrain_types[env_ids] = t_type
+        self.is_slope[env_ids] = is_slope
+        self.gap_ref_z[env_ids] = gap_ref_z
+        self.exited_terrain[env_ids] = root_xy[:, 0] >= self.hf.atlas_x1
 
     @property
     def omnidirectional_mask(self) -> torch.Tensor:

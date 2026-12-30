@@ -35,6 +35,8 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     enable_domain_randomization: bool = True
     enable_proprio_noise: bool = False  # Not listed in Table 10; opt-in sensor noise
     spatial_broadphase: bool = True
+    use_kinematics_post_step: bool = True  # Use lightweight kinematics+com_vel graph after decimation (6x->4x solves)
+    compile_env_kernels: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
     use_amp: bool = False  # Disabled by default until an AMP dataset is attached
     proprio_history_len: int = 5
     amp_history_len: int = 5
@@ -55,6 +57,8 @@ def make_ssr_env_cfg(
     enable_proprio_noise: bool = False,
     use_amp: bool = False,
     spatial_broadphase: bool = True,
+    use_kinematics_post_step: bool = True,
+    compile_env_kernels: bool = False,
     seed: int = 1,
     episode_length_s: float = 20.0,
 ) -> SsrEnvCfg:
@@ -134,6 +138,8 @@ def make_ssr_env_cfg(
         enable_domain_randomization=enable_dr,
         enable_proprio_noise=enable_proprio_noise,
         spatial_broadphase=spatial_broadphase,
+        use_kinematics_post_step=use_kinematics_post_step,
+        compile_env_kernels=compile_env_kernels,
         use_amp=use_amp,
     )
     if enable_dr:

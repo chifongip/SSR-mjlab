@@ -20,8 +20,8 @@ def compute_terminations(
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """Compute (terminated, time_outs, reason_masks) per SSR Appendix A.7."""
     robot = env.scene["robot"]
-    root_pos = robot.data.root_link_pos_w
-    root_quat = robot.data.root_link_quat_w
+    root_pos = env.root_pos_w if hasattr(env, "root_pos_w") else robot.data.root_link_pos_w
+    root_quat = env.root_quat_w if hasattr(env, "root_quat_w") else robot.data.root_link_quat_w
 
     # 1. Timeout (20 s max episode duration)
     time_outs = env.episode_length_buf >= env.max_episode_length
@@ -54,7 +54,8 @@ def compute_terminations(
     bad_orientation = (roll.abs() > max_roll_rad) | (pitch.abs() > max_pitch_rad)
 
     # 5. Gap terrain foot drop below ground reference plane
-    foot_z = robot.data.site_pos_w[:, env.foot_site_ids, 2]  # [N, 2]
+    foot_pos = env.foot_sole_pos_w if hasattr(env, "foot_sole_pos_w") else robot.data.site_pos_w[:, env.foot_site_ids, :]
+    foot_z = foot_pos[:, :, 2]  # [N, 2]
     gap_ref = env.ssr_curriculum.gap_ref_z.unsqueeze(-1)
     on_gap = (env.ssr_curriculum.terrain_types == _GAP_ID).unsqueeze(-1)
     gap_foot_drop = (on_gap & (foot_z < gap_ref - gap_drop_threshold_m)).any(dim=-1)

@@ -128,11 +128,42 @@ class EquivariantGRU(nn.Module):
             return h, h
         if x.ndim != 3:
             raise ValueError(f"Expected 2D [B, D] or 3D [T, B, D] input, got shape {x.shape}")
-        t_steps, batch, _ = x.shape
+        t_steps, batch, in_dim = x.shape
         h = x.new_zeros(batch, self.hidden_size) if h0 is None else h0
+
+        # Assemble C2-equivariant gate weights ONCE outside the temporal loop (exact Eq. 14 match)
+        c = self.cell
+        w_ir, b_ir = c.w_ir.full_weight_and_bias()
+        w_iz, b_iz = c.w_iz.full_weight_and_bias()
+        w_in, b_in = c.w_in.full_weight_and_bias()
+        w_i = torch.cat([w_ir, w_iz, w_in], dim=0)
+        b_i = (
+            torch.cat([b_ir, b_iz, b_in], dim=0)
+            if (b_ir is not None and b_iz is not None and b_in is not None)
+            else None
+        )
+
+        w_hr, b_hr = c.w_hr.full_weight_and_bias()
+        w_hz, b_hz = c.w_hz.full_weight_and_bias()
+        w_hn, b_hn = c.w_hn.full_weight_and_bias()
+        w_h = torch.cat([w_hr, w_hz, w_hn], dim=0)
+        b_h = (
+            torch.cat([b_hr, b_hz, b_hn], dim=0)
+            if (b_hr is not None and b_hz is not None and b_hn is not None)
+            else None
+        )
+
+        x_proj = F.linear(x.reshape(t_steps * batch, in_dim), w_i, b_i).view(
+            t_steps, batch, 3 * self.hidden_size
+        )
         outs = []
         for t in range(t_steps):
-            h = self.cell(x[t], h)
+            xr, xz, xn = x_proj[t].chunk(3, dim=-1)
+            hr, hz, hn = F.linear(h, w_h, b_h).chunk(3, dim=-1)
+            r = torch.sigmoid(xr + hr)
+            z = torch.sigmoid(xz + hz)
+            n = torch.tanh(xn + r * hn)
+            h = (1.0 - z) * n + z * h
             outs.append(h)
             if dones is not None:
                 h = h * (~dones[t].bool()).unsqueeze(-1).to(h.dtype)

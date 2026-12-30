@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import os
+from weakref import WeakKeyDictionary
 
 import torch
 import torch.distributed as dist
@@ -65,23 +67,96 @@ def broadcast_module(module: nn.Module, ctx: DistContext) -> None:
         dist.broadcast(buf.data, src=0)
 
 
+class CoalescedGradAllReducer:
+    """Flattens active parameter gradients into one contiguous buffer for a single all_reduce."""
+
+    def __init__(self, params: Iterable[nn.Parameter], ctx: DistContext):
+        self.ctx = ctx
+        self._params: list[nn.Parameter] = [p for p in params if p.requires_grad]
+        self._active = bool(ctx.is_distributed and ctx.world_size > 1 and self._params)
+        self._use_avg = bool(self._active and str(ctx.device).startswith("cuda"))
+        self._inv_world = 1.0 / float(max(ctx.world_size, 1))
+        self._flat_buf: torch.Tensor | None = None
+        self._slices: list[torch.Tensor] = []
+
+    def _ensure_buffer(self) -> None:
+        if self._flat_buf is not None:
+            return
+        ref = self._params[0]
+        total_numel = sum(p.numel() for p in self._params)
+        self._flat_buf = torch.empty(total_numel, device=ref.device, dtype=ref.dtype)
+        offset = 0
+        self._slices = []
+        for p in self._params:
+            n = p.numel()
+            self._slices.append(self._flat_buf[offset : offset + n].view_as(p))
+            offset += n
+
+    def reduce(self) -> None:
+        """Average all tracked gradients across ranks in one collective without deadlocking on None grads."""
+        if not self._active:
+            return
+        self._ensure_buffer()
+        assert self._flat_buf is not None
+
+        has_grads: list[torch.Tensor] = []
+        dst_has: list[torch.Tensor] = []
+        missing_params: list[tuple[nn.Parameter, torch.Tensor]] = []
+        dst_missing: list[torch.Tensor] = []
+
+        for p, s in zip(self._params, self._slices, strict=True):
+            if p.grad is None:
+                missing_params.append((p, s))
+                dst_missing.append(s)
+            else:
+                has_grads.append(p.grad.data)
+                dst_has.append(s)
+
+        if has_grads:
+            torch._foreach_copy_(dst_has, has_grads)
+        if dst_missing:
+            torch._foreach_zero_(dst_missing)
+
+        if self._use_avg:
+            dist.all_reduce(self._flat_buf, op=dist.ReduceOp.AVG)
+        else:
+            dist.all_reduce(self._flat_buf, op=dist.ReduceOp.SUM)
+            self._flat_buf.mul_(self._inv_world)
+
+        if has_grads:
+            torch._foreach_copy_(has_grads, dst_has)
+        for p, s in missing_params:
+            p.grad = s.clone()
+
+
+_MODULE_REDUCER_CACHE: WeakKeyDictionary[nn.Module, tuple[DistContext, CoalescedGradAllReducer]] = (
+    WeakKeyDictionary()
+)
+
+
 def all_reduce_grads(module: nn.Module, ctx: DistContext) -> None:
-    """Average gradients across all DDP ranks without skipping inactive sub-modules."""
+    """Average gradients across all DDP ranks via a single coalesced collective per module."""
     if not ctx.is_distributed or ctx.world_size <= 1:
         return
-    scale = 1.0 / float(ctx.world_size)
-    for param in module.parameters():
-        if not param.requires_grad:
-            continue
-        if param.grad is None:
-            # Participate in collective in identical order so conditional branches (e.g. AMP) never deadlock
-            buf = torch.zeros_like(param.data)
-            dist.all_reduce(buf, op=dist.ReduceOp.SUM)
-            buf.mul_(scale)
-            param.grad = buf
-        else:
-            dist.all_reduce(param.grad.data, op=dist.ReduceOp.SUM)
-            param.grad.data.mul_(scale)
+    cached = _MODULE_REDUCER_CACHE.get(module)
+    if cached is None or cached[0] != ctx:
+        reducer = CoalescedGradAllReducer(module.parameters(), ctx)
+        _MODULE_REDUCER_CACHE[module] = (ctx, reducer)
+    else:
+        reducer = cached[1]
+    reducer.reduce()
+
+
+def all_reduce_tensor_mean(tensor: torch.Tensor, ctx: DistContext) -> torch.Tensor:
+    """Average a small tensor across all ranks in place and return it."""
+    if not ctx.is_distributed or ctx.world_size <= 1:
+        return tensor
+    if str(ctx.device).startswith("cuda") and tensor.is_cuda:
+        dist.all_reduce(tensor, op=dist.ReduceOp.AVG)
+    else:
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+        tensor /= float(ctx.world_size)
+    return tensor
 
 
 def all_reduce_mean(value: float, ctx: DistContext) -> float:
@@ -89,8 +164,7 @@ def all_reduce_mean(value: float, ctx: DistContext) -> float:
     if not ctx.is_distributed or ctx.world_size <= 1:
         return float(value)
     t = torch.tensor([float(value)], device=ctx.device, dtype=torch.float32)
-    dist.all_reduce(t, op=dist.ReduceOp.SUM)
-    t /= float(ctx.world_size)
+    all_reduce_tensor_mean(t, ctx)
     return float(t.item())
 
 

@@ -75,8 +75,8 @@ class EquivariantEncoder(nn.Module):
 
         z_f = self.head_f(h_feat)
         z_b = self.head_b(h_feat)
-        mu_p = self.head_p_mu(h_feat)
-        logvar_p = self.head_p_logvar(h_feat).clamp(-10.0, 2.0)
+        mu_p = self.head_p_mu(h_feat).float()
+        logvar_p = self.head_p_logvar(h_feat).float().clamp(-10.0, 2.0)
 
         if sample_vae:
             std_p = torch.exp(0.5 * logvar_p)
@@ -84,7 +84,7 @@ class EquivariantEncoder(nn.Module):
         else:
             z_p = mu_p
 
-        z_hat = torch.cat([z_f, z_b, z_p], dim=-1)
+        z_hat = torch.cat([z_f.float(), z_b.float(), z_p], dim=-1)
         return z_hat, next_h, mu_p, logvar_p
 
     def forward_sequence(
@@ -111,8 +111,8 @@ class EquivariantEncoder(nn.Module):
 
         z_f = self.head_f(h_feat).view(t_steps, b, 16)
         z_b = self.head_b(h_feat).view(t_steps, b, 16)
-        mu_p = self.head_p_mu(h_feat).view(t_steps, b, 16)
-        logvar_p = self.head_p_logvar(h_feat).clamp(-10.0, 2.0).view(t_steps, b, 16)
+        mu_p = self.head_p_mu(h_feat).float().view(t_steps, b, 16)
+        logvar_p = self.head_p_logvar(h_feat).float().clamp(-10.0, 2.0).view(t_steps, b, 16)
 
         if sample_vae:
             std_p = torch.exp(0.5 * logvar_p)
@@ -120,14 +120,15 @@ class EquivariantEncoder(nn.Module):
         else:
             z_p = mu_p
 
-        z_seq = torch.cat([z_f, z_b, z_p], dim=-1)
+        z_seq = torch.cat([z_f.float(), z_b.float(), z_p], dim=-1)
         return z_seq, final_h, mu_p, logvar_p
 
     def decode(self, z_hat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Decode (pred_hb [...,180], pred_hf [...,100], pred_next_proprio [...,72])."""
-        z_f = z_hat[..., 0:16]
-        z_b = z_hat[..., 16:32]
-        z_p = z_hat[..., 32:48]
+        z_f32 = z_hat.float()
+        z_f = z_f32[..., 0:16]
+        z_b = z_f32[..., 16:32]
+        z_p = z_f32[..., 32:48]
         return self.decoder_b(z_b), self.decoder_f(z_f), self.decoder_p(z_p)
 
     def compute_prediction_loss(
@@ -143,14 +144,17 @@ class EquivariantEncoder(nn.Module):
         hf_coef: float = 1.0,
         proprio_coef: float = 5.0,
         kl_coef: float = 1.0,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        return_tensors: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, float] | dict[str, torch.Tensor]]:
         """Exact Table 9 hybrid prediction + ELBO-normalized VAE KL losses."""
         pred_hb, pred_hf, pred_np = self.decode(z_hat)
-        loss_hb = F.mse_loss(pred_hb, target_hb)
-        loss_hf = F.mse_loss(pred_hf, target_hf)
-        loss_np = F.mse_loss(pred_np, target_next_proprio)
+        loss_hb = F.mse_loss(pred_hb.float(), target_hb.float())
+        loss_hf = F.mse_loss(pred_hf.float(), target_hf.float())
+        loss_np = F.mse_loss(pred_np.float(), target_next_proprio.float())
+        mu_f = mu_p.float()
+        logvar_f = logvar_p.float()
         loss_kl = -0.5 * torch.sum(
-            1.0 + logvar_p - mu_p.pow(2) - logvar_p.exp(), dim=-1
+            1.0 + logvar_f - mu_f.pow(2) - logvar_f.exp(), dim=-1
         ).mean()
         # Normalize KL by proprioception dim (72) to match F.mse_loss mean reduction (ELBO consistency)
         total = (
@@ -159,7 +163,15 @@ class EquivariantEncoder(nn.Module):
             + proprio_coef * loss_np
             + kl_coef * (loss_kl / float(PROPRIO_DIM))
         )
-        stats = {
+        if return_tensors:
+            stats_t: dict[str, torch.Tensor] = {
+                "loss_hb": loss_hb.detach(),
+                "loss_hf": loss_hf.detach(),
+                "loss_next_proprio": loss_np.detach(),
+                "loss_kl": loss_kl.detach(),
+            }
+            return total, stats_t
+        stats: dict[str, float] = {
             "loss_hb": float(loss_hb.item()),
             "loss_hf": float(loss_hf.item()),
             "loss_next_proprio": float(loss_np.item()),

@@ -4,6 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
+VALID_PRECISIONS: tuple[str, ...] = ("fp32", "tf32", "bf16")
+
+
+def configure_torch_precision(precision: str) -> str:
+    """Configure PyTorch TF32 matmul/cuDNN settings for 'fp32', 'tf32', or 'bf16'."""
+    mode = precision.strip().lower()
+    if mode not in VALID_PRECISIONS:
+        raise ValueError(f"Unsupported precision {precision!r}; expected one of {VALID_PRECISIONS}")
+    use_tf32 = mode != "fp32"
+    torch.set_float32_matmul_precision("high" if use_tf32 else "highest")
+    if torch.cuda.is_available():
+        torch.backends.cudnn.allow_tf32 = use_tf32
+    return mode
+
 
 @dataclass
 class SsrTrainCfg:
@@ -55,6 +71,10 @@ class SsrTrainCfg:
     # Architecture dimensions
     proprio_history_len: int = 5
     amp_history_len: int = 5
+
+    # Runtime execution & precision
+    precision: str = "bf16"  # "fp32" | "tf32" | "bf16" (autocast on linear/conv; losses/KL/GAE/rollout FP32/TF32)
+    compile_models: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
 
     # Checkpointing & logging
     log_dir: str = "runs/ssr_x2_ultra"

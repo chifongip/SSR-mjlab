@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 import torch
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
+from mjlab.utils.lab_api.math import quat_apply, yaw_quat
 
 from ssr_mjlab.robots.x2_ultra.config import (
     JOINT_POS_LOWER,
@@ -15,7 +15,57 @@ from ssr_mjlab.robots.x2_ultra.config import (
     STEP_DT,
 )
 from ssr_mjlab.terrains.config import TERRAIN_TYPE_TO_ID
-from ssr_mjlab.terrains.heights import _quat_yaw
+
+_GAP_TERRAIN_ID: int = TERRAIN_TYPE_TO_ID["gap"]
+
+_LOC_KEYS_AMP: tuple[str, ...] = (
+    "lin_vel_tracking",
+    "ang_vel_tracking",
+    "orientation",
+    "ang_vel_xy",
+    "base_height",
+    "action_rate",
+    "smoothness",
+    "dof_vel",
+    "dof_torque",
+    "dof_deviation",
+    "dof_pos_limits",
+    "dof_vel_limits",
+    "dof_torque_limits",
+    "stand_still",
+    "single_support",
+    "impact_velocity",
+    "contact_slippage",
+    "feet_air_time",
+    "feet_stumble",
+    "feet_lateral_distance",
+)
+_LOC_KEYS_NO_AMP: tuple[str, ...] = (
+    *_LOC_KEYS_AMP,
+    "no_amp_lin_vel_fine",
+    "no_amp_joint_posture",
+    "no_amp_upper_body_vel",
+    "no_amp_foot_clearance",
+)
+
+
+def _quat_rotate_inv(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    xyz = q[..., 1:4]
+    t = 2.0 * torch.cross(xyz, v, dim=-1)
+    return v - q[..., 0:1] * t + torch.cross(xyz, t, dim=-1)
+
+
+def _sample_grid_xy(
+    grid: torch.Tensor,
+    origin_x: float,
+    origin_y: float,
+    resolution: float,
+    wx: torch.Tensor,
+    wy: torch.Tensor,
+) -> torch.Tensor:
+    ix = torch.floor((wx - origin_x) / resolution).long().clamp(0, grid.shape[0] - 1)
+    iy = torch.floor((wy - origin_y) / resolution).long().clamp(0, grid.shape[1] - 1)
+    return grid[ix, iy]
 
 # Exact Table 7 variance scales & targets
 SIGMA_V: float = 0.25
@@ -91,6 +141,253 @@ def build_gaussian_quadrature_5x5(
     return offsets, w
 
 
+def _locomotion_core_impl(
+    *,
+    use_amp: bool,
+    step_dt: float,
+    q: torch.Tensor,
+    dq: torch.Tensor,
+    root_pos_w: torch.Tensor,
+    root_quat_w: torch.Tensor,
+    root_subtree_com_w: torch.Tensor,
+    root_cvel_w: torch.Tensor,
+    cmd: torch.Tensor,
+    foot_pos_w: torch.Tensor,
+    foot_xmat_w: torch.Tensor,
+    foot_cvel_w: torch.Tensor,
+    terrain_types: torch.Tensor,
+    gap_ref_z: torch.Tensor,
+    hf_grid: torch.Tensor,
+    origin_x: float,
+    origin_y: float,
+    resolution: float,
+    a_t: torch.Tensor,
+    a_t1: torch.Tensor,
+    a_t2: torch.Tensor,
+    delayed_actions: torch.Tensor,
+    scale: torch.Tensor,
+    standing_pos: torch.Tensor,
+    motor_strength: torch.Tensor,
+    kp: torch.Tensor,
+    kd: torch.Tensor,
+    tau: torch.Tensor,
+    tau_max: torch.Tensor,
+    dq_max: torch.Tensor,
+    q_lo: torch.Tensor,
+    q_hi: torch.Tensor,
+    contacts: torch.Tensor,
+    prev_contacts: torch.Tensor,
+    has_foot_contact: torch.Tensor,
+    feet_air_time: torch.Tensor,
+    feet_stance_time: torch.Tensor,
+    single_contact: torch.Tensor,
+    has_single_support: torch.Tensor,
+    foot_force_w: torch.Tensor,
+    gravity_vec: torch.Tensor,
+    upper_idx: torch.Tensor,
+    upper_pose_w: torch.Tensor,
+    upper_vel_w: torch.Tensor,
+    hip_yaw_idx: torch.Tensor,
+    hip_roll_idx: torch.Tensor,
+    sole_end_offsets: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    root_lin_vel_w = root_cvel_w[:, 3:6] - torch.cross(
+        root_cvel_w[:, 0:3], root_subtree_com_w - root_pos_w, dim=-1
+    )
+    v_b = _quat_rotate_inv(root_quat_w, root_lin_vel_w)
+    omega_b = _quat_rotate_inv(root_quat_w, root_cvel_w[:, 0:3])
+    g_b = _quat_rotate_inv(root_quat_w, gravity_vec.expand_as(root_pos_w))
+
+    foot_vel_w = foot_cvel_w[..., 3:6] - torch.cross(
+        foot_cvel_w[..., 0:3], root_subtree_com_w.unsqueeze(1) - foot_pos_w, dim=-1
+    )
+
+    is_gap = terrain_types == _GAP_TERRAIN_ID
+    z_feet = _sample_grid_xy(
+        hf_grid, origin_x, origin_y, resolution, foot_pos_w[:, :, 0], foot_pos_w[:, :, 1]
+    )  # [N, 2]
+    z_feet_ground = 0.5 * (z_feet[:, 0] + z_feet[:, 1])
+    z_ref = torch.where(is_gap, gap_ref_z, z_feet_ground)
+    h_b = root_pos_w[:, 2] - z_ref
+
+    target_pos = delayed_actions * scale + standing_pos
+    tau_raw = motor_strength * (kp * (target_pos - q) - kd * dq)
+
+    c_float = contacts.to(torch.float32)
+    first_contact = (contacts & (~prev_contacts)).to(torch.float32)
+
+    rel_feet_w = foot_pos_w[:, 1, :] - foot_pos_w[:, 0, :]
+    rel_feet_b = _quat_rotate_inv(root_quat_w, rel_feet_w)
+    d_y = rel_feet_b[:, 1].abs()
+
+    is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
+    cur_air_time = torch.where(
+        contacts, torch.zeros_like(feet_air_time), feet_air_time + step_dt
+    )
+    cur_stance_time = torch.where(
+        contacts, feet_stance_time + step_dt, torch.zeros_like(feet_stance_time)
+    )
+
+    inv_n = 1.0 / float(NUM_ACTIONS)
+    t_lin_vel = 1.0 * torch.exp(-((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / SIGMA_V)
+    t_ang_vel = 0.8 * torch.exp(-((omega_b[:, 2] - cmd[:, 2]) ** 2) / SIGMA_W)
+    t_orient = 0.5 * torch.exp(-(g_b[:, :2] ** 2).sum(dim=-1) / SIGMA_G)
+    t_ang_xy = 0.25 * torch.exp(-(omega_b[:, :2] ** 2).sum(dim=-1) / SIGMA_W)
+    t_height = 0.4 * torch.exp(-((h_b - TARGET_BASE_HEIGHT) ** 2) / SIGMA_H)
+
+    t_act_rate = -0.12 * inv_n * ((a_t - a_t1) ** 2).sum(dim=-1)
+    t_smooth = -0.06 * inv_n * ((a_t - 2.0 * a_t1 + a_t2) ** 2).sum(dim=-1)
+    t_dof_vel = -0.96 * inv_n * ((dq / dq_max) ** 2).sum(dim=-1)
+    t_dof_trq = -0.6 * inv_n * ((tau / tau_max) ** 2).sum(dim=-1)
+    t_dof_dev = -1.8 * inv_n * (q - standing_pos).abs().sum(dim=-1)
+
+    out_pos = ((q < q_lo) | (q > q_hi)).to(torch.float32)
+    out_vel = (dq.abs() > dq_max).to(torch.float32)
+    out_trq = (tau_raw.abs() > tau_max).to(torch.float32)
+    t_pos_lim = -1.5 * inv_n * out_pos.sum(dim=-1)
+    t_vel_lim = -6.0 * inv_n * out_vel.sum(dim=-1)
+    t_trq_lim = -6.0 * inv_n * out_trq.sum(dim=-1)
+
+    t_stand = -0.12 * inv_n * (q - standing_pos).abs().sum(dim=-1) * is_zero_cmd.to(torch.float32)
+    t_single = 0.2 * (is_zero_cmd | has_single_support).to(torch.float32)
+    t_impact = -1.3 * ((foot_vel_w[:, :, 2] ** 2) * c_float).sum(dim=-1)
+    t_slip = -0.2 * ((foot_vel_w[:, :, :2] ** 2).sum(dim=-1) * c_float).sum(dim=-1)
+
+    f_xy = foot_force_w[:, :, :2].norm(dim=-1)
+    f_z = foot_force_w[:, :, 2].abs()
+    t_stumble = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
+    lat_exp = torch.exp((d_y - MIN_FEET_DISTANCE_Y).clamp(max=0.0) / SIGMA_D)
+
+    if use_amp:
+        air_excess = (feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
+        t_air = -2.0 * air_excess.sum(dim=-1)
+        t_lat = 0.08 * lat_exp
+        term_stack = torch.stack(
+            (
+                t_lin_vel, t_ang_vel, t_orient, t_ang_xy, t_height,
+                t_act_rate, t_smooth, t_dof_vel, t_dof_trq, t_dof_dev,
+                t_pos_lim, t_vel_lim, t_trq_lim, t_stand, t_single,
+                t_impact, t_slip, t_air, t_stumble, t_lat,
+            ),
+            dim=0,
+        )
+    else:
+        cmd_lin_norm = cmd[:, :2].norm(dim=-1)
+        has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
+        v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
+        lin_progress = (v_proj / cmd_lin_norm.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+        wz_abs = cmd[:, 2].abs()
+        wz_proj = (omega_b[:, 2] * cmd[:, 2]) / wz_abs.clamp(min=1e-6)
+        yaw_progress = (wz_proj / wz_abs.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+        move_progress = torch.where(has_lin_cmd, lin_progress, yaw_progress)
+
+        swing_air_t = torch.where(~contacts, cur_air_time, torch.zeros_like(cur_air_time)).sum(dim=-1)
+        stance_t = torch.where(contacts, cur_stance_time, torch.zeros_like(cur_stance_time)).sum(dim=-1)
+        air_ramp = (
+            (swing_air_t - NO_AMP_AIR_TIME_MIN) / (NO_AMP_AIR_TIME_PEAK - NO_AMP_AIR_TIME_MIN)
+        ).clamp(0.0, 1.0)
+        valid_biped_swing = (
+            single_contact
+            & (~is_zero_cmd)
+            & (swing_air_t > NO_AMP_AIR_TIME_MIN)
+            & (swing_air_t < NO_AMP_AIR_TIME_MAX)
+            & (stance_t < NO_AMP_STANCE_TIME_MAX)
+        )
+        swing_bonus = (
+            NO_AMP_FEET_AIR_TIME_WEIGHT * air_ramp * move_progress * valid_biped_swing.to(torch.float32)
+        )
+        long_excess = (cur_air_time - NO_AMP_AIR_TIME_MAX).clamp(min=0.0)
+        long_pen = -NO_AMP_AIR_TIME_LONG_WEIGHT * long_excess.sum(dim=-1)
+        both_air = (~contacts).all(dim=-1) & has_foot_contact.any(dim=-1)
+        double_flight_pen = -NO_AMP_DOUBLE_FLIGHT_PENALTY * both_air.to(torch.float32)
+        short_deficit = (1.0 - feet_air_time / NO_AMP_AIR_TIME_PEAK).clamp(min=0.0)
+        valid_short_td = (
+            first_contact
+            * (feet_air_time > 0.0).to(torch.float32)
+            * has_foot_contact.to(torch.float32)
+            * (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
+        )
+        short_td_pen = -NO_AMP_AIR_TIME_SHORT_WEIGHT * ((short_deficit ** 2) * valid_short_td).sum(dim=-1)
+        t_air = swing_bonus + long_pen + double_flight_pen + short_td_pen
+
+        lat_deficit = (MIN_FEET_DISTANCE_Y - d_y).clamp(min=0.0)
+        t_lat = 0.08 * lat_exp - NO_AMP_FEET_LATERAL_QUAD_WEIGHT * (lat_deficit ** 2)
+
+        stall_deficit = (
+            (NO_AMP_STALL_RATIO_DEADBAND - lin_progress) / NO_AMP_STALL_RATIO_DEADBAND
+        ).clamp(min=0.0) * has_lin_cmd.to(torch.float32)
+        t_vel_fine = (
+            NO_AMP_LIN_VEL_FINE_WEIGHT
+            * torch.exp(-((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / NO_AMP_SIGMA_V_FINE)
+            - NO_AMP_STALL_PENALTY_WEIGHT * stall_deficit
+        )
+
+        q_upper_err = q[:, upper_idx] - standing_pos[upper_idx]
+        dq_upper = dq[:, upper_idx]
+        q_hip_yaw_err = q[:, hip_yaw_idx] - standing_pos[hip_yaw_idx]
+        q_hip_roll_err = q[:, hip_roll_idx] - standing_pos[hip_roll_idx]
+        yaw_relax = 1.0 / (1.0 + 2.0 * (cmd[:, 2] ** 2))
+        t_posture = -(
+            (upper_pose_w * (q_upper_err ** 2)).sum(dim=-1)
+            + NO_AMP_HIP_YAW_WEIGHT * yaw_relax * (q_hip_yaw_err ** 2).sum(dim=-1)
+            + NO_AMP_HIP_ROLL_WEIGHT * (q_hip_roll_err ** 2).sum(dim=-1)
+        )
+        t_ub_vel = -(upper_vel_w * (dq_upper ** 2)).sum(dim=-1)
+
+        # Direct 3x3 site_xmat rotation avoids quat_from_matrix & TorchScript quat_apply (exact bit-for-bit match)
+        end_pts_w = foot_pos_w.unsqueeze(2) + torch.einsum(
+            "nfij,kj->nfki", foot_xmat_w, sole_end_offsets
+        )
+        z_end_ground = _sample_grid_xy(
+            hf_grid, origin_x, origin_y, resolution, end_pts_w[..., 0], end_pts_w[..., 1]
+        )
+        h_ends = (end_pts_w[..., 2] - NO_AMP_SOLE_CAPSULE_RADIUS - z_end_ground).clamp(min=0.0)
+        h_center = (foot_pos_w[:, :, 2] - z_feet).clamp(min=0.0)
+        h_sole_min = torch.minimum(h_center, h_ends.amin(dim=-1))
+
+        clear_deficit = (1.0 - h_sole_min / NO_AMP_TARGET_CLEARANCE_M).clamp(min=0.0)
+        foot_vel_xy = foot_vel_w[:, :, :2].norm(dim=-1).clamp(max=NO_AMP_CLEARANCE_VEL_CAP)
+        is_swing = (~contacts).to(torch.float32)
+        is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
+        t_clear = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
+            (clear_deficit ** 2) * foot_vel_xy * is_swing * is_moving
+        ).sum(dim=-1)
+
+        term_stack = torch.stack(
+            (
+                t_lin_vel, t_ang_vel, t_orient, t_ang_xy, t_height,
+                t_act_rate, t_smooth, t_dof_vel, t_dof_trq, t_dof_dev,
+                t_pos_lim, t_vel_lim, t_trq_lim, t_stand, t_single,
+                t_impact, t_slip, t_air, t_stumble, t_lat,
+                t_vel_fine, t_posture, t_ub_vel, t_clear,
+            ),
+            dim=0,
+        )
+
+    total_l = term_stack.sum(dim=0)
+    return total_l, term_stack, cur_air_time, cur_stance_time
+
+
+def _locomotion_core_amp(*args):
+    return _locomotion_core_impl(use_amp=True, **dict(zip(_LOC_ARG_NAMES, args, strict=True)))
+
+
+def _locomotion_core_no_amp(*args):
+    return _locomotion_core_impl(use_amp=False, **dict(zip(_LOC_ARG_NAMES, args, strict=True)))
+
+
+_LOC_ARG_NAMES: tuple[str, ...] = (
+    "step_dt", "q", "dq", "root_pos_w", "root_quat_w", "root_subtree_com_w", "root_cvel_w",
+    "cmd", "foot_pos_w", "foot_xmat_w", "foot_cvel_w", "terrain_types", "gap_ref_z",
+    "hf_grid", "origin_x", "origin_y", "resolution",
+    "a_t", "a_t1", "a_t2", "delayed_actions", "scale", "standing_pos",
+    "motor_strength", "kp", "kd", "tau", "tau_max", "dq_max", "q_lo", "q_hi",
+    "contacts", "prev_contacts", "has_foot_contact", "feet_air_time", "feet_stance_time",
+    "single_contact", "has_single_support", "foot_force_w", "gravity_vec",
+    "upper_idx", "upper_pose_w", "upper_vel_w", "hip_yaw_idx", "hip_roll_idx", "sole_end_offsets",
+)
+
+
 class SsrRewardComputer:
     """Computes r^l_t (20 terms), r^f_t (support deficiency), and optional r^s_t (AMP)."""
 
@@ -101,6 +398,7 @@ class SsrRewardComputer:
         step_dt: float = STEP_DT,
         *,
         use_amp: bool = False,
+        compile_kernels: bool = False,
     ):
         self.num_envs = num_envs
         self.device = torch.device(device)
@@ -110,6 +408,7 @@ class SsrRewardComputer:
         self.q_lower = torch.tensor(JOINT_POS_LOWER, dtype=torch.float32, device=self.device)
         self.q_upper = torch.tensor(JOINT_POS_UPPER, dtype=torch.float32, device=self.device)
         self.dq_max = torch.tensor(JOINT_VELOCITY_LIMITS, dtype=torch.float32, device=self.device)
+        self._gravity_vec = torch.tensor((0.0, 0.0, -1.0), dtype=torch.float32, device=self.device)
 
         self.feet_air_time = torch.zeros(num_envs, 2, device=self.device)
         self.feet_stance_time = torch.zeros(num_envs, 2, device=self.device)
@@ -141,6 +440,13 @@ class SsrRewardComputer:
 
         self._quad_offsets, self._quad_weights = build_gaussian_quadrature_5x5(self.device)
 
+        if compile_kernels and self.device.type == "cuda":
+            self._loc_amp_fn = torch.compile(_locomotion_core_amp, dynamic=False)
+            self._loc_no_amp_fn = torch.compile(_locomotion_core_no_amp, dynamic=False)
+        else:
+            self._loc_amp_fn = _locomotion_core_amp
+            self._loc_no_amp_fn = _locomotion_core_no_amp
+
     def reset(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
             return
@@ -156,231 +462,73 @@ class SsrRewardComputer:
         robot = env.scene["robot"]
         jctrl = env.action_manager.get_term("joint_control")
         jids = jctrl.joint_ids
+        hf = env.heightfield
 
-        q = robot.data.joint_pos[:, jids]
-        dq = robot.data.joint_vel[:, jids]
-        v_b = robot.data.root_link_lin_vel_b
-        omega_b = robot.data.root_link_ang_vel_b
-        g_b = robot.data.projected_gravity_b
-        cmd = env.ssr_commands.commands
-
-        root_pos_w = robot.data.root_link_pos_w
-        root_quat_w = robot.data.root_link_quat_w
-        foot_vel_w = robot.data.site_lin_vel_w[:, env.foot_site_ids, :]  # [N, 2, 3]
-        foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
-        is_gap = env.ssr_curriculum.terrain_types == TERRAIN_TYPE_TO_ID["gap"]
-        z_foot_r = env.heightfield.sample_world(foot_pos_w[:, 0, :2])
-        z_foot_l = env.heightfield.sample_world(foot_pos_w[:, 1, :2])
-        z_feet_ground = 0.5 * (z_foot_r + z_foot_l)
-        z_ref = torch.where(is_gap, env.ssr_curriculum.gap_ref_z, z_feet_ground)
-        h_b = root_pos_w[:, 2] - z_ref
-
-        a_t = jctrl.clipped_actions
-        a_t1 = jctrl.prev_action
-        a_t2 = jctrl.prev_prev_action
-
-        # Compute unclipped raw PD torque for dof_torque_limits (Table 6)
-        target_pos = jctrl.delayed_actions * jctrl.scale + jctrl.standing_pos
-        tau_raw = jctrl.motor_strength * (jctrl.kp * (target_pos - q) - jctrl.kd * dq)
-        tau = jctrl.torques
-        tau_max = jctrl.effort_limits
-
-        # Foot states in canonical [right, left] order
         contacts = env.foot_contacts_binary  # bool [N, 2]
-        c_float = contacts.to(torch.float32)
-        first_contact = (contacts & (~self.prev_contacts)).to(torch.float32)
-
-        foot_force_w = env.foot_contact_forces_w  # [N, 2, 3] (ground reaction on foot)
-
-        # Lateral distance between feet in base frame
-        rel_feet_w = foot_pos_w[:, 1, :] - foot_pos_w[:, 0, :]
-        rel_feet_b = quat_apply_inverse(root_quat_w, rel_feet_w)
-        d_y = rel_feet_b[:, 1].abs()
-
-        # Table 6 item 15: 1[||u_t||_2 <= eps or exists t' in [t - 0.2 s, t] s.t. n_con(t') == 1]
-        is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
         single_contact = contacts.sum(dim=-1) == 1
         self._single_support_hist[:, :-1] = self._single_support_hist[:, 1:].clone()
         self._single_support_hist[:, -1] = single_contact
         has_single_support = self._single_support_hist.any(dim=-1)
 
-        # Compute current-step air and stance timers (preserving pre-step values for first_contact)
-        cur_air_time = torch.where(
-            contacts, torch.zeros_like(self.feet_air_time), self.feet_air_time + self.step_dt
-        )
-        cur_stance_time = torch.where(
-            contacts,
-            self.feet_stance_time + self.step_dt,
-            torch.zeros_like(self.feet_stance_time),
-        )
-
-        terms: dict[str, torch.Tensor] = {}
-        terms["lin_vel_tracking"] = 1.0 * torch.exp(
-            -((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / SIGMA_V
-        )
-        terms["ang_vel_tracking"] = 0.8 * torch.exp(
-            -((omega_b[:, 2] - cmd[:, 2]) ** 2) / SIGMA_W
-        )
-        terms["orientation"] = 0.5 * torch.exp(-(g_b[:, :2] ** 2).sum(dim=-1) / SIGMA_G)
-        terms["ang_vel_xy"] = 0.25 * torch.exp(-(omega_b[:, :2] ** 2).sum(dim=-1) / SIGMA_W)
-        terms["base_height"] = 0.4 * torch.exp(-((h_b - TARGET_BASE_HEIGHT) ** 2) / SIGMA_H)
-
-        inv_n = 1.0 / float(NUM_ACTIONS)
-        terms["action_rate"] = -0.12 * inv_n * ((a_t - a_t1) ** 2).sum(dim=-1)
-        terms["smoothness"] = -0.06 * inv_n * ((a_t - 2.0 * a_t1 + a_t2) ** 2).sum(dim=-1)
-        terms["dof_vel"] = -0.96 * inv_n * ((dq / self.dq_max) ** 2).sum(dim=-1)
-        terms["dof_torque"] = -0.6 * inv_n * ((tau / tau_max) ** 2).sum(dim=-1)
-        terms["dof_deviation"] = -1.8 * inv_n * (q - jctrl.standing_pos).abs().sum(dim=-1)
-
         soft_limits = robot.data.soft_joint_pos_limits[:, jids]
-        q_lo = soft_limits[..., 0]
-        q_hi = soft_limits[..., 1]
-        out_pos = ((q < q_lo) | (q > q_hi)).to(torch.float32)
-        out_vel = (dq.abs() > self.dq_max).to(torch.float32)
-        out_trq = (tau_raw.abs() > tau_max).to(torch.float32)
-        terms["dof_pos_limits"] = -1.5 * inv_n * out_pos.sum(dim=-1)
-        terms["dof_vel_limits"] = -6.0 * inv_n * out_vel.sum(dim=-1)
-        terms["dof_torque_limits"] = -6.0 * inv_n * out_trq.sum(dim=-1)
+        fn = self._loc_amp_fn if self.use_amp else self._loc_no_amp_fn
+        keys = _LOC_KEYS_AMP if self.use_amp else _LOC_KEYS_NO_AMP
 
-        terms["stand_still"] = (
-            -0.12
-            * inv_n
-            * (q - jctrl.standing_pos).abs().sum(dim=-1)
-            * is_zero_cmd.to(torch.float32)
+        total_l, term_stack, cur_air_time, cur_stance_time = fn(
+            self.step_dt,
+            robot.data.joint_pos[:, jids],
+            robot.data.joint_vel[:, jids],
+            env.root_pos_w,
+            env.root_quat_w,
+            env.sim.data.subtree_com[:, env._root_world_body_id],
+            env.sim.data.cvel[:, env._root_world_body_id],
+            env.ssr_commands.commands,
+            env.foot_sole_pos_w,
+            env.foot_sole_xmat_w,
+            env.sim.data.cvel[:, env._foot_world_body_ids, :],
+            env.ssr_curriculum.terrain_types,
+            env.ssr_curriculum.gap_ref_z,
+            hf.grid,
+            hf.origin_x,
+            hf.origin_y,
+            hf.resolution,
+            jctrl.clipped_actions,
+            jctrl.prev_action,
+            jctrl.prev_prev_action,
+            jctrl.delayed_actions,
+            jctrl.scale,
+            jctrl.standing_pos,
+            jctrl.motor_strength,
+            jctrl.kp,
+            jctrl.kd,
+            jctrl.torques,
+            jctrl.effort_limits,
+            self.dq_max,
+            soft_limits[..., 0],
+            soft_limits[..., 1],
+            contacts,
+            self.prev_contacts,
+            self.has_foot_contact,
+            self.feet_air_time,
+            self.feet_stance_time,
+            single_contact,
+            has_single_support,
+            env.foot_contact_forces_w,
+            self._gravity_vec,
+            self._upper_idx,
+            self._upper_pose_w,
+            self._upper_vel_w,
+            self._hip_yaw_idx,
+            self._hip_roll_idx,
+            self._sole_end_offsets,
         )
-        terms["single_support"] = 0.2 * (is_zero_cmd | has_single_support).to(torch.float32)
-        terms["impact_velocity"] = -1.3 * ((foot_vel_w[:, :, 2] ** 2) * c_float).sum(dim=-1)
-        terms["contact_slippage"] = -0.2 * (
-            (foot_vel_w[:, :, :2] ** 2).sum(dim=-1) * c_float
-        ).sum(dim=-1)
-        if self.use_amp:
-            # Pure SSR Table 6: penalize overly long swing air time (> 0.4 s) at touchdown
-            air_excess = (self.feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
-            terms["feet_air_time"] = -2.0 * air_excess.sum(dim=-1)
-        else:
-            # Model-free wide-plateau single-support swing reward (0.12->0.22->0.70 s) +
-            # dense airborne excess penalty (> 0.70 s) + double-flight + short-swing touchdown (< 0.22 s):
-            # - 0.12 s floor rejects noisy 0.06-0.10 s bunny-hop landings & 5 Hz shuffling (zero 0+ moat).
-            # - 0.12->0.22 s ramp breaks C2 in-phase symmetry into genuine alternating single-leg swing.
-            # - 0.22->0.70 s plateau & stance<1.20 s eliminate the 0.40 s/0.50 s low-speed stair cliff.
-            # - Gated by move_progress to block in-place marching; dense >0.70 s penalty blocks flamingo.
-            # - Quadratic <0.22 s touchdown penalty suppresses pre-edge micro-shuffles with 0.0 cost on >=0.22 s strides.
-            cmd_lin_norm = cmd[:, :2].norm(dim=-1)
-            has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
-            v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
-            lin_progress = (v_proj / cmd_lin_norm.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
-            wz_abs = cmd[:, 2].abs()
-            wz_proj = (omega_b[:, 2] * cmd[:, 2]) / wz_abs.clamp(min=1e-6)
-            yaw_progress = (wz_proj / wz_abs.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
-            move_progress = torch.where(has_lin_cmd, lin_progress, yaw_progress)
 
-            swing_air_t = torch.where(
-                ~contacts, cur_air_time, torch.zeros_like(cur_air_time)
-            ).sum(dim=-1)
-            stance_t = torch.where(
-                contacts, cur_stance_time, torch.zeros_like(cur_stance_time)
-            ).sum(dim=-1)
-            air_ramp = (
-                (swing_air_t - NO_AMP_AIR_TIME_MIN)
-                / (NO_AMP_AIR_TIME_PEAK - NO_AMP_AIR_TIME_MIN)
-            ).clamp(0.0, 1.0)
-            valid_biped_swing = (
-                single_contact
-                & (~is_zero_cmd)
-                & (swing_air_t > NO_AMP_AIR_TIME_MIN)
-                & (swing_air_t < NO_AMP_AIR_TIME_MAX)
-                & (stance_t < NO_AMP_STANCE_TIME_MAX)
-            )
-            swing_bonus = (
-                NO_AMP_FEET_AIR_TIME_WEIGHT
-                * air_ramp
-                * move_progress
-                * valid_biped_swing.to(torch.float32)
-            )
-            long_excess = (cur_air_time - NO_AMP_AIR_TIME_MAX).clamp(min=0.0)
-            long_pen = -NO_AMP_AIR_TIME_LONG_WEIGHT * long_excess.sum(dim=-1)
-            both_air = (~contacts).all(dim=-1) & self.has_foot_contact.any(dim=-1)
-            double_flight_pen = -NO_AMP_DOUBLE_FLIGHT_PENALTY * both_air.to(torch.float32)
-            short_deficit = (
-                1.0 - self.feet_air_time / NO_AMP_AIR_TIME_PEAK
-            ).clamp(min=0.0)
-            valid_short_td = (
-                first_contact
-                * (self.feet_air_time > 0.0).to(torch.float32)
-                * self.has_foot_contact.to(torch.float32)
-                * (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
-            )
-            short_td_pen = -NO_AMP_AIR_TIME_SHORT_WEIGHT * (
-                (short_deficit ** 2) * valid_short_td
-            ).sum(dim=-1)
-            terms["feet_air_time"] = (
-                swing_bonus + long_pen + double_flight_pen + short_td_pen
-            )
-        f_xy = foot_force_w[:, :, :2].norm(dim=-1)
-        f_z = foot_force_w[:, :, 2].abs()
-        terms["feet_stumble"] = -2.0 * (f_xy > 3.0 * f_z).to(torch.float32).sum(dim=-1)
-        lat_exp = torch.exp((d_y - MIN_FEET_DISTANCE_Y).clamp(max=0.0) / SIGMA_D)
-        if self.use_amp:
-            terms["feet_lateral_distance"] = 0.08 * lat_exp
-        else:
-            lat_deficit = (MIN_FEET_DISTANCE_Y - d_y).clamp(min=0.0)
-            terms["feet_lateral_distance"] = (
-                0.08 * lat_exp - NO_AMP_FEET_LATERAL_QUAD_WEIGHT * (lat_deficit ** 2)
-            )
-
-        if not self.use_amp:
-            # Conditional No-AMP proxy guidance (strictly C2 mirror-invariant; preserves Table 14 gains)
-            stall_deficit = (
-                (NO_AMP_STALL_RATIO_DEADBAND - lin_progress) / NO_AMP_STALL_RATIO_DEADBAND
-            ).clamp(min=0.0) * has_lin_cmd.to(torch.float32)
-            terms["no_amp_lin_vel_fine"] = (
-                NO_AMP_LIN_VEL_FINE_WEIGHT
-                * torch.exp(-((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / NO_AMP_SIGMA_V_FINE)
-                - NO_AMP_STALL_PENALTY_WEIGHT * stall_deficit
-            )
-            q_upper_err = q[:, self._upper_idx] - jctrl.standing_pos[self._upper_idx]
-            dq_upper = dq[:, self._upper_idx]
-            q_hip_yaw_err = q[:, self._hip_yaw_idx] - jctrl.standing_pos[self._hip_yaw_idx]
-            q_hip_roll_err = q[:, self._hip_roll_idx] - jctrl.standing_pos[self._hip_roll_idx]
-            yaw_relax = 1.0 / (1.0 + 2.0 * (cmd[:, 2] ** 2))
-            terms["no_amp_joint_posture"] = -(
-                (self._upper_pose_w * (q_upper_err ** 2)).sum(dim=-1)
-                + NO_AMP_HIP_YAW_WEIGHT * yaw_relax * (q_hip_yaw_err ** 2).sum(dim=-1)
-                + NO_AMP_HIP_ROLL_WEIGHT * (q_hip_roll_err ** 2).sum(dim=-1)
-            )
-            terms["no_amp_upper_body_vel"] = -(
-                self._upper_vel_w * (dq_upper ** 2)
-            ).sum(dim=-1)
-            # Stateless one-sided horizontal-velocity-weighted 3-point sole clearance (heel, center, toe):
-            # exact sphere-bottom height (center_z - r) for arbitrary 3D foot pitch/roll; zero penalty >= 5 cm.
-            foot_quat_w = robot.data.site_quat_w[:, env.foot_site_ids, :]  # [N, 2, 4]
-            end_pts_w = foot_pos_w.unsqueeze(2) + quat_apply(
-                foot_quat_w.unsqueeze(2).expand(-1, -1, 2, -1),
-                self._sole_end_offsets.view(1, 1, 2, 3).expand(env.num_envs, 2, -1, -1),
-            )  # [N, 2, 2, 3] (heel, toe capsule end sphere centers)
-            z_end_ground = env.heightfield.sample_world(end_pts_w[..., :2])  # [N, 2, 2]
-            h_ends = (
-                end_pts_w[..., 2] - NO_AMP_SOLE_CAPSULE_RADIUS - z_end_ground
-            ).clamp(min=0.0)
-            z_under_feet = torch.stack([z_foot_r, z_foot_l], dim=-1)
-            h_center = (foot_pos_w[:, :, 2] - z_under_feet).clamp(min=0.0)
-            h_sole_min = torch.minimum(h_center, h_ends.amin(dim=-1))  # [N, 2]
-
-            clear_deficit = (1.0 - h_sole_min / NO_AMP_TARGET_CLEARANCE_M).clamp(min=0.0)
-            foot_vel_xy = foot_vel_w[:, :, :2].norm(dim=-1).clamp(max=NO_AMP_CLEARANCE_VEL_CAP)
-            is_swing = (~contacts).to(torch.float32)
-            is_moving = (~is_zero_cmd).to(torch.float32).unsqueeze(-1)
-            terms["no_amp_foot_clearance"] = -NO_AMP_FOOT_CLEARANCE_WEIGHT * (
-                (clear_deficit ** 2) * foot_vel_xy * is_swing * is_moving
-            ).sum(dim=-1)
-
-        # Advance per-foot air, stance, and contact history trackers
         self.feet_air_time = cur_air_time
         self.feet_stance_time = cur_stance_time
         self.has_foot_contact |= contacts
         self.prev_contacts.copy_(contacts)
 
-        total_l = torch.stack(list(terms.values()), dim=0).sum(dim=0)
+        terms = dict(zip(keys, term_stack.unbind(dim=0), strict=True))
         return total_l, terms
 
     def compute_foothold(
@@ -392,15 +540,11 @@ class SsrRewardComputer:
         imagined_root_quat_w: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute Eq. (3) foothold support-deficiency reward r^f_t (unscaled by dt)."""
-        robot = env.scene["robot"]
-        root_pos_w = robot.data.root_link_pos_w
-        root_quat_w = robot.data.root_link_quat_w
-        foot_pos_w = robot.data.site_pos_w[:, env.foot_site_ids, :]  # [N, 2, 3]
-        foot_quat_w = robot.data.site_quat_w[:, env.foot_site_ids, :]  # [N, 2, 4]
+        root_pos_w = env.root_pos_w
+        root_quat_w = env.root_quat_w
+        foot_pos_w = env.foot_sole_pos_w  # [N, 2, 3]
+        foot_yaw = env.foot_sole_yaw  # [N, 2] direct from site_xmat (zero quat_from_matrix)
         contacts = env.foot_contacts_binary.to(torch.float32)  # [N, 2]
-
-        # Extract true yaw for each foot in world frame
-        foot_yaw = _quat_yaw(foot_quat_w)
 
         # Stance deficiency rho(p_{i,t})
         rho_stance = env.heightfield.compute_support_deficiency(

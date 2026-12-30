@@ -88,21 +88,23 @@ class MoEActor(nn.Module):
 
     def act(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         mean, _ = self.forward_mean(obs)
-        std = self.get_std().expand_as(mean)
-        dist = Normal(mean, std)
+        mean_f = mean.float()
+        std_f = self.get_std().float().expand_as(mean_f)
+        dist = Normal(mean_f, std_f)
         action = dist.sample()
         log_prob = dist.log_prob(action).sum(dim=-1)
-        return action, log_prob, mean
+        return action, log_prob, mean_f
 
     def evaluate_with_gate(
         self, obs: torch.Tensor, actions: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         mean, weights = self.forward_mean(obs)
-        std = self.get_std().expand_as(mean)
-        dist = Normal(mean, std)
-        log_prob = dist.log_prob(actions).sum(dim=-1)
+        mean_f = mean.float()
+        std_f = self.get_std().float().expand_as(mean_f)
+        dist = Normal(mean_f, std_f)
+        log_prob = dist.log_prob(actions.float()).sum(dim=-1)
         entropy = dist.entropy().sum(dim=-1)
-        return log_prob, entropy, mean, std, weights
+        return log_prob, entropy, mean_f, std_f, weights.float()
 
     def evaluate(
         self, obs: torch.Tensor, actions: torch.Tensor

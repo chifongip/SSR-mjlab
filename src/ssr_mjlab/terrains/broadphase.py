@@ -332,9 +332,26 @@ class TerrainBroadphase:
             step_graph = capture(mjwarp.step)
             forward_graph = capture(mjwarp.forward, save=True)
             self._reset_forward_graph = capture(mjwarp.forward, reuse=True)
+            with _suspend_gc(), wp.ScopedCapture() as kin_capture:
+                mjwarp.kinematics(sim.wp_model, sim.wp_data)
+                mjwarp.com_pos(sim.wp_model, sim.wp_data)
+                mjwarp.com_vel(sim.wp_model, sim.wp_data)
+            self._kinematics_graph = kin_capture.graph
             sim.step_graph = step_graph
             sim.forward_graph = forward_graph
         self._saved_forward_graph = sim.forward_graph
+
+    def forward_kinematics(self) -> None:
+        """Refresh xpos/xquat/site_xpos/site_xmat/subtree_com/cvel without running collision or solver."""
+        sim = self.sim
+        with wp.ScopedDevice(sim.wp_device):
+            if sim.use_cuda_graph and self._kinematics_graph is not None:
+                wp.capture_launch(self._kinematics_graph)
+            else:
+                mjwarp.kinematics(sim.wp_model, sim.wp_data)
+                mjwarp.com_pos(sim.wp_model, sim.wp_data)
+                mjwarp.com_vel(sim.wp_model, sim.wp_data)
+        sim._notify_data_changed()
 
     def forward_full(self):
         self.sim.forward()
