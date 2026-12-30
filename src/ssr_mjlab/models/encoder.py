@@ -57,6 +57,24 @@ class EquivariantEncoder(nn.Module):
         self.decoder_f = _mlp(16, (64, 128), 100)
         self.decoder_p = _mlp(16, (64, 128), PROPRIO_DIM)
 
+    def _project_latent_heads(
+        self, h_feat: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project fusion features through the 4 latent heads in FP32 when CUDA autocast is active."""
+        if torch.is_autocast_enabled("cuda"):
+            with torch.amp.autocast("cuda", enabled=False):
+                h_f32 = h_feat.float()
+                z_f = self.head_f(h_f32)
+                z_b = self.head_b(h_f32)
+                mu_p = self.head_p_mu(h_f32)
+                logvar_p = self.head_p_logvar(h_f32).clamp(-10.0, 2.0)
+                return z_f, z_b, mu_p, logvar_p
+        z_f = self.head_f(h_feat)
+        z_b = self.head_b(h_feat)
+        mu_p = self.head_p_mu(h_feat).float()
+        logvar_p = self.head_p_logvar(h_feat).float().clamp(-10.0, 2.0)
+        return z_f, z_b, mu_p, logvar_p
+
     def encode_step(
         self,
         proprio_history: torch.Tensor,  # [B, h, 72]
@@ -73,10 +91,7 @@ class EquivariantEncoder(nn.Module):
         gru_out, next_h = self.temporal_encoder(fused_in, gru_h)
         h_feat = self.fusion_encoder(gru_out)
 
-        z_f = self.head_f(h_feat)
-        z_b = self.head_b(h_feat)
-        mu_p = self.head_p_mu(h_feat).float()
-        logvar_p = self.head_p_logvar(h_feat).float().clamp(-10.0, 2.0)
+        z_f, z_b, mu_p, logvar_p = self._project_latent_heads(h_feat)
 
         if sample_vae:
             std_p = torch.exp(0.5 * logvar_p)
@@ -109,10 +124,11 @@ class EquivariantEncoder(nn.Module):
         gru_out, final_h = self.temporal_encoder(fused_in, h0, dones=dones_seq)
         h_feat = self.fusion_encoder(gru_out.reshape(t_steps * b, 256))
 
-        z_f = self.head_f(h_feat).view(t_steps, b, 16)
-        z_b = self.head_b(h_feat).view(t_steps, b, 16)
-        mu_p = self.head_p_mu(h_feat).float().view(t_steps, b, 16)
-        logvar_p = self.head_p_logvar(h_feat).float().clamp(-10.0, 2.0).view(t_steps, b, 16)
+        z_f_flat, z_b_flat, mu_p_flat, logvar_p_flat = self._project_latent_heads(h_feat)
+        z_f = z_f_flat.view(t_steps, b, 16)
+        z_b = z_b_flat.view(t_steps, b, 16)
+        mu_p = mu_p_flat.view(t_steps, b, 16)
+        logvar_p = logvar_p_flat.view(t_steps, b, 16)
 
         if sample_vae:
             std_p = torch.exp(0.5 * logvar_p)
@@ -188,5 +204,10 @@ class VelocityEstimator(nn.Module):
         self.net = _mlp(72 * proprio_history_len, (512, 256, 128), 3)
 
     def forward(self, proprio_history: torch.Tensor) -> torch.Tensor:
-        flat = proprio_history.reshape(*proprio_history.shape[:-2], -1)
-        return self.net(flat)
+        h = proprio_history.reshape(*proprio_history.shape[:-2], -1)
+        for layer in self.net[:-1]:
+            h = layer(h)
+        if torch.is_autocast_enabled("cuda"):
+            with torch.amp.autocast("cuda", enabled=False):
+                return self.net[-1](h.float())
+        return self.net[-1](h)

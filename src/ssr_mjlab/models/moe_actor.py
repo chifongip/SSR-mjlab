@@ -37,6 +37,16 @@ def _make_expert(in_dim: int, out_dim: int) -> nn.Sequential:
     )
 
 
+def _forward_seq_fp32_head(net: nn.Sequential, x: torch.Tensor) -> torch.Tensor:
+    """Run hidden layers under ambient autocast and keep output projection in FP32."""
+    for layer in net[:-1]:
+        x = layer(x)
+    if torch.is_autocast_enabled("cuda"):
+        with torch.amp.autocast("cuda", enabled=False):
+            return net[-1](x.float())
+    return net[-1](x)
+
+
 class MoEActor(nn.Module):
     """Gated 5-expert Gaussian policy mapping o^a_t (123) -> action a_t (21)."""
 
@@ -77,8 +87,10 @@ class MoEActor(nn.Module):
         return self.get_std()
 
     def forward_mean(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        weights = F.softmax(self.gate(obs), dim=-1)  # [B, E]
-        expert_outs = torch.stack([e(obs) for e in self.experts], dim=-2)  # [B, E, A]
+        weights = F.softmax(_forward_seq_fp32_head(self.gate, obs), dim=-1)  # [B, E]
+        expert_outs = torch.stack(
+            [_forward_seq_fp32_head(e, obs) for e in self.experts], dim=-2
+        )  # [B, E, A]
         mean = (weights.unsqueeze(-1) * expert_outs).sum(dim=-2)  # [B, A]
         return mean, weights
 

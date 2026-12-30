@@ -18,6 +18,7 @@ def configure_torch_precision(precision: str) -> str:
     torch.set_float32_matmul_precision("high" if use_tf32 else "highest")
     if torch.cuda.is_available():
         torch.backends.cudnn.allow_tf32 = use_tf32
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     return mode
 
 
@@ -73,7 +74,7 @@ class SsrTrainCfg:
     amp_history_len: int = 5
 
     # Runtime execution & precision
-    precision: str = "bf16"  # "fp32" | "tf32" | "bf16" (autocast on linear/conv; losses/KL/GAE/rollout FP32/TF32)
+    precision: str = "bf16"  # "fp32" | "tf32" | "bf16" (autocast on hidden linear/conv; output heads/VAE/Normal/losses/KL/GAE FP32)
     compile_models: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
 
     # Checkpointing & logging

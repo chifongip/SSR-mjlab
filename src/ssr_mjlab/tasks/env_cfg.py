@@ -16,10 +16,9 @@ from mjlab.viewer import ViewerConfig
 from ssr_mjlab.robots.x2_ultra.config import (
     CONTROL_DECIMATION,
     PHYSICS_DT,
-    TERMINATION_EXCLUDED_BODIES,
 )
 from ssr_mjlab.robots.x2_ultra.joint_control import SsrJointControlCfg
-from ssr_mjlab.robots.x2_ultra.model import make_x2_ultra_cfg
+from ssr_mjlab.robots.x2_ultra.model import get_termination_contact_bodies, make_x2_ultra_cfg
 from ssr_mjlab.sensors.depth_camera import SsrDepthCameraCfg
 from ssr_mjlab.tasks.randomization import configure_ssr_randomization
 from ssr_mjlab.terrains.config import SsrTerrainCfg
@@ -80,7 +79,7 @@ def make_ssr_env_cfg(
                         entity="robot",
                     ),
                     secondary=None,
-                    fields=("found", "force"),
+                    fields=("force",),
                     reduce="netforce",
                     history_length=CONTROL_DECIMATION,
                 ),
@@ -88,12 +87,11 @@ def make_ssr_env_cfg(
                     name="illegal_contacts",
                     primary=ContactMatch(
                         mode="body",
-                        pattern=".*",
+                        pattern=tuple(f"^{b}$" for b in get_termination_contact_bodies()),
                         entity="robot",
-                        exclude=TERMINATION_EXCLUDED_BODIES,
                     ),
                     secondary=None,
-                    fields=("found", "force"),
+                    fields=("force",),
                     reduce="netforce",
                     history_length=CONTROL_DECIMATION,
                 ),

@@ -887,6 +887,266 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         _, w1 = q.get(timeout=30)
         self.assertTrue(torch.allclose(w0, w1, atol=1e-6))
 
+    def test_contact_sensor_slimming_covers_all_colliding_bodies(self) -> None:
+        import numpy as np
+        from ssr_mjlab.robots.x2_ultra.config import TERMINATION_EXCLUDED_BODIES
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        cfg = make_ssr_env_cfg(
+            num_envs=4,
+            terrain_cfg=SsrTerrainCfg(num_levels=2, seed=1),
+            enable_depth=False,
+            enable_dr=False,
+            spatial_broadphase=False,
+        )
+        self.assertEqual(cfg.sim.nconmax, 64)
+        self.assertEqual(cfg.sim.njmax, 300)
+        env = SsrEnv(cfg, device=device)
+        try:
+            foot_s = env.scene["foot_contacts"]
+            ill_s = env.scene["illegal_contacts"]
+            self.assertEqual(foot_s.cfg.fields, ("force",))
+            self.assertEqual(ill_s.cfg.fields, ("force",))
+            self.assertEqual(len(foot_s._slots), 2)
+            self.assertEqual(len(ill_s._slots), 12)
+            self.assertEqual(int(env.sim.mj_model.nsensor), 14)
+
+            # Every non-excluded robot body with >=1 active collision geom must be covered
+            mj = env.sim.mj_model
+            excluded = set(TERMINATION_EXCLUDED_BODIES)
+            expected_colliding: set[str] = set()
+            for bid in range(mj.nbody):
+                full_name = mj.body(bid).name
+                if not full_name.startswith("robot/"):
+                    continue
+                bname = full_name.removeprefix("robot/")
+                if bname in excluded:
+                    continue
+                gids = np.where(mj.geom_bodyid == bid)[0]
+                if any(mj.geom_contype[g] != 0 or mj.geom_conaffinity[g] != 0 for g in gids):
+                    expected_colliding.add(bname)
+            self.assertEqual(set(ill_s.primary_names), expected_colliding)
+        finally:
+            env.close()
+
+    def test_rollout_bf16_gating_fp32_outputs_and_ppo_ratio_parity(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for BF16 rollout precision parity test")
+
+        from ssr_mjlab.models.symmetry import (
+            mirror_action,
+            mirror_actor_obs,
+            mirror_privileged_state,
+        )
+
+        device = "cuda:0"
+        ctx = DistContext(is_distributed=False, rank=0, local_rank=0, world_size=1, device=device)
+        env_cfg = make_ssr_env_cfg(
+            num_envs=8,
+            terrain_cfg=SsrTerrainCfg(num_levels=2, seed=1),
+            enable_depth=False,
+            enable_dr=False,
+            spatial_broadphase=False,
+            compile_env_kernels=False,
+        )
+        env = SsrEnv(env_cfg, device=device)
+        try:
+            obs, _ = env.reset()
+            gru_h = torch.zeros(8, 256, device=device)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # 1. Precision gating: tf32/fp32 disable BF16; bf16 enables it across BOTH eager & compiled modes
+                for prec in ("fp32", "tf32"):
+                    tr = SsrTrainer(
+                        env,
+                        SsrTrainCfg(
+                            num_envs=8, num_steps_per_iter=4, max_iterations=1,
+                            precision=prec, compile_models=True, log_dir=tmpdir, log_interval=0,
+                        ),
+                        ctx,
+                    )
+                    self.assertFalse(tr._use_rollout_bf16)
+                    self.assertFalse(
+                        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                    )
+                    tr.close()
+
+                # 2. Trained-scale cross-batch parity under bf16 (eager AND compiled)
+                for comp, max_ratio_tol, max_kl_tol, max_v_tol in (
+                    (False, 1e-4, 1e-8, 1e-4),
+                    (True, 1e-2, 1e-5, 1e-2),
+                ):
+                    torch.manual_seed(11)
+                    tr = SsrTrainer(
+                        env,
+                        SsrTrainCfg(
+                            num_envs=8,
+                            num_steps_per_iter=4,
+                            max_iterations=1,
+                            min_std=0.2,
+                            init_std=0.205,
+                            precision="bf16",
+                            compile_models=comp,
+                            log_dir=tmpdir,
+                            log_interval=0,
+                        ),
+                        ctx,
+                    )
+                    self.assertTrue(tr._use_rollout_bf16)
+                    self.assertFalse(
+                        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                    )
+                    # Scale output heads to trained magnitudes (|mean|~1.5, std=0.2, V~10.0)
+                    with torch.no_grad():
+                        for exp in tr.ppo.actor.experts:
+                            exp[-1].weight.mul_(50.0)
+                            exp[-1].bias.uniform_(-1.0, 1.0)
+                        tr.ppo.actor.gate[-1].weight.mul_(20.0)
+                        tr.ppo.critics.critic_locomotion[-1].bias.fill_(10.0)
+
+                    with torch.no_grad():
+                        out = tr._rollout_infer_fn(
+                            obs["proprio"],
+                            obs["proprio_history"],
+                            obs["depth"],
+                            gru_h,
+                            obs["privileged"],
+                        )
+                        ao_helper, h_helper = tr._build_actor_obs(obs, gru_h)
+                        # EquivariantGRU with h0=None inside BF16 autocast must stay FP32
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+                            _, h_none, _, _ = tr.ppo.encoder.encode_step(
+                                obs["proprio_history"], obs["depth"], None, sample_vae=False
+                            )
+                    for idx, tensor in enumerate(out):
+                        self.assertEqual(
+                            tensor.dtype, torch.float32, f"Rollout output {idx} not float32"
+                        )
+                    self.assertEqual(ao_helper.dtype, torch.float32)
+                    self.assertEqual(h_helper.dtype, torch.float32)
+                    self.assertEqual(h_none.dtype, torch.float32)
+
+                    actor_obs, _, actions, old_logp, old_means, old_stds, v_l, *_ = out
+                    # Cross-batch mirror-augmented PPO evaluation (batch 8 rollout vs 64 PPO aug)
+                    ao_big = torch.cat([actor_obs, actor_obs.repeat(3, 1)], dim=0)
+                    pr_big = torch.cat([obs["privileged"], obs["privileged"].repeat(3, 1)], dim=0)
+                    ac_big = torch.cat([actions, actions.repeat(3, 1)], dim=0)
+                    ao_aug = torch.cat([ao_big, mirror_actor_obs(ao_big)], dim=0)
+                    pr_aug = torch.cat([pr_big, mirror_privileged_state(pr_big)], dim=0)
+                    ac_aug = torch.cat([ac_big, mirror_action(ac_big)], dim=0)
+                    with torch.no_grad(), torch.amp.autocast(
+                        "cuda", dtype=torch.bfloat16, enabled=True
+                    ):
+                        new_logp, _, new_means, new_stds, _ = tr.ppo.actor.evaluate_with_gate(
+                            ao_aug, ac_aug
+                        )
+                        new_vl, _, _ = tr.ppo.critics(pr_aug, include_style=False)
+                    self.assertEqual(new_vl.dtype, torch.float32)
+                    ratio_err = float(
+                        (torch.exp((new_logp[:8] - old_logp).clamp(-20.0, 20.0)) - 1.0)
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                    kl = float(
+                        (
+                            torch.log(new_stds[:8] / old_stds.clamp(min=1e-8))
+                            + (old_stds.pow(2) + (old_means - new_means[:8]).pow(2))
+                            / (2.0 * new_stds[:8].pow(2).clamp(min=1e-8))
+                            - 0.5
+                        )
+                        .clamp(min=0.0)
+                        .sum(dim=-1)
+                        .mean()
+                        .item()
+                    )
+                    v_err = float((v_l - new_vl[:8]).abs().max().item())
+                    self.assertLess(ratio_err, max_ratio_tol)
+                    self.assertLess(kl, max_kl_tol)
+                    self.assertLess(v_err, max_v_tol)
+
+                    if comp:
+                        hist = tr.train(max_iterations=1)
+                        self.assertEqual(len(hist), 1)
+                        self.assertTrue(torch.isfinite(torch.tensor(hist[0]["loss_surrogate"])))
+                    tr.close()
+        finally:
+            env.close()
+
+    def test_amp_absent_terrain_no_weight_decay_in_ppo_update(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        torch.manual_seed(5)
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        ctx = DistContext(is_distributed=False, rank=0, local_rank=0, world_size=1, device=device)
+        ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, seed=0, device=device)
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=1,
+            num_encoder_epochs=1,
+            num_mini_batches=2,
+            use_amp=True,
+            amp_batch_size=32,
+            amp_weight_decay=1e-4,
+            precision="fp32",
+            compile_models=False,
+        )
+        ppo = SsrPPO(cfg, ctx, amp_dataset=ds)
+        assert ppo.amp is not None
+        storage = RolloutStorage(4, 8, device)
+        storage.clear(torch.zeros(8, 256, device=device))
+        # Populate rollout with ONLY terrain ids 0..3 (terrain 4 completely absent)
+        t_present = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long, device=device)
+        for _ in range(4):
+            storage.add(
+                proprio=torch.randn(8, 72, device=device),
+                next_proprio=torch.randn(8, 72, device=device),
+                proprio_history=torch.randn(8, 5, 72, device=device),
+                depth=torch.rand(8, 1, 36, 36, device=device),
+                privileged=torch.randn(8, 375, device=device),
+                actor_obs=torch.randn(8, 123, device=device),
+                actions=torch.randn(8, 21, device=device),
+                old_log_probs=torch.zeros(8, device=device),
+                old_means=torch.zeros(8, 21, device=device),
+                old_stds=torch.ones(8, 21, device=device),
+                values_l=torch.zeros(8, device=device),
+                values_f=torch.zeros(8, device=device),
+                values_s=torch.zeros(8, device=device),
+                rewards_l=torch.ones(8, device=device),
+                rewards_f=torch.ones(8, device=device),
+                rewards_s=torch.ones(8, device=device),
+                dones=torch.zeros(8, dtype=torch.bool, device=device),
+                time_outs=torch.zeros(8, dtype=torch.bool, device=device),
+                root_pos_w=torch.zeros(8, 3, device=device),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).expand(8, 4),
+                foot_sole_pos_w=torch.zeros(8, 2, 3, device=device),
+                foot_contacts=torch.ones(8, 2, dtype=torch.bool, device=device),
+                amp_obs=torch.randn(8, 315, device=device),
+                terrain_types=t_present,
+            )
+        storage.compute_returns_and_advantages(
+            torch.zeros(8, device=device),
+            torch.zeros(8, device=device),
+            torch.zeros(8, device=device),
+            gamma=0.99,
+            gae_lambda=0.95,
+            w_l=1.0,
+            w_f=0.0,
+            w_s=0.0,
+            compute_style_returns=True,
+        )
+        # Verify compute_style_returns=True populated returns_s even when w_s=0.0
+        self.assertGreater(float(storage.returns_s.abs().max().item()), 0.0)
+
+        w0_before = ppo.amp.discriminators[0][0].weight.detach().clone()
+        w4_before = ppo.amp.discriminators[4][0].weight.detach().clone()
+        ppo.update(storage)
+        w0_diff = float((ppo.amp.discriminators[0][0].weight - w0_before).abs().max().item())
+        w4_diff = float((ppo.amp.discriminators[4][0].weight - w4_before).abs().max().item())
+        self.assertGreater(w0_diff, 0.0)
+        self.assertEqual(w4_diff, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

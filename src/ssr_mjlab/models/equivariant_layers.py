@@ -101,7 +101,7 @@ class EquivariantGRUCell(nn.Module):
 
     def forward(self, x: torch.Tensor, h: torch.Tensor | None = None) -> torch.Tensor:
         if h is None:
-            h = x.new_zeros(x.shape[0], self.hidden_size)
+            h = x.new_zeros(x.shape[0], self.hidden_size, dtype=torch.float32)
         r = torch.sigmoid(self.w_ir(x) + self.w_hr(h))
         z = torch.sigmoid(self.w_iz(x) + self.w_hz(h))
         n = torch.tanh(self.w_in(x) + r * self.w_hn(h))
@@ -129,7 +129,11 @@ class EquivariantGRU(nn.Module):
         if x.ndim != 3:
             raise ValueError(f"Expected 2D [B, D] or 3D [T, B, D] input, got shape {x.shape}")
         t_steps, batch, in_dim = x.shape
-        h = x.new_zeros(batch, self.hidden_size) if h0 is None else h0
+        h = (
+            x.new_zeros(batch, self.hidden_size, dtype=torch.float32)
+            if h0 is None
+            else h0
+        )
 
         # Assemble C2-equivariant gate weights ONCE outside the temporal loop (exact Eq. 14 match)
         c = self.cell

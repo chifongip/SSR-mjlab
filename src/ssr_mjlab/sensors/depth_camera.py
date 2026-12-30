@@ -9,12 +9,15 @@ import numpy as np
 import torch
 import trimesh
 import warp as wp
-from mjlab.utils.lab_api.math import quat_apply, quat_from_euler_xyz, quat_mul
+from mjlab.utils.lab_api.math import quat_from_euler_xyz
 from scipy.spatial.transform import Rotation
 
 from ssr_mjlab.robots.x2_ultra.config import WAIST_CAMERA_MOUNT
 from ssr_mjlab.robots.x2_ultra.model import get_occluder_mesh_manifest
-from ssr_mjlab.sensors.warp_kernels import ssr_depth_self_occlusion_kernel
+from ssr_mjlab.sensors.warp_kernels import (
+    prepare_and_cull_depth_links_kernel,
+    ssr_depth_self_occlusion_kernel,
+)
 from ssr_mjlab.terrains.generators import build_terrain_trimesh
 
 
@@ -41,10 +44,6 @@ class SsrDepthCameraCfg:
     )
 
 
-def _wxyz_to_xyzw(q: torch.Tensor) -> torch.Tensor:
-    return torch.cat([q[..., 1:4], q[..., 0:1]], dim=-1).contiguous()
-
-
 class SsrDepthCamera:
     """GPU-parallel Warp depth renderer implementing SSR Algorithm 1."""
 
@@ -59,11 +58,12 @@ class SsrDepthCamera:
         wp_dev = wp.get_device(str(self.device))
         self.wp_device = wp_dev
 
-        # Parent mount body (waist_yaw_link)
+        # Parent mount body (waist_yaw_link): preserve entity-local id and cache global sim.data id
         mount_ids, _ = self.robot.find_bodies([self.cfg.parent_body], preserve_order=True)
         self._mount_body_id = int(mount_ids[0])
+        self._world_mount_body_id = int(self.robot.indexing.body_ids[self._mount_body_id].item())
 
-        # Static terrain BVH mesh
+        # Static terrain SAH BVH mesh
         terrain_tm = build_terrain_trimesh(self.sim.mj_model)
         with wp.ScopedDevice(wp_dev):
             self._terrain_wp = wp.Mesh(
@@ -71,17 +71,17 @@ class SsrDepthCamera:
                 indices=wp.array(
                     np.asarray(terrain_tm.faces, dtype=np.int32).reshape(-1), dtype=wp.int32
                 ),
+                bvh_constructor="sah",
             )
 
-        # Robot link occluder meshes (each moving body gets 1 merged local-frame wp.Mesh)
+        # Robot link occluder meshes (each moving body gets 1 merged local-frame SAH wp.Mesh + tight centroid sphere)
         manifest = get_occluder_mesh_manifest()
         link_body_ids: list[int] = []
         link_wp_meshes: list[wp.Mesh] = []
+        link_centers: list[np.ndarray] = []
         link_radii: list[float] = []
         for bname, entries in manifest.items():
-            # Skip waist_yaw_link itself if camera sits right at its front surface to prevent rear housing grazing;
-            # actually camera is at x=0.12 (well outside waist_yaw_link), so test all except head/waist?
-            # Keeping ALL links accurately tests true occlusions; waist_yaw_link rear doesn't cross forward rays.
+            # Keep ALL links accurately so true occlusions are always evaluated whenever inside the frustum.
             bids, _ = self.robot.find_bodies([bname], preserve_order=True)
             if len(bids) == 0:
                 continue
@@ -101,30 +101,52 @@ class SsrDepthCamera:
             merged = (
                 submeshes[0] if len(submeshes) == 1 else trimesh.util.concatenate(submeshes)
             )
-            radius = float(np.linalg.norm(merged.vertices, axis=1).max()) + 1e-3
+            verts_f32 = np.asarray(merged.vertices, dtype=np.float32)
+            center = 0.5 * (verts_f32.min(axis=0) + verts_f32.max(axis=0))
+            radius = float(np.linalg.norm(verts_f32 - center, axis=1).max()) + 1e-3
             with wp.ScopedDevice(wp_dev):
                 wm = wp.Mesh(
-                    points=wp.array(
-                        np.asarray(merged.vertices, dtype=np.float32), dtype=wp.vec3
-                    ),
+                    points=wp.array(verts_f32, dtype=wp.vec3),
                     indices=wp.array(
                         np.asarray(merged.faces, dtype=np.int32).reshape(-1), dtype=wp.int32
                     ),
+                    bvh_constructor="sah",
                 )
             link_body_ids.append(bid)
             link_wp_meshes.append(wm)
+            link_centers.append(center)
             link_radii.append(radius)
 
         self._link_body_ids = torch.tensor(link_body_ids, dtype=torch.long, device=self.device)
         self._link_wp_meshes = link_wp_meshes  # keep references alive for Warp lifetime
+        n = self.num_envs
+        n_links = len(link_body_ids)
+        world_link_ids_np = (
+            self.robot.indexing.body_ids[self._link_body_ids]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.int32)
+        )
+        centers_np = np.asarray(link_centers, dtype=np.float32).reshape(-1, 3)
         with wp.ScopedDevice(wp_dev):
             self._link_mesh_ids_wp = wp.array(
                 [m.id for m in link_wp_meshes], dtype=wp.uint64
             )
+            self._world_link_body_ids_wp = wp.array(world_link_ids_np, dtype=wp.int32)
+            self._link_centers_wp = wp.array(centers_np, dtype=wp.vec3)
             self._link_radii_wp = wp.array(link_radii, dtype=wp.float32)
 
+            # Preallocated Warp scratch buffers populated by prepare_and_cull_depth_links_kernel
+            self._cam_pos_wp = wp.empty(n, dtype=wp.vec3)
+            self._cam_quat_wp = wp.empty(n, dtype=wp.quat)
+            self._link_pos_wp = wp.empty((n, n_links), dtype=wp.vec3)
+            self._link_quat_wp = wp.empty((n, n_links), dtype=wp.quat)
+            self._sphere_pos_wp = wp.empty((n, n_links), dtype=wp.vec3)
+            self._active_links_wp = wp.empty((n, n_links), dtype=wp.int32)
+            self._active_counts_wp = wp.empty(n, dtype=wp.int32)
+
         # Preallocate GPU I/O tensors (shared zero-copy with Warp)
-        n = self.num_envs
         h, w = self.cfg.height, self.cfg.width
         self._cfg_pos_t = torch.tensor(
             self.cfg.pos, dtype=torch.float32, device=self.device
@@ -179,30 +201,53 @@ class SsrDepthCamera:
         self, *, add_self_occlusion_noise: bool | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Execute Algorithm 1 on GPU and return (norm_depth [N,1,H,W], occ_mask [N,1,H,W])."""
-        body_pos = self.robot.data.body_link_pos_w  # [N, B, 3]
-        body_quat_wxyz = self.robot.data.body_link_quat_w  # [N, B, 4]
-
-        mount_pos = body_pos[:, self._mount_body_id, :]
-        mount_quat = body_quat_wxyz[:, self._mount_body_id, :]
-        cam_pos = mount_pos + quat_apply(mount_quat, self._local_pos)
-        cam_quat_xyzw = _wxyz_to_xyzw(quat_mul(mount_quat, self._local_quat_wxyz))
-
-        link_pos = body_pos[:, self._link_body_ids, :].contiguous()
-        link_quat_xyzw = _wxyz_to_xyzw(body_quat_wxyz[:, self._link_body_ids, :])
-
         with wp.ScopedDevice(self.wp_device):
-            stream = wp.stream_from_torch(torch.cuda.current_stream(self.device)) if self.device.type == "cuda" else None
+            stream = (
+                wp.stream_from_torch(torch.cuda.current_stream(self.device))
+                if self.device.type == "cuda"
+                else None
+            )
+            wp.launch(
+                prepare_and_cull_depth_links_kernel,
+                dim=self.num_envs,
+                inputs=[
+                    wp.from_torch(self.sim.data.xpos, dtype=wp.vec3),
+                    wp.from_torch(self.sim.data.xquat, dtype=wp.vec4),
+                    self._world_mount_body_id,
+                    self._world_link_body_ids_wp,
+                    self._link_centers_wp,
+                    self._link_radii_wp,
+                    wp.from_torch(self._local_pos, dtype=wp.vec3),
+                    wp.from_torch(self._local_quat_wxyz, dtype=wp.vec4),
+                    wp.from_torch(self._tan_x, dtype=wp.float32),
+                    wp.from_torch(self._tan_y, dtype=wp.float32),
+                ],
+                outputs=[
+                    self._cam_pos_wp,
+                    self._cam_quat_wp,
+                    self._link_pos_wp,
+                    self._link_quat_wp,
+                    self._sphere_pos_wp,
+                    self._active_links_wp,
+                    self._active_counts_wp,
+                ],
+                device=self.wp_device,
+                stream=stream,
+            )
             wp.launch(
                 ssr_depth_self_occlusion_kernel,
                 dim=(self.num_envs, self.cfg.height, self.cfg.width),
                 inputs=[
                     self._terrain_wp.id,
                     self._link_mesh_ids_wp,
-                    wp.from_torch(link_pos, dtype=wp.vec3),
-                    wp.from_torch(link_quat_xyzw, dtype=wp.quat),
+                    self._link_pos_wp,
+                    self._link_quat_wp,
+                    self._sphere_pos_wp,
                     self._link_radii_wp,
-                    wp.from_torch(cam_pos.contiguous(), dtype=wp.vec3),
-                    wp.from_torch(cam_quat_xyzw, dtype=wp.quat),
+                    self._active_links_wp,
+                    self._active_counts_wp,
+                    self._cam_pos_wp,
+                    self._cam_quat_wp,
                     wp.from_torch(self._tan_x, dtype=wp.float32),
                     wp.from_torch(self._tan_y, dtype=wp.float32),
                     float(self.cfg.depth_min_m),

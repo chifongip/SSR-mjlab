@@ -1521,6 +1521,102 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         finally:
             env.close()
 
+    def test_compiled_foothold_matches_heightfield_reference(self) -> None:
+        from mjlab.utils.lab_api.math import quat_apply, yaw_quat
+        from ssr_mjlab.tasks.rewards import SIGMA_F, SUPPORT_EPS_H
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        tcfg = SsrTerrainCfg(num_levels=4, seed=19)
+        cfg = make_ssr_env_cfg(
+            num_envs=16,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=False,
+            use_amp=False,
+            spatial_broadphase=False,
+            compile_env_kernels=True,
+            seed=3,
+        )
+        env = SsrEnv(cfg, device=device)
+        try:
+            env.reset()
+            torch.manual_seed(7)
+            # Tilt roots randomly to test arbitrary 3D orientation yaw extraction parity
+            robot = env.scene["robot"]
+            rs = torch.zeros(16, 13, device=device)
+            rs[:, :3] = env.root_pos_w
+            rq = torch.randn(16, 4, device=device)
+            rq = rq / rq.norm(dim=-1, keepdim=True)
+            rs[:, 3:7] = rq
+            robot.write_root_state_to_sim(rs)
+            env.sim.forward()
+
+            # Mixed stance / swing / double-swing contacts across all 7 terrain columns
+            contacts = torch.rand(16, 2, device=device) < 0.5
+            env.foot_contacts_binary.copy_(contacts)
+            mu_b = torch.randn(16, 2, 2, device=device) * 0.25
+            sigma = torch.empty(16, 2, device=device).uniform_(0.02, 0.12)
+            ref_rp = env.root_pos_w.clone() + torch.randn(16, 3, device=device) * 0.05
+            ref_rq = torch.randn(16, 4, device=device)
+            ref_rq = ref_rq / ref_rq.norm(dim=-1, keepdim=True)
+
+            # Reference implementation using TerrainHeightField.compute_support_deficiency
+            hf = env.heightfield
+            rw = env.ssr_rewards
+            foot_pos_w = env.foot_sole_pos_w
+            foot_yaw = env.foot_sole_yaw
+            c_f = contacts.to(torch.float32)
+            is_slope = env.ssr_curriculum.is_slope.unsqueeze(-1)
+
+            ref_rho_stance = hf.compute_support_deficiency(
+                foot_pos_w[:, :, :2], foot_yaw, sole_z=foot_pos_w[:, :, 2], eps_h=SUPPORT_EPS_H
+            )
+
+            # 1. Stance-only path (foothold_active=False)
+            env.ssr_curriculum.foothold_active = False
+            got_rf_inactive = rw.compute_foothold(
+                env,
+                imagined_mu_b=mu_b,
+                imagined_sigma=sigma,
+                imagined_root_pos_w=ref_rp,
+                imagined_root_quat_w=ref_rq,
+            )
+            ref_rho_inactive = torch.where(
+                is_slope, torch.zeros_like(ref_rho_stance), c_f * ref_rho_stance
+            )
+            ref_rf_inactive = torch.exp(-(ref_rho_inactive.sum(dim=-1) ** 2) / SIGMA_F)
+            self.assertLess(float((got_rf_inactive - ref_rf_inactive).abs().max().item()), 1e-6)
+            self.assertLess(float((rw.last_rho_stance - ref_rho_stance).abs().max().item()), 1e-6)
+
+            # 2. Active 5x5 quadrature path (foothold_active=True)
+            env.ssr_curriculum.foothold_active = True
+            got_rf_active = rw.compute_foothold(
+                env,
+                imagined_mu_b=mu_b,
+                imagined_sigma=sigma,
+                imagined_root_pos_w=ref_rp,
+                imagined_root_quat_w=ref_rq,
+            )
+            mu_3d_b = torch.zeros(16, 2, 3, device=device)
+            mu_3d_b[:, :, :2] = mu_b
+            q_rep = yaw_quat(ref_rq).unsqueeze(1).expand(-1, 2, -1)
+            mu_w = ref_rp[:, :2].unsqueeze(1) + quat_apply(q_rep, mu_3d_b)[:, :, :2]
+            pts_xy = mu_w.unsqueeze(2) + sigma.unsqueeze(-1).unsqueeze(-1) * rw._quad_offsets.view(1, 1, 25, 2)
+            rho_samples = hf.compute_support_deficiency(
+                pts_xy, foot_yaw.unsqueeze(-1).expand(-1, -1, 25), sole_z=None, eps_h=SUPPORT_EPS_H
+            )
+            rho_swing = (rho_samples * rw._quad_weights.view(1, 1, 25)).sum(dim=-1)
+            ref_rho_active = torch.where(
+                is_slope,
+                torch.zeros_like(ref_rho_stance),
+                c_f * ref_rho_stance + (1.0 - c_f) * rho_swing,
+            )
+            ref_rf_active = torch.exp(-(ref_rho_active.sum(dim=-1) ** 2) / SIGMA_F)
+            self.assertLess(float((got_rf_active - ref_rf_active).abs().max().item()), 1e-6)
+            self.assertLess(float((rw.last_rho_stance - ref_rho_stance).abs().max().item()), 1e-6)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,16 @@ def _make_critic(in_dim: int) -> nn.Sequential:
     return net
 
 
+def _forward_critic_fp32_head(net: nn.Sequential, x: torch.Tensor) -> torch.Tensor:
+    """Run hidden layers under ambient autocast and keep scalar value head in FP32."""
+    for layer in net[:-1]:
+        x = layer(x)
+    if torch.is_autocast_enabled("cuda"):
+        with torch.amp.autocast("cuda", enabled=False):
+            return net[-1](x.float())
+    return net[-1](x)
+
+
 class MultiCritic(nn.Module):
     """Three separate value heads (V_l, V_f, V_s) over 375-dim privileged state s_t (Table 8)."""
 
@@ -38,10 +48,10 @@ class MultiCritic(nn.Module):
     def forward(
         self, privileged_state: torch.Tensor, *, include_style: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        v_l = self.critic_locomotion(privileged_state).squeeze(-1)
-        v_f = self.critic_foothold(privileged_state).squeeze(-1)
+        v_l = _forward_critic_fp32_head(self.critic_locomotion, privileged_state).squeeze(-1)
+        v_f = _forward_critic_fp32_head(self.critic_foothold, privileged_state).squeeze(-1)
         if include_style:
-            v_s = self.critic_style(privileged_state).squeeze(-1)
+            v_s = _forward_critic_fp32_head(self.critic_style, privileged_state).squeeze(-1)
         else:
-            v_s = privileged_state.new_zeros(privileged_state.shape[:-1])
+            v_s = v_l.new_zeros(v_l.shape)
         return v_l, v_f, v_s

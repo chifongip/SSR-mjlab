@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from ssr_mjlab.learning.config import configure_torch_precision
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
 from ssr_mjlab.tasks import (
@@ -44,6 +45,7 @@ def main() -> None:
     parser.add_argument("--depth-png", type=Path, default=None)
     parser.add_argument("--atlas-png", type=Path, default=None)
     args = parser.parse_args()
+    configure_torch_precision("fp32")
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     tcfg = SsrTerrainCfg(

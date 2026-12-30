@@ -217,6 +217,7 @@ class RolloutStorage:
         w_l: float,
         w_f: float,
         w_s: float,
+        compute_style_returns: bool = False,
     ) -> None:
         adv_l, ret_l = self._gae(
             self.rewards_l,
@@ -240,7 +241,7 @@ class RolloutStorage:
         )
         self.returns_l.copy_(ret_l)
         self.returns_f.copy_(ret_f)
-        if w_s > 0.0:
+        if w_s > 0.0 or compute_style_returns:
             adv_s, ret_s = self._gae(
                 self.rewards_s,
                 self.values_s,

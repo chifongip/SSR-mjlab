@@ -82,6 +82,8 @@ class SsrTrainer:
         if dist_ctx.is_main:
             self.logger.init_logging_writer()
 
+        # Align rollout precision identically with PPO/Encoder/Foothold updates across eager & compiled modes
+        self._use_rollout_bf16 = self.ppo._use_bf16
         if cfg.compile_models and self.device.type == "cuda":
             self._rollout_infer_fn = torch.compile(self._rollout_infer_step, dynamic=False)
         else:
@@ -94,13 +96,18 @@ class SsrTrainer:
     def _build_actor_obs(
         self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        with torch.no_grad():
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(
+                "cuda", dtype=torch.bfloat16, enabled=self._use_rollout_bf16
+            ),
+        ):
             z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
                 obs["proprio_history"], obs["depth"], gru_h, sample_vae=sample_vae
             )
-            v_hat = self.ppo.estimator(obs["proprio_history"])
+            v_hat = self.ppo.estimator(obs["proprio_history"]).float()
             actor_obs = torch.cat([obs["proprio"], v_hat, z_hat], dim=-1)
-        return actor_obs, next_h
+        return actor_obs.float(), next_h.float()
 
     def _rollout_infer_step(
         self,
@@ -122,30 +129,34 @@ class SsrTrainer:
         torch.Tensor,
         torch.Tensor,
     ]:
-        # Keep small-batch rollout inference in TF32/FP32 (measured 10 ms/iter faster than BF16 casts)
-        z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
-            proprio_history, depth, gru_h, sample_vae=False
-        )
-        v_hat = self.ppo.estimator(proprio_history)
-        actor_obs = torch.cat([proprio, v_hat, z_hat], dim=-1)
-        actions, log_probs, means = self.ppo.actor.act(actor_obs)
-        stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
-        v_l, v_f, v_s = self.ppo.critics(priv, include_style=self.cfg.use_amp)
-        mu_b, sigma = self.ppo.foothold(
-            priv, actions.clamp(-ACTION_CLIP, ACTION_CLIP)
-        )
+        # Use BF16 autocast when compiled (matches PPO/Encoder training precision) while keeping
+        # Normal sampling, VAE outputs, GRU hidden state, and returned rollout tensors in FP32.
+        with torch.amp.autocast(
+            "cuda", dtype=torch.bfloat16, enabled=self._use_rollout_bf16
+        ):
+            z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
+                proprio_history, depth, gru_h, sample_vae=False
+            )
+            v_hat = self.ppo.estimator(proprio_history).float()
+            actor_obs = torch.cat([proprio, v_hat, z_hat], dim=-1)
+            actions, log_probs, means = self.ppo.actor.act(actor_obs)
+            stds = self.ppo.actor.get_std().float().unsqueeze(0).expand_as(means)
+            v_l, v_f, v_s = self.ppo.critics(priv, include_style=self.cfg.use_amp)
+            mu_b, sigma = self.ppo.foothold(
+                priv, actions.clamp(-ACTION_CLIP, ACTION_CLIP)
+            )
         return (
-            actor_obs,
-            next_h,
-            actions,
-            log_probs,
-            means,
+            actor_obs.float(),
+            next_h.float(),
+            actions.float(),
+            log_probs.float(),
+            means.float(),
             stds,
-            v_l,
-            v_f,
-            v_s,
-            mu_b,
-            sigma,
+            v_l.float(),
+            v_f.float(),
+            v_s.float(),
+            mu_b.float(),
+            sigma.float(),
         )
 
     def train(self, max_iterations: int | None = None) -> list[dict[str, float]]:
@@ -209,14 +220,21 @@ class SsrTrainer:
                     bv_f = v_f.clone()
                     bv_s = v_s.clone()
                     if boot_mask.any():
-                        with torch.no_grad():
+                        with (
+                            torch.no_grad(),
+                            torch.amp.autocast(
+                                "cuda",
+                                dtype=torch.bfloat16,
+                                enabled=self._use_rollout_bf16,
+                            ),
+                        ):
                             tb_l, tb_f, tb_s = self.ppo.critics(
                                 extras["final_obs"]["privileged"][boot_mask],
                                 include_style=self.cfg.use_amp,
                             )
-                        bv_l[boot_mask] = tb_l
-                        bv_f[boot_mask] = tb_f
-                        bv_s[boot_mask] = tb_s
+                        bv_l[boot_mask] = tb_l.float()
+                        bv_f[boot_mask] = tb_f.float()
+                        bv_s[boot_mask] = tb_s.float()
 
                     self.storage.add(
                         proprio=obs["proprio"],
@@ -251,10 +269,20 @@ class SsrTrainer:
                     gru_h = torch.where(dones.unsqueeze(-1), torch.zeros_like(next_h), next_h)
                     obs = next_obs
 
-                with torch.no_grad():
+                with (
+                    torch.no_grad(),
+                    torch.amp.autocast(
+                        "cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self._use_rollout_bf16,
+                    ),
+                ):
                     last_v_l, last_v_f, last_v_s = self.ppo.critics(
                         obs["privileged"], include_style=self.cfg.use_amp
                     )
+                last_v_l = last_v_l.float()
+                last_v_f = last_v_f.float()
+                last_v_s = last_v_s.float()
 
                 # Cross-rank Foothold activation check: permanently enabled once global mean level > 2
                 global_mean_level = all_reduce_mean(
@@ -276,6 +304,7 @@ class SsrTrainer:
                     w_l=self.cfg.w_locomotion,
                     w_f=w_f,
                     w_s=w_s,
+                    compute_style_returns=self.cfg.use_amp,
                 )
                 t_learn_start = time.perf_counter()
                 collect_time = t_learn_start - t_collect_start

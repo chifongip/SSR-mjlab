@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from ssr_mjlab.learning.config import configure_torch_precision
 from ssr_mjlab.learning.metrics import EvalMetricsAccumulator
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
@@ -25,6 +26,7 @@ def evaluate_policy(
     enable_depth: bool = True,
     device: str = "cuda:0" if torch.cuda.is_available() else "cpu",
 ) -> dict[str, object]:
+    configure_torch_precision("fp32")
     tcfg = SsrTerrainCfg(
         num_levels=num_levels,
         border_width=15.0,

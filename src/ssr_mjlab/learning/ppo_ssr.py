@@ -568,6 +568,16 @@ class SsrPPO:
                 self.opt_amp.zero_grad(set_to_none=True)
                 loss_amp.backward()
                 self._amp_reducer.reduce()
+                # Skip weight_decay on discriminators with zero samples globally across all ranks (Sec. 3.4, Table 9)
+                global_t_counts = torch.bincount(
+                    t_ids, minlength=self.amp.num_terrains
+                ).to(torch.float32)
+                all_reduce_tensor_mean(global_t_counts, self.dist_ctx)
+                if not bool((global_t_counts > 0.0).all().item()):
+                    for tid, cnt in enumerate(global_t_counts.tolist()):
+                        if cnt <= 0.0:
+                            for p in self.amp.discriminators[tid].parameters():
+                                p.grad = None
                 torch.nn.utils.clip_grad_norm_(self.amp.parameters(), cfg.max_grad_norm)
                 self.opt_amp.step()
                 amp_loss_acc += loss_amp.detach()

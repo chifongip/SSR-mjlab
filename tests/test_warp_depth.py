@@ -189,6 +189,94 @@ class TestWarpDepthCamera(unittest.TestCase):
         finally:
             env.close()
 
+    def test_frustum_culling_exact_parity_against_all_links(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for Warp depth tests")
+        import numpy as np
+        import warp as wp
+        from ssr_mjlab.sensors.warp_kernels import ssr_depth_self_occlusion_kernel
+
+        env, gen = self._make_env(num_envs=4, with_ssr_terrain=True)
+        try:
+            env.reset()
+            cam = SsrDepthCamera(
+                env, SsrDepthCameraCfg(enable_randomization=False, self_occluded_noise_std_m=0.0)
+            )
+            robot = env.scene["robot"]
+            sx, sy, sz = gen.tile_origins[0, 0]  # type: ignore[union-attr]
+            torch.manual_seed(42)
+            root_state = torch.zeros(4, 13, device=env.device)
+            root_state[:, 0] = float(sx)
+            root_state[:, 1] = float(sy)
+            root_state[:, 2] = float(sz) + 0.68
+            root_state[:, 3] = 1.0
+            # Env 3 gets an arbitrary tilted 3D root orientation
+            q3 = torch.randn(4, device=env.device)
+            root_state[3, 3:7] = q3 / q3.norm()
+            robot.write_root_state_to_sim(root_state)
+
+            ids, _ = robot.find_joints(CANONICAL_JOINT_NAMES, preserve_order=True)
+            jpos = torch.tensor(DEFAULT_JOINT_POS, device=env.device).unsqueeze(0).repeat(4, 1)
+            # Env 0: standing; Env 1: raised right leg; Env 2: raised left leg + arms forward; Env 3: random
+            jpos[1, 0] = -1.3
+            jpos[1, 3] = 1.3
+            jpos[2, 6] = -1.3
+            jpos[2, 9] = 1.3
+            jpos[2, 13] = -1.2
+            jpos[2, 17] = -1.2
+            jpos[3] = torch.empty(21, device=env.device).uniform_(-1.4, 1.4)
+            robot.write_joint_state_to_sim(
+                jpos, torch.zeros_like(jpos), joint_ids=torch.tensor(ids, device=env.device)
+            )
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+
+            n_links = len(cam._link_wp_meshes)
+            all_links_np = np.tile(np.arange(n_links, dtype=np.int32), (4, 1))
+            all_counts_np = np.full(4, n_links, dtype=np.int32)
+            ref_d = torch.empty_like(cam._depth_m)
+            ref_o = torch.empty_like(cam._occ_mask)
+
+            for d_max in (cam.cfg.depth_max_m, 0.3):
+                cam.cfg.depth_max_m = d_max
+                cam.render(add_self_occlusion_noise=False)
+                culled_d = cam.last_depth_m.clone()
+                culled_o = cam.last_occlusion_mask.clone()
+                self.assertGreater(int((culled_o > 0).sum().item()), 40)
+
+                # Brute-force all 23 links using the exact same prepared camera/link poses
+                with wp.ScopedDevice(cam.wp_device):
+                    stream = wp.stream_from_torch(torch.cuda.current_stream(cam.device))
+                    wp.launch(
+                        ssr_depth_self_occlusion_kernel,
+                        dim=(4, cam.cfg.height, cam.cfg.width),
+                        inputs=[
+                            cam._terrain_wp.id,
+                            cam._link_mesh_ids_wp,
+                            cam._link_pos_wp,
+                            cam._link_quat_wp,
+                            cam._sphere_pos_wp,
+                            cam._link_radii_wp,
+                            wp.array(all_links_np, dtype=wp.int32),
+                            wp.array(all_counts_np, dtype=wp.int32),
+                            cam._cam_pos_wp,
+                            cam._cam_quat_wp,
+                            wp.from_torch(cam._tan_x, dtype=wp.float32),
+                            wp.from_torch(cam._tan_y, dtype=wp.float32),
+                            float(cam.cfg.depth_min_m),
+                            float(d_max),
+                        ],
+                        outputs=[wp.from_torch(ref_d), wp.from_torch(ref_o)],
+                        device=cam.wp_device,
+                        stream=stream,
+                    )
+                torch.cuda.synchronize()
+                self.assertEqual(float((culled_d - ref_d).abs().max().item()), 0.0)
+                self.assertEqual(int((culled_o != ref_o).sum().item()), 0)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

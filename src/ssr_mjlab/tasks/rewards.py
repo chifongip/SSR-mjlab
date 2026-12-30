@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 
 import torch
-from mjlab.utils.lab_api.math import quat_apply, yaw_quat
 
 from ssr_mjlab.robots.x2_ultra.config import (
     JOINT_POS_LOWER,
@@ -376,6 +375,94 @@ def _locomotion_core_no_amp(*args):
     return _locomotion_core_impl(use_amp=False, **dict(zip(_LOC_ARG_NAMES, args, strict=True)))
 
 
+def _foothold_core_stance(
+    hf_grid: torch.Tensor,
+    origin_x: float,
+    origin_y: float,
+    resolution: float,
+    foot_patch_offsets: torch.Tensor,
+    foot_pos_w: torch.Tensor,
+    foot_yaw: torch.Tensor,
+    contacts_f: torch.Tensor,
+    is_slope: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cy = torch.cos(foot_yaw).unsqueeze(-1)
+    sy = torch.sin(foot_yaw).unsqueeze(-1)
+    dx = foot_patch_offsets[:, 0].view(1, 1, -1)
+    dy = foot_patch_offsets[:, 1].view(1, 1, -1)
+    rx = cy * dx - sy * dy
+    ry = sy * dx + cy * dy
+
+    wx_s = foot_pos_w[:, :, 0:1] + rx
+    wy_s = foot_pos_w[:, :, 1:2] + ry
+    h_s = _sample_grid_xy(hf_grid, origin_x, origin_y, resolution, wx_s, wy_s)
+    rho_stance = 1.0 - (
+        (foot_pos_w[:, :, 2:3] - h_s) < SUPPORT_EPS_H
+    ).to(torch.float32).mean(dim=-1)
+
+    rho_tilde = torch.where(
+        is_slope.unsqueeze(-1), torch.zeros_like(rho_stance), contacts_f * rho_stance
+    )
+    r_f = torch.exp(-(rho_tilde.sum(dim=-1) ** 2) / SIGMA_F)
+    return r_f, rho_stance
+
+
+def _foothold_core_active(
+    hf_grid: torch.Tensor,
+    origin_x: float,
+    origin_y: float,
+    resolution: float,
+    foot_patch_offsets: torch.Tensor,
+    quad_offsets: torch.Tensor,
+    quad_weights: torch.Tensor,
+    foot_pos_w: torch.Tensor,
+    foot_yaw: torch.Tensor,
+    contacts_f: torch.Tensor,
+    is_slope: torch.Tensor,
+    ref_root_pos: torch.Tensor,
+    ref_root_quat: torch.Tensor,
+    imagined_mu_b: torch.Tensor,
+    imagined_sigma: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cy = torch.cos(foot_yaw).unsqueeze(-1)
+    sy = torch.sin(foot_yaw).unsqueeze(-1)
+    dx = foot_patch_offsets[:, 0].view(1, 1, -1)
+    dy = foot_patch_offsets[:, 1].view(1, 1, -1)
+    rx = cy * dx - sy * dy
+    ry = sy * dx + cy * dy
+
+    # Stance deficiency rho(p_{i,t})
+    wx_s = foot_pos_w[:, :, 0:1] + rx
+    wy_s = foot_pos_w[:, :, 1:2] + ry
+    h_s = _sample_grid_xy(hf_grid, origin_x, origin_y, resolution, wx_s, wy_s)
+    rho_stance = 1.0 - (
+        (foot_pos_w[:, :, 2:3] - h_s) < SUPPORT_EPS_H
+    ).to(torch.float32).mean(dim=-1)
+
+    # Rotate imagined foothold centers from step-t yaw-aligned base frame to world XY (exact yaw_quat match)
+    w, x, y, z = ref_root_quat.unbind(dim=-1)
+    ryaw = torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+    cr = torch.cos(ryaw).unsqueeze(-1)
+    sr = torch.sin(ryaw).unsqueeze(-1)
+    mu_wx = ref_root_pos[:, 0:1] + cr * imagined_mu_b[:, :, 0] - sr * imagined_mu_b[:, :, 1]
+    mu_wy = ref_root_pos[:, 1:2] + sr * imagined_mu_b[:, :, 0] + cr * imagined_mu_b[:, :, 1]
+
+    # 5x5 deterministic Gaussian quadrature over q_{i,t} = N(mu, sigma^2 I)
+    qx = mu_wx.unsqueeze(-1) + imagined_sigma.unsqueeze(-1) * quad_offsets[:, 0].view(1, 1, -1)
+    qy = mu_wy.unsqueeze(-1) + imagined_sigma.unsqueeze(-1) * quad_offsets[:, 1].view(1, 1, -1)
+    wx = qx.unsqueeze(-1) + rx.unsqueeze(2)
+    wy = qy.unsqueeze(-1) + ry.unsqueeze(2)
+    h_k = _sample_grid_xy(hf_grid, origin_x, origin_y, resolution, wx, wy)
+    h_f = h_k.max(dim=-1, keepdim=True).values
+    rho_samples = 1.0 - ((h_f - h_k) < SUPPORT_EPS_H).to(torch.float32).mean(dim=-1)
+    rho_swing = (rho_samples * quad_weights.view(1, 1, -1)).sum(dim=-1)
+
+    rho_tilde = contacts_f * rho_stance + (1.0 - contacts_f) * rho_swing
+    rho_tilde = torch.where(is_slope.unsqueeze(-1), torch.zeros_like(rho_tilde), rho_tilde)
+    r_f = torch.exp(-(rho_tilde.sum(dim=-1) ** 2) / SIGMA_F)
+    return r_f, rho_stance
+
+
 _LOC_ARG_NAMES: tuple[str, ...] = (
     "step_dt", "q", "dq", "root_pos_w", "root_quat_w", "root_subtree_com_w", "root_cvel_w",
     "cmd", "foot_pos_w", "foot_xmat_w", "foot_cvel_w", "terrain_types", "gap_ref_z",
@@ -443,9 +530,13 @@ class SsrRewardComputer:
         if compile_kernels and self.device.type == "cuda":
             self._loc_amp_fn = torch.compile(_locomotion_core_amp, dynamic=False)
             self._loc_no_amp_fn = torch.compile(_locomotion_core_no_amp, dynamic=False)
+            self._fh_stance_fn = torch.compile(_foothold_core_stance, dynamic=False)
+            self._fh_active_fn = torch.compile(_foothold_core_active, dynamic=False)
         else:
             self._loc_amp_fn = _locomotion_core_amp
             self._loc_no_amp_fn = _locomotion_core_no_amp
+            self._fh_stance_fn = _foothold_core_stance
+            self._fh_active_fn = _foothold_core_active
 
     def reset(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
@@ -545,47 +636,85 @@ class SsrRewardComputer:
         foot_pos_w = env.foot_sole_pos_w  # [N, 2, 3]
         foot_yaw = env.foot_sole_yaw  # [N, 2] direct from site_xmat (zero quat_from_matrix)
         contacts = env.foot_contacts_binary.to(torch.float32)  # [N, 2]
-
-        # Stance deficiency rho(p_{i,t})
-        rho_stance = env.heightfield.compute_support_deficiency(
-            foot_pos_w[:, :, :2], foot_yaw, sole_z=foot_pos_w[:, :, 2], eps_h=SUPPORT_EPS_H
-        )  # [N, 2]
-        self.last_rho_stance.copy_(rho_stance)
-
-        if (
+        is_slope = env.ssr_curriculum.is_slope
+        hf = env.heightfield
+        use_imagined = bool(
             env.ssr_curriculum.foothold_active
             and imagined_mu_b is not None
             and imagined_sigma is not None
-        ):
-            # Convert imagined foothold centers from step-t yaw-aligned horizontal base frame to world XY
+        )
+
+        if hasattr(hf, "grid") and hasattr(hf, "foot_patch_offsets"):
+            if use_imagined:
+                assert imagined_mu_b is not None and imagined_sigma is not None
+                ref_root_pos = root_pos_w if imagined_root_pos_w is None else imagined_root_pos_w
+                ref_root_quat = root_quat_w if imagined_root_quat_w is None else imagined_root_quat_w
+                r_f, rho_stance = self._fh_active_fn(
+                    hf.grid,
+                    hf.origin_x,
+                    hf.origin_y,
+                    hf.resolution,
+                    hf.foot_patch_offsets,
+                    self._quad_offsets,
+                    self._quad_weights,
+                    foot_pos_w,
+                    foot_yaw,
+                    contacts,
+                    is_slope,
+                    ref_root_pos,
+                    ref_root_quat,
+                    imagined_mu_b,
+                    imagined_sigma,
+                )
+            else:
+                r_f, rho_stance = self._fh_stance_fn(
+                    hf.grid,
+                    hf.origin_x,
+                    hf.origin_y,
+                    hf.resolution,
+                    hf.foot_patch_offsets,
+                    foot_pos_w,
+                    foot_yaw,
+                    contacts,
+                    is_slope,
+                )
+            self.last_rho_stance.copy_(rho_stance)
+            return r_f
+
+        # Fallback for mock heightfield stubs lacking raw grid tensors
+        rho_stance = hf.compute_support_deficiency(
+            foot_pos_w[:, :, :2], foot_yaw, sole_z=foot_pos_w[:, :, 2], eps_h=SUPPORT_EPS_H
+        )
+        self.last_rho_stance.copy_(rho_stance)
+
+        if use_imagined:
+            assert imagined_mu_b is not None and imagined_sigma is not None
             ref_root_pos = root_pos_w if imagined_root_pos_w is None else imagined_root_pos_w
             ref_root_quat = root_quat_w if imagined_root_quat_w is None else imagined_root_quat_w
-            mu_3d_b = torch.zeros(
-                env.num_envs, 2, 3, device=self.device, dtype=torch.float32
+            w, x, y, z = ref_root_quat.unbind(dim=-1)
+            ryaw = torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+            cr = torch.cos(ryaw).unsqueeze(-1)
+            sr = torch.sin(ryaw).unsqueeze(-1)
+            mu_w = torch.stack(
+                [
+                    ref_root_pos[:, 0:1] + cr * imagined_mu_b[:, :, 0] - sr * imagined_mu_b[:, :, 1],
+                    ref_root_pos[:, 1:2] + sr * imagined_mu_b[:, :, 0] + cr * imagined_mu_b[:, :, 1],
+                ],
+                dim=-1,
             )
-            mu_3d_b[:, :, :2] = imagined_mu_b
-            q_rep = yaw_quat(ref_root_quat).unsqueeze(1).expand(-1, 2, -1)
-            mu_w = ref_root_pos[:, :2].unsqueeze(1) + quat_apply(q_rep, mu_3d_b)[:, :, :2]
-
-            # 5x5 deterministic Gaussian quadrature over q_{i,t} = N(mu, sigma^2 I)
-            # offsets: [25, 2], weights: [25]
             pts_xy = (
                 mu_w.unsqueeze(2)
                 + imagined_sigma.unsqueeze(-1).unsqueeze(-1)
-                * self._quad_offsets.view(1, 1, 25, 2)
-            )  # [N, 2, 25, 2]
-            yaw_25 = foot_yaw.unsqueeze(-1).expand(-1, -1, 25)
-            rho_samples = env.heightfield.compute_support_deficiency(
-                pts_xy, yaw_25, sole_z=None, eps_h=SUPPORT_EPS_H
-            )  # [N, 2, 25]
-            rho_swing = (rho_samples * self._quad_weights.view(1, 1, 25)).sum(dim=-1)
+                * self._quad_offsets.view(1, 1, -1, 2)
+            )
+            yaw_q = foot_yaw.unsqueeze(-1).expand(-1, -1, self._quad_offsets.shape[0])
+            rho_samples = hf.compute_support_deficiency(
+                pts_xy, yaw_q, sole_z=None, eps_h=SUPPORT_EPS_H
+            )
+            rho_swing = (rho_samples * self._quad_weights.view(1, 1, -1)).sum(dim=-1)
             rho_tilde = contacts * rho_stance + (1.0 - contacts) * rho_swing
         else:
-            # Before global_mean_level > 2: evaluate actual contact support only
             rho_tilde = contacts * rho_stance
 
-        # Footnote 1 in Table 6: on continuous slopes set rho_tilde = 0 (r^f = 1)
-        is_slope = env.ssr_curriculum.is_slope.unsqueeze(-1)
-        rho_tilde = torch.where(is_slope, torch.zeros_like(rho_tilde), rho_tilde)
-
+        rho_tilde = torch.where(is_slope.unsqueeze(-1), torch.zeros_like(rho_tilde), rho_tilde)
         return torch.exp(-(rho_tilde.sum(dim=-1) ** 2) / SIGMA_F)

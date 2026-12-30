@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 from xml.etree import ElementTree as ET
@@ -22,6 +23,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     JOINT_ARMATURE,
     JOINT_FRICTIONLOSS,
     JOINT_SOFT_LIMIT_FACTOR,
+    TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
 )
 
@@ -403,6 +405,20 @@ def build_x2_ultra_spec(
             jnt.armature = JOINT_ARMATURE
             jnt.frictionloss = JOINT_FRICTIONLOSS
     return spec
+
+
+@lru_cache(maxsize=1)
+def get_termination_contact_bodies() -> tuple[str, ...]:
+    """Return non-excluded robot bodies that carry at least one active collision geom."""
+    spec = build_x2_ultra_spec(contact_priority=1)
+    excluded = set(TERMINATION_EXCLUDED_BODIES)
+    bodies: list[str] = []
+    for body in spec.bodies:
+        if body.name == "world" or body.name in excluded:
+            continue
+        if any(g.contype != 0 or g.conaffinity != 0 for g in body.geoms):
+            bodies.append(body.name)
+    return tuple(bodies)
 
 
 def make_x2_ultra_cfg(*, contact_priority: int = 1) -> EntityCfg:

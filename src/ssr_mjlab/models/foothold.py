@@ -36,7 +36,18 @@ class FootholdImaginationModel(nn.Module):
     def forward(
         self, privileged_state: torch.Tensor, action: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        out = self.net(torch.cat([privileged_state, action], dim=-1))
+        h = torch.cat([privileged_state, action], dim=-1)
+        for layer in self.net[:-1]:
+            h = layer(h)
+        if torch.is_autocast_enabled("cuda"):
+            with torch.amp.autocast("cuda", enabled=False):
+                out = self.net[-1](h.float())
+                mu = out[..., 0:4].reshape(*out.shape[:-1], 2, 2)  # [..., 2, 2]
+                sigma = self.sigma_min + (self.sigma_max - self.sigma_min) * torch.sigmoid(
+                    out[..., 4:6]
+                )
+                return mu, sigma
+        out = self.net[-1](h)
         mu = out[..., 0:4].reshape(*out.shape[:-1], 2, 2)  # [..., 2, 2]
         raw_sigma = out[..., 4:6]
         sigma = self.sigma_min + (self.sigma_max - self.sigma_min) * torch.sigmoid(
