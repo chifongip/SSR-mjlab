@@ -38,6 +38,8 @@ _LOSS_KEY_MAP: dict[str, str] = {
     "loss_entropy": "entropy",
     "loss_symmetry": "symmetry",
     "kl_mean": "kl_mean",
+    "kl_early_stop": "kl_early_stop",
+    "dual_clip_frac": "dual_clip_frac",
     "loss_encoder": "encoder",
     "loss_enc_hb": "enc_hb",
     "loss_enc_hf": "enc_hf",

@@ -310,6 +310,104 @@ def _ddp_foothold_asymmetric_valid_worker(rank: int, world_size: int, port: int,
         cleanup_distributed(ctx)
 
 
+def _ddp_kl_early_stop_worker(rank: int, world_size: int, port: int, out_queue) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_RANK"] = "0"
+
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    ctx = DistContext(
+        rank=rank, local_rank=0, world_size=world_size, is_distributed=True, device="cpu"
+    )
+    try:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        torch.manual_seed(91 + rank)
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=3,
+            num_encoder_epochs=1,
+            num_mini_batches=2,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            kl_early_stop_factor=10.0,
+            use_amp=False,
+        )
+        ppo = SsrPPO(cfg, ctx)
+        for mod in (ppo.encoder, ppo.estimator, ppo.actor, ppo.critics, ppo.foothold):
+            broadcast_module(mod, ctx)
+
+        ppo_steps = 0
+        orig_step = ppo.opt_ppo.step
+
+        def _counting_step(*args, **kwargs):
+            nonlocal ppo_steps
+            ppo_steps += 1
+            return orig_step(*args, **kwargs)
+
+        ppo.opt_ppo.step = _counting_step  # type: ignore[method-assign]
+
+        storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+        storage.clear(torch.zeros(8, 256))
+        for step in range(4):
+            obs_a = torch.randn(8, 123)
+            priv = torch.randn(8, 375)
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(priv)
+            # Rank 0 has zero KL; Rank 1 has large mean shift so global kl_mean > 0.10.
+            shifted_mean = mean + 1.5 if rank == 1 else mean
+            storage.add(
+                proprio=torch.randn(8, 72),
+                next_proprio=torch.randn(8, 72),
+                proprio_history=torch.randn(8, 5, 72),
+                depth=torch.rand(8, 1, 36, 36),
+                privileged=priv,
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=shifted_mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.randn(8),
+                rewards_f=torch.zeros(8),
+                rewards_s=torch.zeros(8),
+                dones=torch.zeros(8, dtype=torch.bool),
+                time_outs=torch.zeros(8, dtype=torch.bool),
+                root_pos_w=torch.zeros(8, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                foot_sole_pos_w=torch.full((8, 2, 3), 0.15),
+                foot_contacts=torch.full((8, 2), step == 3, dtype=torch.bool),
+                amp_obs=torch.zeros(8, 315),
+                terrain_types=torch.zeros(8, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        storage.compute_returns_and_advantages(
+            torch.zeros(8), torch.zeros(8), torch.zeros(8),
+            gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+        )
+        metrics = ppo.update(storage)
+        out_queue.put(
+            (
+                rank,
+                metrics["kl_early_stop"],
+                metrics["kl_mean"],
+                ppo.ppo_lr,
+                ppo_steps,
+                ppo.actor.experts[0][0].weight.detach().clone(),
+                ppo.encoder.head_b.weight_a.detach().clone(),
+            )
+        )
+    finally:
+        cleanup_distributed(ctx)
+
+
 class TestEnvAndTrainerSmoke(unittest.TestCase):
     def test_backward_future_foothold_labeling_respects_episode_boundaries(self) -> None:
         storage = RolloutStorage(num_steps=6, num_envs=1, device="cpu")
@@ -743,6 +841,15 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 exp[-1].weight.normal_(0.0, 0.25)
                 exp[-1].bias.normal_(0.0, 0.25)
             test_obs = storage.actor_obs.reshape(-1, 123)
+            # Refresh on-policy rollout stats for the perturbed actor so KL starts at 0.0
+            cur_mean, _ = ppo.actor.forward_mean(test_obs)
+            cur_std = ppo.actor.get_std().unsqueeze(0).expand_as(cur_mean)
+            cur_logp = torch.distributions.Normal(cur_mean, cur_std).log_prob(
+                storage.actions.reshape(-1, 21)
+            ).sum(dim=-1)
+            storage.old_means.copy_(cur_mean.view_as(storage.old_means))
+            storage.old_stds.copy_(cur_std.view_as(storage.old_stds))
+            storage.old_log_probs.copy_(cur_logp.view_as(storage.old_log_probs))
             err_before = float(
                 (
                     ppo.actor.act_inference(mirror_actor_obs(test_obs))
@@ -1151,6 +1258,269 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         w4_diff = float((ppo.amp.discriminators[4][0].weight - w4_before).abs().max().item())
         self.assertGreater(w0_diff, 0.0)
         self.assertEqual(w4_diff, 0.0)
+
+    def test_dual_clip_ppo_exact_parity_and_outlier_gradient_bound(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+
+        def _make_storage(
+            ppo: SsrPPO, *, seed: int, outlier_delta_logp: float | None = None, all_neg_adv: bool = False
+        ) -> RolloutStorage:
+            torch.manual_seed(seed)
+            storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+            storage.clear(torch.zeros(8, 256))
+            for step in range(4):
+                obs_a = torch.randn(8, 123)
+                priv = torch.randn(8, 375)
+                with torch.no_grad():
+                    act, logp, mean = ppo.actor.act(obs_a)
+                    std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                    v_l, v_f, v_s = ppo.critics(priv)
+                storage.add(
+                    proprio=torch.randn(8, 72),
+                    next_proprio=torch.randn(8, 72),
+                    proprio_history=torch.randn(8, 5, 72),
+                    depth=torch.rand(8, 1, 36, 36),
+                    privileged=priv,
+                    actor_obs=obs_a,
+                    actions=act,
+                    old_log_probs=logp,
+                    old_means=mean,
+                    old_stds=std,
+                    values_l=v_l,
+                    values_f=v_f,
+                    values_s=v_s,
+                    rewards_l=torch.randn(8),
+                    rewards_f=torch.zeros(8),
+                    rewards_s=torch.zeros(8),
+                    dones=torch.zeros(8, dtype=torch.bool),
+                    time_outs=torch.zeros(8, dtype=torch.bool),
+                    root_pos_w=torch.zeros(8, 3),
+                    root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                    foot_sole_pos_w=torch.zeros(8, 2, 3),
+                    foot_contacts=torch.ones(8, 2, dtype=torch.bool),
+                    amp_obs=torch.zeros(8, 315),
+                    terrain_types=torch.zeros(8, dtype=torch.long),
+                )
+            storage.compute_future_foothold_targets()
+            storage.compute_returns_and_advantages(
+                torch.zeros(8), torch.zeros(8), torch.zeros(8),
+                gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+            )
+            if all_neg_adv:
+                storage.advantages.fill_(-1.0)
+            if outlier_delta_logp is not None:
+                # Reproduces negative-advantage extreme positive log-ratio (r = exp(+delta) >> 3.0)
+                storage.old_log_probs -= outlier_delta_logp
+            return storage
+
+        # 1. Exact parity with standard PPO inside normal trust region (ratio in [0.8, 1.2])
+        cfg_plain = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=2,
+            num_encoder_epochs=0,
+            num_mini_batches=2,
+            learning_rate=1e-4,
+            dual_clip_param=0.0,
+            kl_early_stop_factor=0.0,
+            symmetry_loss_coef=0.0,
+            use_amp=False,
+        )
+        cfg_dual = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=2,
+            num_encoder_epochs=0,
+            num_mini_batches=2,
+            learning_rate=1e-4,
+            dual_clip_param=3.0,
+            kl_early_stop_factor=0.0,
+            symmetry_loss_coef=0.0,
+            use_amp=False,
+        )
+        torch.manual_seed(17)
+        ppo_plain = SsrPPO(cfg_plain, ctx)
+        torch.manual_seed(17)
+        ppo_dual = SsrPPO(cfg_dual, ctx)
+        st_plain = _make_storage(ppo_plain, seed=31)
+        st_dual = _make_storage(ppo_dual, seed=31)
+
+        torch.manual_seed(123)
+        m_plain = ppo_plain.update(st_plain)
+        torch.manual_seed(123)
+        m_dual = ppo_dual.update(st_dual)
+
+        self.assertEqual(m_dual["dual_clip_frac"], 0.0)
+        self.assertAlmostEqual(m_dual["loss_surrogate"], m_plain["loss_surrogate"], places=6)
+        self.assertAlmostEqual(m_dual["grad_norm_actor"], m_plain["grad_norm_actor"], places=5)
+        for p0, p1 in zip(ppo_plain.actor.parameters(), ppo_dual.actor.parameters(), strict=True):
+            self.assertTrue(torch.allclose(p0, p1, atol=1e-6))
+
+        # 2. Adversarial crash trigger: adv < 0, min_std (~0.20), extreme positive log-ratio
+        cfg_adv_plain = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=1,
+            num_encoder_epochs=0,
+            num_mini_batches=1,
+            learning_rate=5e-4,
+            entropy_coef=0.0,
+            dual_clip_param=0.0,
+            kl_early_stop_factor=0.0,
+            symmetry_loss_coef=0.0,
+            use_amp=False,
+        )
+        cfg_adv_dual = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=1,
+            num_encoder_epochs=0,
+            num_mini_batches=1,
+            learning_rate=5e-4,
+            entropy_coef=0.0,
+            dual_clip_param=3.0,
+            kl_early_stop_factor=0.0,
+            symmetry_loss_coef=0.0,
+            use_amp=False,
+        )
+        torch.manual_seed(29)
+        ppo_exploding = SsrPPO(cfg_adv_plain, ctx)
+        torch.manual_seed(29)
+        ppo_guarded = SsrPPO(cfg_adv_dual, ctx)
+        with torch.no_grad():
+            # Push std down to min_std (~0.20) matching late-stage waist/hip joints
+            ppo_exploding.actor.raw_std.fill_(-10.0)
+            ppo_guarded.actor.raw_std.fill_(-10.0)
+        # Use delta_logp = +8.0 (strictly inside [-10, 10] clamp, r = exp(8) ~= 2,981) to
+        # isolate Dual-Clip PPO (c = 3.0) from the numerical log_ratio safety clamp.
+        st_exp = _make_storage(ppo_exploding, seed=41, outlier_delta_logp=8.0, all_neg_adv=True)
+        st_grd = _make_storage(ppo_guarded, seed=41, outlier_delta_logp=8.0, all_neg_adv=True)
+
+        torch.manual_seed(55)
+        m_exp = ppo_exploding.update(st_exp)
+        torch.manual_seed(55)
+        m_grd = ppo_guarded.update(st_grd)
+
+        # Without Dual-Clip: r = exp(8) ~= 2,981 -> unclipped negative-advantage gradient explosion
+        self.assertGreater(m_exp["loss_surrogate"], 1e3)
+        self.assertGreater(m_exp["grad_norm_actor"], 1e3)
+        # With Dual-Clip (c=3.0): surrogate capped at -3.0 * (-1.0) = 3.0 with exact zero gradient
+        self.assertAlmostEqual(m_grd["loss_surrogate"], 3.0, places=5)
+        self.assertAlmostEqual(m_grd["grad_norm_actor"], 0.0, places=6)
+        self.assertAlmostEqual(m_grd["dual_clip_frac"], 1.0, places=6)
+
+    def test_kl_early_stop_circuit_breaker_and_ddp_sync(self) -> None:
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=3,
+            num_encoder_epochs=0,
+            num_mini_batches=2,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            kl_early_stop_factor=10.0,
+            use_amp=False,
+        )
+
+        # 1. Single-rank: NaN KL reduces LR safely, healthy batch runs all steps, KL > 0.10 aborts
+        torch.manual_seed(61)
+        ppo = SsrPPO(cfg, ctx)
+        ppo._adjust_learning_rate(float("nan"))
+        self.assertAlmostEqual(ppo.ppo_lr, 5e-4 / 1.5, places=10)
+        ppo.ppo_lr = 5e-4
+        for pg in ppo.opt_ppo.param_groups:
+            pg["lr"] = 5e-4
+
+        step_count = 0
+        orig_step = ppo.opt_ppo.step
+
+        def _counting_step(*args, **kwargs):
+            nonlocal step_count
+            step_count += 1
+            return orig_step(*args, **kwargs)
+
+        ppo.opt_ppo.step = _counting_step  # type: ignore[method-assign]
+
+        def _build_rollout(mean_shift: float) -> RolloutStorage:
+            storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+            storage.clear(torch.zeros(8, 256))
+            for _ in range(4):
+                obs_a = torch.randn(8, 123)
+                priv = torch.randn(8, 375)
+                with torch.no_grad():
+                    act, logp, mean = ppo.actor.act(obs_a)
+                    std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                    v_l, v_f, v_s = ppo.critics(priv)
+                storage.add(
+                    proprio=torch.randn(8, 72),
+                    next_proprio=torch.randn(8, 72),
+                    proprio_history=torch.randn(8, 5, 72),
+                    depth=torch.rand(8, 1, 36, 36),
+                    privileged=priv,
+                    actor_obs=obs_a,
+                    actions=act,
+                    old_log_probs=logp,
+                    old_means=mean + mean_shift,
+                    old_stds=std,
+                    values_l=v_l,
+                    values_f=v_f,
+                    values_s=v_s,
+                    rewards_l=torch.randn(8),
+                    rewards_f=torch.zeros(8),
+                    rewards_s=torch.zeros(8),
+                    dones=torch.zeros(8, dtype=torch.bool),
+                    time_outs=torch.zeros(8, dtype=torch.bool),
+                    root_pos_w=torch.zeros(8, 3),
+                    root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                    foot_sole_pos_w=torch.zeros(8, 2, 3),
+                    foot_contacts=torch.ones(8, 2, dtype=torch.bool),
+                    amp_obs=torch.zeros(8, 315),
+                    terrain_types=torch.zeros(8, dtype=torch.long),
+                )
+            storage.compute_future_foothold_targets()
+            storage.compute_returns_and_advantages(
+                torch.zeros(8), torch.zeros(8), torch.zeros(8),
+                gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0,
+            )
+            return storage
+
+        # Healthy rollout: kl_early_stop == 0.0 and executes all 3 * 2 = 6 mini-batches
+        m_ok = ppo.update(_build_rollout(mean_shift=0.0))
+        self.assertEqual(m_ok["kl_early_stop"], 0.0)
+        self.assertEqual(step_count, cfg.num_learning_epochs * cfg.num_mini_batches)
+
+        # High-KL rollout: kl_mean > 0.10 immediately cuts LR, sets kl_early_stop=1.0, skips update
+        step_count = 0
+        lr_before = ppo.ppo_lr
+        m_stop = ppo.update(_build_rollout(mean_shift=1.0))
+        self.assertEqual(m_stop["kl_early_stop"], 1.0)
+        self.assertGreater(m_stop["kl_mean"], cfg.desired_kl * cfg.kl_early_stop_factor)
+        self.assertEqual(step_count, 0)
+        self.assertAlmostEqual(ppo.ppo_lr, max(cfg.min_lr, lr_before / 1.5), places=10)
+
+        # 2. 2-rank DDP: asymmetric rank KL spike stops both ranks in lockstep without deadlock
+        port = _find_free_port()
+        manager = mp.Manager()
+        q = manager.Queue()
+        mp.spawn(_ddp_kl_early_stop_worker, args=(2, port, q), nprocs=2, join=True)
+        res = [q.get(timeout=30), q.get(timeout=30)]
+        res.sort(key=lambda item: item[0])
+        (_, stop0, kl0, lr0, steps0, act0, enc0), (_, stop1, kl1, lr1, steps1, act1, enc1) = res
+        self.assertEqual(stop0, 1.0)
+        self.assertEqual(stop1, 1.0)
+        self.assertEqual(steps0, 0)
+        self.assertEqual(steps1, 0)
+        self.assertGreater(kl0, 0.10)
+        self.assertAlmostEqual(kl0, kl1, places=5)
+        self.assertAlmostEqual(lr0, 5e-4 / 1.5, places=10)
+        self.assertAlmostEqual(lr0, lr1, places=10)
+        self.assertTrue(torch.allclose(act0, act1, atol=1e-6))
+        self.assertTrue(torch.allclose(enc0, enc1, atol=1e-6))
 
     def test_head_camera_checkpoint_metadata_and_mismatch_guard(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
