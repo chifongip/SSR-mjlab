@@ -38,6 +38,7 @@ class SsrTrainCfg:
     num_encoder_epochs: int = 1
     num_mini_batches: int = 4
     learning_rate: float = 5e-4
+    actor_weight_decay: float = 0.0  # Optional decoupled AdamW decay on MoEActor 2D weights only; 0.0 keeps pure Table 9 Adam
     min_lr: float = 1e-5
     max_lr: float = 1e-2
     gamma: float = 0.99

@@ -61,11 +61,33 @@ class SsrPPO:
         self.amp_dataset = amp_dataset
 
         # Table 9: four separate Adam optimizers initialized at lr = 5e-4 (standard rsl_rl PPO optimizer).
-        self.opt_ppo = torch.optim.Adam(
-            list(self.actor.parameters()) + list(self.critics.parameters()),
-            lr=cfg.learning_rate,
-            fused=self._use_fused_adam,
-        )
+        if cfg.actor_weight_decay < 0.0:
+            raise ValueError(
+                f"actor_weight_decay must be >= 0.0, got {cfg.actor_weight_decay}"
+            )
+        self._actor_decay_params = [p for p in self.actor.parameters() if p.ndim >= 2]
+        if cfg.actor_weight_decay > 0.0:
+            # Decoupled AdamW on MoEActor 2D weight matrices only; keep raw_std, biases, and MultiCritic at 0.0.
+            no_decay_params = [p for p in self.actor.parameters() if p.ndim < 2] + list(
+                self.critics.parameters()
+            )
+            self.opt_ppo: torch.optim.Optimizer = torch.optim.AdamW(
+                [
+                    {
+                        "params": self._actor_decay_params,
+                        "weight_decay": float(cfg.actor_weight_decay),
+                    },
+                    {"params": no_decay_params, "weight_decay": 0.0},
+                ],
+                lr=cfg.learning_rate,
+                fused=self._use_fused_adam,
+            )
+        else:
+            self.opt_ppo = torch.optim.Adam(
+                list(self.actor.parameters()) + list(self.critics.parameters()),
+                lr=cfg.learning_rate,
+                fused=self._use_fused_adam,
+            )
         self.opt_encoder_est = torch.optim.Adam(
             list(self.encoder.parameters()) + list(self.estimator.parameters()),
             lr=cfg.learning_rate,
@@ -615,6 +637,13 @@ class SsrPPO:
                 amp_loss_acc += loss_amp.detach()
                 amp_updates += 1
             metrics["loss_amp"] = float((amp_loss_acc / max(amp_updates, 1)).item())
+
+        with torch.no_grad():
+            actor_w_sq = sum(
+                (p.detach().float().pow(2).sum() for p in self._actor_decay_params),
+                torch.zeros((), device=self.device, dtype=torch.float32),
+            )
+            metrics["policy/actor_weight_norm"] = float(torch.sqrt(actor_w_sq).item())
 
         metrics["ppo_lr"] = float(self.ppo_lr)
         return metrics

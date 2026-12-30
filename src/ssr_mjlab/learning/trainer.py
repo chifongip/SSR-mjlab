@@ -567,8 +567,29 @@ class SsrTrainer:
         self.ppo.actor.load_state_dict(ckpt["actor"])
         self.ppo.critics.load_state_dict(ckpt["critics"])
         self.ppo.foothold.load_state_dict(ckpt["foothold"])
-        self.ppo.opt_ppo.load_state_dict(ckpt["opt_ppo"])
-        self._restore_optimizer_runtime_flags(self.ppo.opt_ppo)
+        saved_opt_ppo = ckpt["opt_ppo"]
+        if len(saved_opt_ppo.get("param_groups", [])) == len(
+            self.ppo.opt_ppo.param_groups
+        ):
+            self.ppo.opt_ppo.load_state_dict(saved_opt_ppo)
+            self._restore_optimizer_runtime_flags(self.ppo.opt_ppo)
+            if (
+                self.cfg.actor_weight_decay > 0.0
+                and len(self.ppo.opt_ppo.param_groups) >= 2
+            ):
+                self.ppo.opt_ppo.param_groups[0]["weight_decay"] = float(
+                    self.cfg.actor_weight_decay
+                )
+                self.ppo.opt_ppo.param_groups[1]["weight_decay"] = 0.0
+        elif self.dist_ctx.is_main:
+            warnings.warn(
+                f"Checkpoint 'opt_ppo' has {len(saved_opt_ppo.get('param_groups', []))} "
+                f"param group(s), but current optimizer has {len(self.ppo.opt_ppo.param_groups)} "
+                f"(actor_weight_decay={self.cfg.actor_weight_decay}); "
+                "keeping freshly initialized PPO optimizer moments while preserving weights and ppo_lr.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
         self._restore_optimizer_runtime_flags(self.ppo.opt_encoder_est)
         self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])

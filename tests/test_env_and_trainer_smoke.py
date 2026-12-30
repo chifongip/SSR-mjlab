@@ -1522,6 +1522,149 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         self.assertTrue(torch.allclose(act0, act1, atol=1e-6))
         self.assertTrue(torch.allclose(enc0, enc1, atol=1e-6))
 
+    def test_actor_weight_decay_param_groups_and_resume_compat(self) -> None:
+        import warnings
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+
+        # 1. Negative weight decay rejected
+        with self.assertRaises(ValueError):
+            SsrPPO(SsrTrainCfg(actor_weight_decay=-1e-4), ctx)
+
+        # 2. Default actor_weight_decay=0.0 uses single-group pure Adam (Table 9)
+        ppo_default = SsrPPO(SsrTrainCfg(), ctx)
+        self.assertEqual(ppo_default.cfg.actor_weight_decay, 0.0)
+        self.assertIs(type(ppo_default.opt_ppo), torch.optim.Adam)
+        self.assertEqual(len(ppo_default.opt_ppo.param_groups), 1)
+
+        # 3. actor_weight_decay > 0 uses 2-group decoupled AdamW: ONLY MoEActor 2D weights decay
+        lr = 1e-2
+        wd = 1e-1  # Exaggerated for exact numerical shrinkage assertion on zero-grad step
+        ppo_wd = SsrPPO(SsrTrainCfg(learning_rate=lr, actor_weight_decay=wd), ctx)
+        self.assertIs(type(ppo_wd.opt_ppo), torch.optim.AdamW)
+        self.assertEqual(len(ppo_wd.opt_ppo.param_groups), 2)
+        g_decay, g_no_decay = ppo_wd.opt_ppo.param_groups
+        self.assertAlmostEqual(g_decay["weight_decay"], wd, places=10)
+        self.assertEqual(g_no_decay["weight_decay"], 0.0)
+
+        decay_ids = {id(p) for p in g_decay["params"]}
+        no_decay_ids = {id(p) for p in g_no_decay["params"]}
+        self.assertTrue(all(p.ndim >= 2 for p in g_decay["params"]))
+        self.assertIn(id(ppo_wd.actor.raw_std), no_decay_ids)
+        self.assertNotIn(id(ppo_wd.actor.raw_std), decay_ids)
+        for p in ppo_wd.critics.parameters():
+            self.assertIn(id(p), no_decay_ids)
+            self.assertNotIn(id(p), decay_ids)
+        for p in ppo_wd.actor.parameters():
+            if p.ndim < 2:
+                self.assertIn(id(p), no_decay_ids)
+            else:
+                self.assertIn(id(p), decay_ids)
+
+        # Zero-grad step: MoEActor 2D weights shrink by exact (1 - lr * wd), raw_std/bias/critics unchanged
+        w_before = ppo_wd.actor.experts[0][0].weight.detach().clone()
+        b_before = ppo_wd.actor.experts[0][0].bias.detach().clone()
+        std_before = ppo_wd.actor.raw_std.detach().clone()
+        crt_before = ppo_wd.critics.critic_locomotion[0].weight.detach().clone()
+        for p in list(ppo_wd.actor.parameters()) + list(ppo_wd.critics.parameters()):
+            p.grad = torch.zeros_like(p)
+        ppo_wd.opt_ppo.step()
+        self.assertTrue(
+            torch.allclose(
+                ppo_wd.actor.experts[0][0].weight.detach(),
+                w_before * (1.0 - lr * wd),
+                atol=1e-6,
+            )
+        )
+        self.assertTrue(torch.equal(ppo_wd.actor.experts[0][0].bias.detach(), b_before))
+        self.assertTrue(torch.equal(ppo_wd.actor.raw_std.detach(), std_before))
+        self.assertTrue(
+            torch.equal(ppo_wd.critics.critic_locomotion[0].weight.detach(), crt_before)
+        )
+
+        # 4. Cross-mode checkpoint resume (1-group Adam <-> 2-group AdamW) & weight_decay override
+        mock_cfg = type(
+            "MockCfg", (), {"depth_cfg": type("MockDepth", (), {"height": 36, "width": 36})()}
+        )()
+
+        def _make_mock_env():
+            mock_cur = type(
+                "MockCur",
+                (),
+                {
+                    "terrain_levels": torch.zeros(4, dtype=torch.long),
+                    "cleared_max_level": torch.zeros(4, dtype=torch.bool),
+                    "foothold_active": False,
+                    "terrain_types": torch.zeros(4, dtype=torch.long),
+                    "num_rows": 20,
+                    "num_envs": 4,
+                    "_refresh_tile_cache": lambda self: None,
+                },
+            )()
+            return type(
+                "MockEnv", (), {"num_envs": 4, "ssr_curriculum": mock_cur, "cfg": mock_cfg}
+            )()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_adam = tmp_dir / "adam.pt"
+            ckpt_adamw = tmp_dir / "adamw.pt"
+
+            # Save legacy 1-group Adam checkpoint with non-default ppo_lr
+            t_adam = SsrTrainer(
+                _make_mock_env(),
+                SsrTrainCfg(num_envs=4, num_steps_per_iter=2, actor_weight_decay=0.0, log_dir=str(tmp_dir / "r0")),
+                ctx,
+            )
+            t_adam.iteration = 5
+            t_adam.ppo.ppo_lr = 1.25e-4
+            w_saved = t_adam.ppo.actor.experts[0][0].weight.detach().clone()
+            t_adam.save_checkpoint(ckpt_adam)
+            t_adam.close()
+
+            # Load 1-group Adam checkpoint into 2-group AdamW trainer (wd=1e-3): must warn cleanly, preserve weights & ppo_lr
+            t_wd1 = SsrTrainer(
+                _make_mock_env(),
+                SsrTrainCfg(num_envs=4, num_steps_per_iter=2, actor_weight_decay=1e-3, log_dir=str(tmp_dir / "r1")),
+                ctx,
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                t_wd1.load_checkpoint(ckpt_adam)
+            self.assertTrue(any("param group" in str(w.message) for w in caught))
+            self.assertEqual(t_wd1.iteration, 5)
+            self.assertAlmostEqual(t_wd1.ppo.ppo_lr, 1.25e-4, places=10)
+            self.assertTrue(torch.equal(t_wd1.ppo.actor.experts[0][0].weight.detach(), w_saved))
+            for pg in t_wd1.ppo.opt_ppo.param_groups:
+                self.assertAlmostEqual(pg["lr"], 1.25e-4, places=10)
+            t_wd1.save_checkpoint(ckpt_adamw)
+            t_wd1.close()
+
+            # Load 2-group AdamW (wd=1e-3) checkpoint into 2-group AdamW (wd=1e-2): new wd must take effect
+            t_wd2 = SsrTrainer(
+                _make_mock_env(),
+                SsrTrainCfg(num_envs=4, num_steps_per_iter=2, actor_weight_decay=1e-2, log_dir=str(tmp_dir / "r2")),
+                ctx,
+            )
+            t_wd2.load_checkpoint(ckpt_adamw)
+            self.assertAlmostEqual(t_wd2.ppo.opt_ppo.param_groups[0]["weight_decay"], 1e-2, places=10)
+            self.assertEqual(t_wd2.ppo.opt_ppo.param_groups[1]["weight_decay"], 0.0)
+            t_wd2.close()
+
+            # Load 2-group AdamW checkpoint back into 1-group Adam (wd=0.0): must succeed cleanly
+            t_back = SsrTrainer(
+                _make_mock_env(),
+                SsrTrainCfg(num_envs=4, num_steps_per_iter=2, actor_weight_decay=0.0, log_dir=str(tmp_dir / "r3")),
+                ctx,
+            )
+            with warnings.catch_warnings(record=True) as caught_back:
+                warnings.simplefilter("always")
+                t_back.load_checkpoint(ckpt_adamw)
+            self.assertTrue(any("param group" in str(w.message) for w in caught_back))
+            self.assertTrue(torch.equal(t_back.ppo.actor.experts[0][0].weight.detach(), w_saved))
+            t_back.close()
+
     def test_head_camera_checkpoint_metadata_and_mismatch_guard(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         self.assertEqual(resolve_checkpoint_camera_preset(None, None), "waist")

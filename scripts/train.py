@@ -87,6 +87,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Disable torch.compile on training and rollout network callables.",
     )
+    parser.add_argument(
+        "--actor-weight-decay",
+        type=float,
+        default=0.0,
+        help="Optional decoupled AdamW weight decay on MoEActor 2D weights only (default: 0.0 = pure Adam).",
+    )
     parser.add_argument("--num-levels", type=int, default=20)
     return parser.parse_args()
 
@@ -157,6 +163,7 @@ def main() -> None:
             log_interval=args.log_interval,
             print_minimal=args.print_minimal,
             use_wandb=args.wandb,
+            actor_weight_decay=args.actor_weight_decay,
             precision=precision,
             compile_models=not args.no_compile,
             seed=args.seed,
@@ -170,7 +177,8 @@ def main() -> None:
             print(
                 f"[INFO] Logging experiment in directory: {run_log_dir}\n"
                 f"[train] world_size={dist_ctx.world_size}, envs_per_rank={envs_per_rank}, "
-                f"camera={camera_preset}, use_amp={args.use_amp}, precision={precision}, "
+                f"camera={camera_preset}, use_amp={args.use_amp}, "
+                f"actor_wd={args.actor_weight_decay:g}, precision={precision}, "
                 f"compile={not args.no_compile}, device={dist_ctx.device}"
             )
         target_iters = (
