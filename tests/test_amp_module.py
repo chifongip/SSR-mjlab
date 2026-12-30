@@ -319,6 +319,7 @@ class TestAmpModule(unittest.TestCase):
         self.assertTrue(torch.allclose(norm.mean, torch.ones(6), atol=1e-3))
 
     def test_real_amp_dataset_loads_if_present(self) -> None:
+        import sys
         from ssr_mjlab import REPO_ROOT
         from ssr_mjlab.models.amp import MotionClipDataset
 
@@ -337,6 +338,32 @@ class TestAmpModule(unittest.TestCase):
         self.assertTrue(((r_s >= 0.0) & (r_s <= 1.0)).all())
         self.assertTrue(torch.isfinite(loss))
         self.assertIn("amp_mean_expert_d_platform", stats)
+
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from audit_amp_dataset import audit_dataset
+
+        ok, report = audit_dataset(ds_dir)
+        self.assertTrue(ok, f"AMP dataset audit errors: {report['errors']}")
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["warnings"], [])
+        for tname, tstats in report["terrains"].items():
+            self.assertEqual(
+                tstats["soft_joint_pos_violation_rate"],
+                0.0,
+                f"{tname} has soft joint limit violations",
+            )
+            self.assertLess(
+                tstats["knee_lt_10deg_pct"],
+                15.0,
+                f"{tname} has excessive straight-knee frames",
+            )
+            self.assertGreaterEqual(
+                tstats["knee_deg_p10"],
+                9.0,
+                f"{tname} knee p10 too low",
+            )
 
 
 if __name__ == "__main__":

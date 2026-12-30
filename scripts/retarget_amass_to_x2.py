@@ -25,6 +25,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 
 import mujoco
@@ -35,21 +36,65 @@ from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation, Slerp
 import torch
 
+from ssr_mjlab import REPO_ROOT
 from ssr_mjlab.models.symmetry import mirror_amp_frame
 from ssr_mjlab.robots.x2_ultra.config import (
     CANONICAL_JOINT_NAMES,
     DEFAULT_JOINT_POS,
     JOINT_POS_LOWER,
     JOINT_POS_UPPER,
+    JOINT_SOFT_LIMIT_FACTOR,
     JOINT_VELOCITY_LIMITS,
     STEP_DT,
 )
 from ssr_mjlab.robots.x2_ultra.model import build_x2_ultra_spec
 
-DEFAULT_AMASS_ROOT = Path("/home/ubuntu/RPL-Migration/AMASS")
-DEFAULT_SMPLX_NEUTRAL = (
-    DEFAULT_AMASS_ROOT / "smplx_lockedhead_20230207/models_lockedhead/smplx/SMPLX_NEUTRAL.npz"
+_SMPLX_REL_CANDIDATES: tuple[str, ...] = (
+    "smplx_lockedhead_20230207/models_lockedhead/smplx/SMPLX_NEUTRAL.npz",
+    "models/smplx/SMPLX_NEUTRAL.npz",
+    "SMPLX_NEUTRAL.npz",
 )
+
+
+def resolve_amass_root(explicit: Path | None = None) -> Path:
+    """Resolve AMASS root portably: CLI > AMASS_ROOT env > sibling ../AMASS > home fallbacks."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_val = os.environ.get("AMASS_ROOT")
+    if env_val:
+        return Path(env_val).expanduser()
+    candidates = (
+        REPO_ROOT.parent / "AMASS",
+        Path.home() / "RPL-Migration" / "AMASS",
+        Path.home() / "AMASS",
+    )
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
+
+
+def resolve_smplx_neutral(amass_root: Path | None = None, explicit: Path | None = None) -> Path:
+    """Resolve SMPLX_NEUTRAL.npz portably: CLI > SMPLX_NEUTRAL_NPZ env > under amass_root."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_val = os.environ.get("SMPLX_NEUTRAL_NPZ")
+    if env_val:
+        return Path(env_val).expanduser()
+    root = resolve_amass_root(amass_root)
+    for rel in _SMPLX_REL_CANDIDATES:
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    if root.is_dir():
+        for match in sorted(root.glob("**/SMPLX_NEUTRAL.npz")):
+            if match.is_file():
+                return match
+    return root / _SMPLX_REL_CANDIDATES[0]
+
+
+DEFAULT_AMASS_ROOT = resolve_amass_root()
+DEFAULT_SMPLX_NEUTRAL = resolve_smplx_neutral(DEFAULT_AMASS_ROOT)
 TARGET_FPS: float = 1.0 / STEP_DT  # 50.0 Hz
 
 # Change-of-basis from SMPL-X local frame [X=left, Y=up, Z=forward]
@@ -157,14 +202,15 @@ class FastSmplxFK:
         J_w = torch.stack(pos_list, dim=1).cpu().numpy().astype(np.float64)
         R_w = torch.stack(rot_list, dim=1).cpu().numpy().astype(np.float64)
 
-        l_thigh = 0.5 * (
-            float(np.linalg.norm(j0_np[_IDX_L_KNEE] - j0_np[_IDX_L_HIP]))
-            + float(np.linalg.norm(j0_np[_IDX_R_KNEE] - j0_np[_IDX_R_HIP]))
-        )
-        l_shank = 0.5 * (
-            float(np.linalg.norm(j0_np[_IDX_L_ANKLE] - j0_np[_IDX_L_KNEE]))
-            + float(np.linalg.norm(j0_np[_IDX_R_ANKLE] - j0_np[_IDX_R_KNEE]))
-        )
+        l_thigh_l = float(np.linalg.norm(j0_np[_IDX_L_KNEE] - j0_np[_IDX_L_HIP]))
+        l_thigh_r = float(np.linalg.norm(j0_np[_IDX_R_KNEE] - j0_np[_IDX_R_HIP]))
+        l_shank_l = float(np.linalg.norm(j0_np[_IDX_L_ANKLE] - j0_np[_IDX_L_KNEE]))
+        l_shank_r = float(np.linalg.norm(j0_np[_IDX_R_ANKLE] - j0_np[_IDX_R_KNEE]))
+        l_thigh = 0.5 * (l_thigh_l + l_thigh_r)
+        l_shank = 0.5 * (l_shank_l + l_shank_r)
+        leg_len_l = l_thigh_l + l_shank_l
+        leg_len_r = l_thigh_r + l_shank_r
+        leg_len_max = max(leg_len_l, leg_len_r)
         half_hip = 0.5 * abs(float(j0_np[_IDX_L_HIP, 0] - j0_np[_IDX_R_HIP, 0]))
         ankle_to_sole = 0.5 * float(j0_np[_IDX_L_ANKLE, 1] + j0_np[_IDX_R_ANKLE, 1]) - min_v_y
         # Rest-pose spine3-pelvis vector in X2 local frame [F, L, U]
@@ -179,6 +225,9 @@ class FastSmplxFK:
             "l_thigh": l_thigh,
             "l_shank": l_shank,
             "leg_len": l_thigh + l_shank,
+            "leg_len_l": leg_len_l,
+            "leg_len_r": leg_len_r,
+            "leg_len_max": leg_len_max,
             "half_hip": half_hip,
             "ankle_to_sole": ankle_to_sole,
             "sp0_x2": sp0_x2,
@@ -519,16 +568,22 @@ class X2UltraRetargeter:
         self.l_upper_arm_r = float(np.linalg.norm(self.data.xpos[self.bid_l_elb] - self.data.xpos[self.bid_l_sh]))
         self.l_forearm_r = float(np.linalg.norm(self.data.site_xpos[self.sid_lh] - self.data.xpos[self.bid_l_elb]))
 
-        # Joint limits with safe interior margin (prevents knee lock at 0.0 & zero audit violations)
+        # Joint limits strictly inside training 0.98 soft limits (zero soft-limit brushing & no knee lock)
         self.q_default = np.array(DEFAULT_JOINT_POS, dtype=np.float64)
         q_lo = np.array(JOINT_POS_LOWER, dtype=np.float64)
         q_hi = np.array(JOINT_POS_UPPER, dtype=np.float64)
-        margin = 0.008
-        self.q_lo = q_lo + margin
-        self.q_hi = q_hi - margin
-        # Knee lower limit: >= 0.04 rad to avoid straight-leg Jacobian singularity
-        self.q_lo[3] = max(self.q_lo[3], 0.04)
-        self.q_lo[9] = max(self.q_lo[9], 0.04)
+        q_mid = 0.5 * (q_lo + q_hi)
+        q_half_soft = 0.5 * (q_hi - q_lo) * JOINT_SOFT_LIMIT_FACTOR
+        soft_margin = 0.006
+        self.q_lo = (q_mid - q_half_soft) + soft_margin
+        self.q_hi = (q_mid + q_half_soft) - soft_margin
+        # Knee lower limit: >= 0.15 rad (8.6 deg) prevents straight-leg Jacobian singularity
+        self.knee_min_rad = 0.15
+        self.q_lo[3] = max(self.q_lo[3], self.knee_min_rad)
+        self.q_lo[9] = max(self.q_lo[9], self.knee_min_rad)
+        # Shoulder roll inward margin strictly inside soft_0.98 (±0.0299 rad)
+        self.q_hi[14] = min(self.q_hi[14], 0.015)   # right_shoulder_roll inward upper
+        self.q_lo[18] = max(self.q_lo[18], -0.015)  # left_shoulder_roll inward lower
         # Elbow upper limit: <= -0.05 rad to avoid straight-arm singularity
         self.q_hi[16] = min(self.q_hi[16], -0.05)
         self.q_hi[20] = min(self.q_hi[20], -0.05)
@@ -644,6 +699,7 @@ class X2UltraRetargeter:
         allow_slope: bool = True,
         level_flat_floor: bool = False,
         min_foot_dy: float = 0.255,
+        pelvis_z_scale: float = 0.965,
         anchor_stance: bool = True,
         smooth_window: int = 7,
     ) -> RetargetResult:
@@ -663,7 +719,8 @@ class X2UltraRetargeter:
         fk_all = self.fk.fk_full(trans, root_orient, pose_body, betas)
         J_raw = fk_all["J_w"]  # type: ignore[assignment]
         R_raw = fk_all["R_w"]  # type: ignore[assignment]
-        leg_len_h = float(fk_all["leg_len"])
+        # Use max(L, R) human leg length so SMPLX_NEUTRAL's ~1.26 cm L/R asymmetry never over-stretches X2's leg
+        leg_len_h = float(fk_all["leg_len_max"])
         half_hip_h = float(fk_all["half_hip"])
         sp0_x2 = fk_all["sp0_x2"]  # type: ignore[assignment]
 
@@ -741,6 +798,12 @@ class X2UltraRetargeter:
         p_l_ank_tar = s_leg * J[:, _IDX_L_ANKLE] + z_base_offset[None, :] + delta_y_hip * y_left
         p_r_ank_tar = s_leg * J[:, _IDX_R_ANKLE] + z_base_offset[None, :] - delta_y_hip * y_left
 
+        # Apply humanoid knee-flexion margin ONLY to vertical pelvis height above lowest ankle,
+        # preserving exact floor/step/slope ankle contacts while preventing straight-leg lock.
+        if pelvis_z_scale != 1.0:
+            z_ank_ref = np.minimum(p_l_ank_tar[:, 2], p_r_ank_tar[:, 2])
+            p_pel_tar[:, 2] = z_ank_ref + float(pelvis_z_scale) * (p_pel_tar[:, 2] - z_ank_ref)
+
         # Enforce minimum lateral foot separation (protects X2 Ultra's wider feet against collision)
         for t in range(T):
             diff_y = float(np.dot(p_l_ank_tar[t] - p_r_ank_tar[t], y_left[t]))
@@ -786,7 +849,9 @@ class X2UltraRetargeter:
         ) -> np.ndarray:
             out = np.zeros_like(p_hip_r)
             lt, ls = self.l_thigh_r, self.l_shank_r
-            max_reach = lt + ls - 0.004
+            max_reach = math.sqrt(
+                lt * lt + ls * ls + 2.0 * lt * ls * math.cos(self.knee_min_rad)
+            )
             min_reach = abs(lt - ls) + 0.01
             for t_i in range(len(p_hip_r)):
                 # Human leg swivel direction: component of (knee - hip) perpendicular to (ankle - hip)
@@ -1013,10 +1078,12 @@ class X2UltraRetargeter:
         stance_slip_med = float(np.median(np.concatenate(slip_vals))) if slip_vals else 0.0
 
         dq_ratio = float(np.max(np.abs(amp_frames[:, 30:51]) / self.dq_max[None, :]))
+        q_knee_deg = np.degrees(amp_frames[:, [12, 18]])
         metrics = {
             "num_frames": float(T),
             "duration_s": round(T * STEP_DT, 3),
             "leg_scale": round(s_leg, 4),
+            "pelvis_z_scale": round(float(pelvis_z_scale), 4),
             "slope_deg": round(slope_deg, 2),
             "floor_level_deg": round(floor_level_deg, 2),
             "foot_err_rmse_mm": round(1000.0 * float(np.sqrt(np.mean(np.square(foot_errs)))), 2),
@@ -1028,6 +1095,9 @@ class X2UltraRetargeter:
             "max_feet_dz_m": round(float(dz_feet.max()), 3),
             "max_foot_z_w_m": round(float(max(rf_w[:, 2].max(), lf_w[:, 2].max())), 3),
             "base_h_med_m": round(float(np.median(h_base)), 3),
+            "knee_mean_deg": round(float(q_knee_deg.mean()), 1),
+            "knee_p10_deg": round(float(np.percentile(q_knee_deg, 10)), 1),
+            "knee_lt_10deg_pct": round(100.0 * float((q_knee_deg < 10.0).mean()), 1),
             "pitch_med_deg": round(float(np.median(pitch_deg)), 2),
             "pitch_abs_p95_deg": round(float(np.percentile(np.abs(pitch_deg), 95)), 2),
             "vx_mean_mps": round(float(amp_frames[:, 3].mean()), 3),
@@ -1108,15 +1178,18 @@ def main() -> None:
     parser.add_argument("--raw-out", type=Path, default=None, help="Output raw trajectory .npz for visualization.")
     parser.add_argument("--no-slope", action="store_true", help="Force horizontal ground plane calibration.")
     parser.add_argument("--no-anchor", action="store_true", help="Disable stance-foot XY anchoring.")
-    parser.add_argument("--smplx-npz", type=Path, default=DEFAULT_SMPLX_NEUTRAL, help="Path to SMPLX_NEUTRAL.npz.")
+    parser.add_argument("--pelvis-z-scale", type=float, default=0.965, help="Vertical pelvis-above-ankle flexion scale.")
+    parser.add_argument("--smplx-npz", type=Path, default=None, help="Path to SMPLX_NEUTRAL.npz (auto-resolved if omitted).")
     args = parser.parse_args()
 
-    retargeter = X2UltraRetargeter(smplx_npz=args.smplx_npz)
+    smplx_npz = resolve_smplx_neutral(explicit=args.smplx_npz)
+    retargeter = X2UltraRetargeter(smplx_npz=smplx_npz)
     res = retargeter.retarget_clip(
         args.input_npz,
         start_s=args.start_s,
         end_s=args.end_s,
         allow_slope=not args.no_slope,
+        pelvis_z_scale=args.pelvis_z_scale,
         anchor_stance=not args.no_anchor,
     )
     save_retarget_outputs(res, amp_out=args.amp_out, mirror_out=args.mirror_out, raw_out=args.raw_out)
