@@ -82,6 +82,11 @@ class SsrTrainer:
         if dist_ctx.is_main:
             self.logger.init_logging_writer()
 
+        if cfg.compile_models and self.device.type == "cuda":
+            self._rollout_infer_fn = torch.compile(self._rollout_infer_step, dynamic=False)
+        else:
+            self._rollout_infer_fn = self._rollout_infer_step
+
     @property
     def writer(self) -> SummaryWriter | None:
         return self.logger.writer
@@ -96,6 +101,52 @@ class SsrTrainer:
             v_hat = self.ppo.estimator(obs["proprio_history"])
             actor_obs = torch.cat([obs["proprio"], v_hat, z_hat], dim=-1)
         return actor_obs, next_h
+
+    def _rollout_infer_step(
+        self,
+        proprio: torch.Tensor,
+        proprio_history: torch.Tensor,
+        depth: torch.Tensor,
+        gru_h: torch.Tensor,
+        priv: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        # Keep small-batch rollout inference in TF32/FP32 (measured 10 ms/iter faster than BF16 casts)
+        z_hat, next_h, _, _ = self.ppo.encoder.encode_step(
+            proprio_history, depth, gru_h, sample_vae=False
+        )
+        v_hat = self.ppo.estimator(proprio_history)
+        actor_obs = torch.cat([proprio, v_hat, z_hat], dim=-1)
+        actions, log_probs, means = self.ppo.actor.act(actor_obs)
+        stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
+        v_l, v_f, v_s = self.ppo.critics(priv, include_style=self.cfg.use_amp)
+        mu_b, sigma = self.ppo.foothold(
+            priv, actions.clamp(-ACTION_CLIP, ACTION_CLIP)
+        )
+        return (
+            actor_obs,
+            next_h,
+            actions,
+            log_probs,
+            means,
+            stds,
+            v_l,
+            v_f,
+            v_s,
+            mu_b,
+            sigma,
+        )
 
     def train(self, max_iterations: int | None = None) -> list[dict[str, float]]:
         target_iters = (
@@ -114,13 +165,25 @@ class SsrTrainer:
 
                 for _ in range(self.cfg.num_steps_per_iter):
                     with torch.no_grad():
-                        actor_obs, next_h = self._build_actor_obs(obs, gru_h, sample_vae=False)
-                        actions, log_probs, means = self.ppo.actor.act(actor_obs)
-                        stds = self.ppo.actor.get_std().unsqueeze(0).expand_as(means)
                         priv = obs["privileged"]
-                        v_l, v_f, v_s = self.ppo.critics(priv)
-                        mu_b, sigma = self.ppo.foothold(
-                            priv, actions.clamp(-ACTION_CLIP, ACTION_CLIP)
+                        (
+                            actor_obs,
+                            next_h,
+                            actions,
+                            log_probs,
+                            means,
+                            stds,
+                            v_l,
+                            v_f,
+                            v_s,
+                            mu_b,
+                            sigma,
+                        ) = self._rollout_infer_fn(
+                            obs["proprio"],
+                            obs["proprio_history"],
+                            obs["depth"],
+                            gru_h,
+                            priv,
                         )
                         robot = self.env.scene["robot"]
                         root_pos_t = robot.data.root_link_pos_w.clone()
@@ -144,7 +207,8 @@ class SsrTrainer:
                     if boot_mask.any():
                         with torch.no_grad():
                             tb_l, tb_f, tb_s = self.ppo.critics(
-                                extras["final_obs"]["privileged"][boot_mask]
+                                extras["final_obs"]["privileged"][boot_mask],
+                                include_style=self.cfg.use_amp,
                             )
                         bv_l[boot_mask] = tb_l
                         bv_f[boot_mask] = tb_f
@@ -184,7 +248,9 @@ class SsrTrainer:
                     obs = next_obs
 
                 with torch.no_grad():
-                    last_v_l, last_v_f, last_v_s = self.ppo.critics(obs["privileged"])
+                    last_v_l, last_v_f, last_v_s = self.ppo.critics(
+                        obs["privileged"], include_style=self.cfg.use_amp
+                    )
 
                 # Cross-rank Foothold activation check: permanently enabled once global mean level > 2
                 global_mean_level = all_reduce_mean(
@@ -393,6 +459,19 @@ class SsrTrainer:
             payload["opt_amp"] = self.ppo.opt_amp.state_dict()
         torch.save(payload, path)
 
+    def _restore_optimizer_runtime_flags(self, opt: torch.optim.Optimizer) -> None:
+        """Preserve fused=True across legacy non-fused checkpoint loads."""
+        use_fused = self.device.type == "cuda"
+        for group in opt.param_groups:
+            group["fused"] = use_fused
+            if use_fused:
+                group["foreach"] = None
+        if use_fused:
+            for st in opt.state.values():
+                step = st.get("step")
+                if isinstance(step, torch.Tensor):
+                    st["step"] = step.to(device=self.device, dtype=torch.float32)
+
     def load_checkpoint(self, path: Path) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         self.iteration = int(ckpt["iteration"])
@@ -418,8 +497,11 @@ class SsrTrainer:
         self.ppo.critics.load_state_dict(ckpt["critics"])
         self.ppo.foothold.load_state_dict(ckpt["foothold"])
         self.ppo.opt_ppo.load_state_dict(ckpt["opt_ppo"])
+        self._restore_optimizer_runtime_flags(self.ppo.opt_ppo)
         self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
+        self._restore_optimizer_runtime_flags(self.ppo.opt_encoder_est)
         self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])
+        self._restore_optimizer_runtime_flags(self.ppo.opt_foothold)
         self.ppo.ppo_lr = float(ckpt.get("ppo_lr", self.cfg.learning_rate))
         for param_group in self.ppo.opt_ppo.param_groups:
             param_group["lr"] = self.ppo.ppo_lr
@@ -427,6 +509,7 @@ class SsrTrainer:
             self.ppo.amp.load_state_dict(ckpt["amp"])
             if self.ppo.opt_amp is not None and "opt_amp" in ckpt:
                 self.ppo.opt_amp.load_state_dict(ckpt["opt_amp"])
+                self._restore_optimizer_runtime_flags(self.ppo.opt_amp)
         for mod in (
             self.ppo.encoder,
             self.ppo.estimator,

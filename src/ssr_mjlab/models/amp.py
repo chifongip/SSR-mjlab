@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ssr_mjlab.terrains.config import TERRAIN_TYPES
 
@@ -40,16 +41,32 @@ class TerrainMultiDiscriminatorAMP(nn.Module):
             [_make_discriminator(self.in_dim) for _ in range(num_terrains)]
         )
 
+    def _forward_all_discriminators(self, psi: torch.Tensor) -> torch.Tensor:
+        """Evaluate all 5 terrain discriminators in a single batched pass -> [B, num_terrains]."""
+        b = psi.shape[0]
+        e = self.num_terrains
+        # Layer 0: [B, 315] -> [E, B, 512] via one fused GEMM
+        w0 = torch.cat([d[0].weight for d in self.discriminators], dim=0)
+        b0 = torch.cat([d[0].bias for d in self.discriminators], dim=0)
+        h = F.relu(F.linear(psi, w0, b0)).view(b, e, -1).transpose(0, 1)
+
+        # Layers 1..3: batched GEMMs [E, B, in] @ [E, in, out]
+        for layer_idx in (2, 4, 6):
+            w = torch.stack([d[layer_idx].weight for d in self.discriminators], dim=0)
+            bias = torch.stack([d[layer_idx].bias for d in self.discriminators], dim=0)
+            h = torch.bmm(h, w.transpose(1, 2)) + bias.unsqueeze(1)
+            if layer_idx != 6:
+                h = F.relu(h)
+        return h.squeeze(-1).transpose(0, 1)
+
     def forward_logits(
         self, psi: torch.Tensor, terrain_type_ids: torch.Tensor
     ) -> torch.Tensor:
-        """Evaluate discriminator D_{terrain_type_ids[b]}(psi[b]) -> [B]."""
-        logits = psi.new_zeros(psi.shape[0])
-        for tid in range(self.num_terrains):
-            mask = terrain_type_ids == tid
-            if mask.any():
-                logits[mask] = self.discriminators[tid](psi[mask]).squeeze(-1)
-        return logits
+        """Evaluate discriminator D_{terrain_type_ids[b]}(psi[b]) -> [B] with zero host sync."""
+        if psi.shape[0] == 0:
+            return psi.new_zeros(0)
+        all_logits = self._forward_all_discriminators(psi)
+        return all_logits.gather(1, terrain_type_ids.unsqueeze(1)).squeeze(1)
 
     @torch.no_grad()
     def compute_style_reward(
@@ -66,10 +83,13 @@ class TerrainMultiDiscriminatorAMP(nn.Module):
         terrain_type_ids: torch.Tensor,
         *,
         gp_coef: float = 20.0,
+        compute_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """LSGAN loss (+1 expert, -1 policy) + Table 9 gradient penalty w^gp=20.0."""
         if expert_psi.shape[0] == 0:
             zero = sum((p.sum() for p in self.parameters()), expert_psi.new_tensor(0.0)) * 0.0
+            if not compute_stats:
+                return zero, {}
             return zero, {
                 "amp_loss_expert": 0.0,
                 "amp_loss_policy": 0.0,
@@ -78,58 +98,50 @@ class TerrainMultiDiscriminatorAMP(nn.Module):
                 "amp_mean_policy_d": 0.0,
             }
 
-        expert_losses: list[torch.Tensor] = []
-        policy_losses: list[torch.Tensor] = []
-        gp_losses: list[torch.Tensor] = []
-        expert_d_means: list[torch.Tensor] = []
-        policy_d_means: list[torch.Tensor] = []
+        exp_t = expert_psi.detach().requires_grad_(True)
+        pol_t = policy_psi.detach()
+        t_idx = terrain_type_ids.unsqueeze(1)
 
-        for tid in range(self.num_terrains):
-            mask = terrain_type_ids == tid
-            if not mask.any():
-                continue
-            exp_t = expert_psi[mask].detach().requires_grad_(True)
-            pol_t = policy_psi[mask].detach()
-            disc = self.discriminators[tid]
-            exp_d = disc(exp_t).squeeze(-1)
-            pol_d = disc(pol_t).squeeze(-1)
+        exp_d = self._forward_all_discriminators(exp_t).gather(1, t_idx).squeeze(1)
+        pol_d = self._forward_all_discriminators(pol_t).gather(1, t_idx).squeeze(1)
 
-            expert_losses.append(0.5 * ((exp_d - 1.0) ** 2).mean())
-            policy_losses.append(0.5 * ((pol_d + 1.0) ** 2).mean())
+        # Exact per-sample gradient w.r.t. exp_t in ONE autograd call (each row depends only on its own tid)
+        grad = torch.autograd.grad(
+            outputs=exp_d.sum(),
+            inputs=exp_t,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )[0]
 
-            grad = torch.autograd.grad(
-                outputs=exp_d.sum(),
-                inputs=exp_t,
-                create_graph=True,
-                retain_graph=True,
-                only_inputs=True,
-            )[0]
-            gp_losses.append(0.5 * gp_coef * (grad.pow(2).sum(dim=-1)).mean())
-            expert_d_means.append(exp_d.detach().mean())
-            policy_d_means.append(pol_d.detach().mean())
-
-        if not expert_losses:
-            zero = sum((p.sum() for p in self.parameters()), expert_psi.new_tensor(0.0)) * 0.0
-            return zero, {
-                "amp_loss_expert": 0.0,
-                "amp_loss_policy": 0.0,
-                "amp_loss_gp": 0.0,
-                "amp_mean_expert_d": 0.0,
-                "amp_mean_policy_d": 0.0,
-            }
-
+        # Equal-weight per-terrain mean divided by num_terrains (exact match to per-terrain loop)
+        counts = torch.bincount(terrain_type_ids, minlength=self.num_terrains)
+        valid_t = counts > 0
+        inv_counts = torch.where(
+            valid_t,
+            1.0 / counts.clamp(min=1).to(exp_d.dtype),
+            torch.zeros_like(counts, dtype=exp_d.dtype),
+        )
         denom = float(max(self.num_terrains, 1))
-        loss_expert = torch.stack(expert_losses).sum() / denom
-        loss_policy = torch.stack(policy_losses).sum() / denom
-        loss_gp = torch.stack(gp_losses).sum() / denom
+        sample_w = inv_counts[terrain_type_ids] / denom
+
+        loss_expert = (0.5 * ((exp_d - 1.0) ** 2) * sample_w).sum()
+        loss_policy = (0.5 * ((pol_d + 1.0) ** 2) * sample_w).sum()
+        loss_gp = (0.5 * gp_coef * grad.pow(2).sum(dim=-1) * sample_w).sum()
         total = loss_expert + loss_policy + loss_gp
 
+        if not compute_stats:
+            return total, {}
+
+        active_terrains = valid_t.sum().clamp(min=1).to(exp_d.dtype)
+        mean_exp_d = (exp_d.detach() * inv_counts[terrain_type_ids]).sum() / active_terrains
+        mean_pol_d = (pol_d.detach() * inv_counts[terrain_type_ids]).sum() / active_terrains
         stats = {
             "amp_loss_expert": float(loss_expert.item()),
             "amp_loss_policy": float(loss_policy.item()),
             "amp_loss_gp": float(loss_gp.item()),
-            "amp_mean_expert_d": float(torch.stack(expert_d_means).mean().item()),
-            "amp_mean_policy_d": float(torch.stack(policy_d_means).mean().item()),
+            "amp_mean_expert_d": float(mean_exp_d.item()),
+            "amp_mean_policy_d": float(mean_pol_d.item()),
         }
         return total, stats
 
@@ -180,6 +192,9 @@ class MotionClipDataset:
         self._all_windows = torch.cat(chunks, dim=0)
         self._terrain_offsets = offsets
         self._terrain_counts = counts
+        self._all_terrains_present = bool(
+            len(counts) == len(TERRAIN_TYPES) and bool((counts > 0).all().item())
+        )
 
     @classmethod
     def from_directory(
@@ -222,11 +237,12 @@ class MotionClipDataset:
         t_ids = terrain_type_ids.to(self.device)
         safe_ids = t_ids.clamp(0, len(self._terrain_counts) - 1)
         counts = self._terrain_counts[safe_ids]
-        valid = (t_ids >= 0) & (t_ids < len(self._terrain_counts)) & (counts > 0)
-        if not valid.all():
-            missing = torch.unique(t_ids[~valid]).tolist()
-            raise KeyError(f"MotionClipDataset missing clips for terrain ids: {missing}")
-        offsets = self._terrain_offsets[t_ids]
+        if not self._all_terrains_present:
+            valid = (t_ids >= 0) & (t_ids < len(self._terrain_counts)) & (counts > 0)
+            if not valid.all():
+                missing = torch.unique(t_ids[~valid]).tolist()
+                raise KeyError(f"MotionClipDataset missing clips for terrain ids: {missing}")
+        offsets = self._terrain_offsets[safe_ids]
         local_idx = (
             torch.randint(0, 2**31 - 1, (len(t_ids),), device=self.device, dtype=torch.long)
             % counts

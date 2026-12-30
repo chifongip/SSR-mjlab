@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from ssr_mjlab.learning import SsrTrainCfg, SsrTrainer, resolve_run_log_dir
+from ssr_mjlab.learning.config import VALID_PRECISIONS, configure_torch_precision
 from ssr_mjlab.learning.distributed import cleanup_distributed, init_distributed
 from ssr_mjlab.models.amp import MotionClipDataset, make_synthetic_amp_dataset
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
@@ -62,12 +63,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-depth", action="store_true", help="Disable Warp depth rendering.")
     parser.add_argument("--no-dr", action="store_true", help="Disable Table 10 domain randomization.")
     parser.add_argument("--no-broadphase", action="store_true", help="Disable TerrainBroadphase NXN optimization.")
+    parser.add_argument(
+        "--precision",
+        type=str,
+        choices=VALID_PRECISIONS,
+        default="bf16",
+        help="Training matmul/autocast precision (default: bf16).",
+    )
+    parser.add_argument(
+        "--no-compile",
+        action="store_true",
+        help="Disable torch.compile on training and rollout network callables.",
+    )
     parser.add_argument("--num-levels", type=int, default=20)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    precision = configure_torch_precision(args.precision)
     dist_ctx = init_distributed()
     try:
         if args.per_gpu_envs is not None:
@@ -120,6 +134,8 @@ def main() -> None:
             log_interval=args.log_interval,
             print_minimal=args.print_minimal,
             use_wandb=args.wandb,
+            precision=precision,
+            compile_models=not args.no_compile,
             seed=args.seed,
         )
 
@@ -131,7 +147,8 @@ def main() -> None:
             print(
                 f"[INFO] Logging experiment in directory: {run_log_dir}\n"
                 f"[train] world_size={dist_ctx.world_size}, envs_per_rank={envs_per_rank}, "
-                f"use_amp={args.use_amp}, device={dist_ctx.device}"
+                f"use_amp={args.use_amp}, precision={precision}, "
+                f"compile={not args.no_compile}, device={dist_ctx.device}"
             )
         target_iters = (
             max(0, args.max_iterations - trainer.iteration)

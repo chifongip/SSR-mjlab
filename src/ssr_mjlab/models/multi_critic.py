@@ -36,9 +36,12 @@ class MultiCritic(nn.Module):
         self.critic_style = _make_critic(state_dim)
 
     def forward(
-        self, privileged_state: torch.Tensor
+        self, privileged_state: torch.Tensor, *, include_style: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         v_l = self.critic_locomotion(privileged_state).squeeze(-1)
         v_f = self.critic_foothold(privileged_state).squeeze(-1)
-        v_s = self.critic_style(privileged_state).squeeze(-1)
+        if include_style:
+            v_s = self.critic_style(privileged_state).squeeze(-1)
+        else:
+            v_s = privileged_state.new_zeros(privileged_state.shape[:-1])
         return v_l, v_f, v_s

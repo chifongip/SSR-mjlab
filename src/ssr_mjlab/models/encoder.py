@@ -143,14 +143,17 @@ class EquivariantEncoder(nn.Module):
         hf_coef: float = 1.0,
         proprio_coef: float = 5.0,
         kl_coef: float = 1.0,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        return_tensors: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, float] | dict[str, torch.Tensor]]:
         """Exact Table 9 hybrid prediction + ELBO-normalized VAE KL losses."""
         pred_hb, pred_hf, pred_np = self.decode(z_hat)
-        loss_hb = F.mse_loss(pred_hb, target_hb)
-        loss_hf = F.mse_loss(pred_hf, target_hf)
-        loss_np = F.mse_loss(pred_np, target_next_proprio)
+        loss_hb = F.mse_loss(pred_hb.float(), target_hb.float())
+        loss_hf = F.mse_loss(pred_hf.float(), target_hf.float())
+        loss_np = F.mse_loss(pred_np.float(), target_next_proprio.float())
+        mu_f = mu_p.float()
+        logvar_f = logvar_p.float()
         loss_kl = -0.5 * torch.sum(
-            1.0 + logvar_p - mu_p.pow(2) - logvar_p.exp(), dim=-1
+            1.0 + logvar_f - mu_f.pow(2) - logvar_f.exp(), dim=-1
         ).mean()
         # Normalize KL by proprioception dim (72) to match F.mse_loss mean reduction (ELBO consistency)
         total = (
@@ -159,7 +162,15 @@ class EquivariantEncoder(nn.Module):
             + proprio_coef * loss_np
             + kl_coef * (loss_kl / float(PROPRIO_DIM))
         )
-        stats = {
+        if return_tensors:
+            stats_t: dict[str, torch.Tensor] = {
+                "loss_hb": loss_hb.detach(),
+                "loss_hf": loss_hf.detach(),
+                "loss_next_proprio": loss_np.detach(),
+                "loss_kl": loss_kl.detach(),
+            }
+            return total, stats_t
+        stats: dict[str, float] = {
             "loss_hb": float(loss_hb.item()),
             "loss_hf": float(loss_hf.item()),
             "loss_next_proprio": float(loss_np.item()),
