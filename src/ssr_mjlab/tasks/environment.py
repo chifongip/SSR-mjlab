@@ -184,17 +184,12 @@ class SsrEnv(ManagerBasedRlEnv):
         a_hist: torch.Tensor,
         depth: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        amp_obs = (
-            a_hist.reshape(self.num_envs, -1).clone()
-            if self.cfg.use_amp
-            else a_hist.reshape(self.num_envs, -1)
-        )
         obs = {
             "proprio": proprio,
             "proprio_history": p_hist.clone(),
             "depth": depth.clone(),
             "privileged": privileged,
-            "amp_obs": amp_obs,
+            "amp_obs": a_hist.reshape(self.num_envs, -1).clone(),
             "amp_frame": amp_frame,
             "terrain_type": self.ssr_curriculum.terrain_types.clone(),
         }
@@ -210,7 +205,7 @@ class SsrEnv(ManagerBasedRlEnv):
 
         if push_history:
             p_hist = self.proprio_history.push(proprio)
-            a_hist = self.amp_history.push(amp_frame) if self.cfg.use_amp else self.amp_history.buffer
+            a_hist = self.amp_history.push(amp_frame)
         else:
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
@@ -431,12 +426,8 @@ class SsrEnv(ManagerBasedRlEnv):
         priv_pre = compute_privileged_state(self, proprio_clean_pre)
         amp_frame_pre = compute_amp_frame(self, proprio_clean_pre, priv_pre)
         p_hist = self.proprio_history.push(proprio_pre)
-        if self.cfg.use_amp:
-            a_hist = self.amp_history.push(amp_frame_pre)
-            amp_obs_pre = a_hist.reshape(self.num_envs, -1).clone()
-        else:
-            a_hist = self.amp_history.buffer
-            amp_obs_pre = a_hist.reshape(self.num_envs, -1)
+        a_hist = self.amp_history.push(amp_frame_pre)
+        amp_obs_pre = a_hist.reshape(self.num_envs, -1).clone()
         t_types_pre = self.ssr_curriculum.terrain_types.clone()
 
         if self.cfg.use_amp and self.amp_style_fn is not None:
@@ -519,13 +510,11 @@ class SsrEnv(ManagerBasedRlEnv):
                 priv_post = compute_privileged_state(self, proprio_clean_post)
                 amp_frame_post = compute_amp_frame(self, proprio_clean_post, priv_post)
                 self.proprio_history.buffer[:, -1] = proprio_post
-                if self.cfg.use_amp:
-                    self.amp_history.buffer[:, -1] = amp_frame_post
+                self.amp_history.buffer[:, -1] = amp_frame_post
                 proprio_out, priv_out, amp_frame_out = proprio_post, priv_post, amp_frame_post
                 if len(reset_ids) > 0:
                     self.proprio_history.reset(reset_ids, proprio_post)
-                    if self.cfg.use_amp:
-                        self.amp_history.reset(reset_ids, amp_frame_post)
+                    self.amp_history.reset(reset_ids, amp_frame_post)
             else:
                 if len(reset_ids) > 0:
                     self.ssr_curriculum.update_live_tile_metadata(
@@ -557,12 +546,10 @@ class SsrEnv(ManagerBasedRlEnv):
 
                 if pushed_ids is not None and len(pushed_ids) > 0:
                     self.proprio_history.buffer[pushed_ids, -1] = proprio_out[pushed_ids]
-                    if self.cfg.use_amp:
-                        self.amp_history.buffer[pushed_ids, -1] = amp_frame_out[pushed_ids]
+                    self.amp_history.buffer[pushed_ids, -1] = amp_frame_out[pushed_ids]
                 if len(reset_ids) > 0:
                     self.proprio_history.reset(reset_ids, proprio_out)
-                    if self.cfg.use_amp:
-                        self.amp_history.reset(reset_ids, amp_frame_out)
+                    self.amp_history.reset(reset_ids, amp_frame_out)
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
         else:
