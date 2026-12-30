@@ -185,9 +185,13 @@ class SsrTrainer:
                             gru_h,
                             priv,
                         )
-                        robot = self.env.scene["robot"]
-                        root_pos_t = robot.data.root_link_pos_w.clone()
-                        root_quat_t = robot.data.root_link_quat_w.clone()
+                        if hasattr(self.env, "root_pos_w"):
+                            root_pos_t = self.env.root_pos_w.clone()
+                            root_quat_t = self.env.root_quat_w.clone()
+                        else:
+                            robot = self.env.scene["robot"]
+                            root_pos_t = robot.data.root_link_pos_w.clone()
+                            root_quat_t = robot.data.root_link_quat_w.clone()
 
                     next_obs, rewards, dones, extras = self.env.step(
                         actions, imagined_mu_b=mu_b, imagined_sigma=sigma

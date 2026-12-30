@@ -81,6 +81,8 @@ def push_robots_interval(env, env_ids: torch.Tensor) -> None:
     vel[:, :2] += torch.empty(len(env_ids), 2, device=env.device).uniform_(-0.4, 0.4)
     robot.write_root_link_velocity_to_sim(vel, env_ids=env_ids)
     env._cvel_dirty = True
+    prev = getattr(env, "_pushed_env_ids", None)
+    env._pushed_env_ids = env_ids if prev is None else torch.cat([prev, env_ids])
 
 
 def configure_ssr_randomization(events: dict[str, EventTermCfg]) -> None:

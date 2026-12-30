@@ -5,8 +5,11 @@ from __future__ import annotations
 import copy
 from typing import TYPE_CHECKING
 
+import mujoco_warp as mjwarp
 import torch
+import warp as wp
 from mjlab.envs import ManagerBasedRlEnv
+from mjlab.utils.lab_api.math import quat_from_matrix
 
 if TYPE_CHECKING:
     from mjlab.viewer.debug_visualizer import DebugVisualizer
@@ -27,6 +30,7 @@ from ssr_mjlab.tasks.observations import (
     compute_amp_frame,
     compute_privileged_state,
     compute_proprio_pair,
+    make_privileged_core_fn,
 )
 from ssr_mjlab.tasks.rewards import SsrRewardComputer
 from ssr_mjlab.tasks.terminations import compute_terminations
@@ -72,6 +76,7 @@ class SsrEnv(ManagerBasedRlEnv):
             device=self.device,
             step_dt=self.step_dt,
             use_amp=self.cfg.use_amp,
+            compile_kernels=self.cfg.compile_env_kernels,
         )
         self.proprio_history = RollingFrameHistory(
             self.num_envs, self.cfg.proprio_history_len, 72, device=self.device
@@ -93,6 +98,24 @@ class SsrEnv(ManagerBasedRlEnv):
         if tuple(hs_names) != HAND_PALM_SITE_NAMES:
             raise ValueError(f"Expected hand sites {HAND_PALM_SITE_NAMES}, got {hs_names}")
         self.hand_site_ids = torch.tensor(hs_ids, dtype=torch.long, device=self.device)
+
+        # Direct global sim.data indices bypass mjlab EntityData.site_pos_w's quat_from_matrix overhead
+        self._root_world_body_id = int(robot.indexing.root_body_id)
+        self._foot_world_site_ids = robot.indexing.site_ids[self.foot_site_ids].to(
+            device=self.device, dtype=torch.long
+        )
+        self._hand_world_site_ids = robot.indexing.site_ids[self.hand_site_ids].to(
+            device=self.device, dtype=torch.long
+        )
+        self._foot_world_body_ids = self.sim.model.site_bodyid[
+            self._foot_world_site_ids
+        ].to(device=self.device, dtype=torch.long)
+        self._priv_core_fn = make_privileged_core_fn(
+            compile_kernel=bool(
+                self.cfg.compile_env_kernels and torch.device(self.device).type == "cuda"
+            )
+        )
+        self._pushed_env_ids: torch.Tensor | None = None
 
         # Canonical right-first order into foot_contacts sensor output
         foot_sensor = self.scene["foot_contacts"]
@@ -161,12 +184,17 @@ class SsrEnv(ManagerBasedRlEnv):
         a_hist: torch.Tensor,
         depth: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        amp_obs = (
+            a_hist.reshape(self.num_envs, -1).clone()
+            if self.cfg.use_amp
+            else a_hist.reshape(self.num_envs, -1)
+        )
         obs = {
             "proprio": proprio,
             "proprio_history": p_hist.clone(),
             "depth": depth.clone(),
             "privileged": privileged,
-            "amp_obs": a_hist.reshape(self.num_envs, -1).clone(),
+            "amp_obs": amp_obs,
             "amp_frame": amp_frame,
             "terrain_type": self.ssr_curriculum.terrain_types.clone(),
         }
@@ -182,16 +210,55 @@ class SsrEnv(ManagerBasedRlEnv):
 
         if push_history:
             p_hist = self.proprio_history.push(proprio)
-            a_hist = self.amp_history.push(amp_frame)
+            a_hist = self.amp_history.push(amp_frame) if self.cfg.use_amp else self.amp_history.buffer
         else:
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
 
         return self._assemble_obs(proprio, privileged, amp_frame, p_hist, a_hist, depth)
 
+    def _forward_kinematics(self) -> None:
+        """Refresh kinematics + com_pos + com_vel without running collision detection or solver."""
+        if self.terrain_broadphase is not None:
+            self.terrain_broadphase.forward_kinematics()
+            return
+        with wp.ScopedDevice(self.sim.wp_device):
+            mjwarp.kinematics(self.sim.wp_model, self.sim.wp_data)
+            mjwarp.com_pos(self.sim.wp_model, self.sim.wp_data)
+            mjwarp.com_vel(self.sim.wp_model, self.sim.wp_data)
+        self.sim._notify_data_changed()
+
+    @property
+    def root_pos_w(self) -> torch.Tensor:
+        return self.sim.data.xpos[:, self._root_world_body_id]
+
+    @property
+    def root_quat_w(self) -> torch.Tensor:
+        return self.sim.data.xquat[:, self._root_world_body_id]
+
     @property
     def foot_sole_pos_w(self) -> torch.Tensor:
-        return self.scene["robot"].data.site_pos_w[:, self.foot_site_ids, :]
+        return self.sim.data.site_xpos[:, self._foot_world_site_ids, :]
+
+    @property
+    def hand_palm_pos_w(self) -> torch.Tensor:
+        return self.sim.data.site_xpos[:, self._hand_world_site_ids, :]
+
+    @property
+    def foot_sole_xmat_w(self) -> torch.Tensor:
+        return self.sim.data.site_xmat[:, self._foot_world_site_ids, :]
+
+    @property
+    def foot_sole_yaw(self) -> torch.Tensor:
+        xmat = self.foot_sole_xmat_w
+        return torch.atan2(xmat[..., 1, 0], xmat[..., 0, 0])
+
+    @property
+    def foot_sole_vel_w(self) -> torch.Tensor:
+        cvel = self.sim.data.cvel[:, self._foot_world_body_ids, :]
+        subtree_com = self.sim.data.subtree_com[:, self._root_world_body_id].unsqueeze(1)
+        offset = subtree_com - self.foot_sole_pos_w
+        return cvel[..., 3:6] - torch.cross(cvel[..., 0:3], offset, dim=-1)
 
     def _place_envs_on_tiles(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
@@ -302,8 +369,8 @@ class SsrEnv(ManagerBasedRlEnv):
         self.extras["log"] = {}
         robot = self.scene["robot"]
         # Capture pre-step (step t) root pose to align imagined foothold projections with storage targets
-        pre_step_root_pos_w = robot.data.root_link_pos_w.clone()
-        pre_step_root_quat_w = robot.data.root_link_quat_w.clone()
+        pre_step_root_pos_w = self.root_pos_w.clone()
+        pre_step_root_quat_w = self.root_quat_w.clone()
 
         self.action_manager.process_action(action.to(self.device))
         for _ in range(self.cfg.decimation):
@@ -315,16 +382,19 @@ class SsrEnv(ManagerBasedRlEnv):
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
-        self.sim.forward()
+        if self.cfg.use_kinematics_post_step:
+            self._forward_kinematics()
+        else:
+            self.sim.forward()
 
         jctrl = self.action_manager.get_term("joint_control")
-        self.ssr_curriculum.update_live_tile_metadata(robot.data.root_link_pos_w[:, :2])
+        self.ssr_curriculum.update_live_tile_metadata(self.root_pos_w[:, :2])
         self.ssr_curriculum.accumulate_expected_distance(
             self.ssr_commands.world_fwd_speed, self.step_dt
         )
         self.ssr_commands.update(
             self.step_dt,
-            robot.data.root_link_quat_w,
+            self.root_quat_w,
             self.ssr_curriculum.terrain_types,
             self.ssr_curriculum.omnidirectional_mask,
             slope_sign_lock=self.ssr_curriculum.spawn_dir,
@@ -361,8 +431,12 @@ class SsrEnv(ManagerBasedRlEnv):
         priv_pre = compute_privileged_state(self, proprio_clean_pre)
         amp_frame_pre = compute_amp_frame(self, proprio_clean_pre, priv_pre)
         p_hist = self.proprio_history.push(proprio_pre)
-        a_hist = self.amp_history.push(amp_frame_pre)
-        amp_obs_pre = a_hist.reshape(self.num_envs, -1).clone()
+        if self.cfg.use_amp:
+            a_hist = self.amp_history.push(amp_frame_pre)
+            amp_obs_pre = a_hist.reshape(self.num_envs, -1).clone()
+        else:
+            a_hist = self.amp_history.buffer
+            amp_obs_pre = a_hist.reshape(self.num_envs, -1)
         t_types_pre = self.ssr_curriculum.terrain_types.clone()
 
         if self.cfg.use_amp and self.amp_style_fn is not None:
@@ -379,12 +453,10 @@ class SsrEnv(ManagerBasedRlEnv):
         term_keys = list(reward_terms.keys())
         term_means = torch.stack([reward_terms[k] for k in term_keys]).mean(dim=-1).tolist()
         self.extras["reward_terms"] = dict(zip(term_keys, term_means))
-        self.extras["pre_reset_root_pos_w"] = robot.data.root_link_pos_w.clone()
-        self.extras["pre_reset_root_quat_w"] = robot.data.root_link_quat_w.clone()
+        self.extras["pre_reset_root_pos_w"] = self.root_pos_w.clone()
+        self.extras["pre_reset_root_quat_w"] = self.root_quat_w.clone()
         self.extras["pre_reset_foot_sole_pos_w"] = self.foot_sole_pos_w.clone()
-        self.extras["pre_reset_foot_site_quat_w"] = robot.data.site_quat_w[
-            :, self.foot_site_ids, :
-        ].clone()
+        self.extras["pre_reset_foot_site_quat_w"] = quat_from_matrix(self.foot_sole_xmat_w)
         self.extras["pre_reset_foot_contact"] = self.foot_contacts_binary.clone()
         self.extras["pre_reset_foot_contact_forces_w"] = self.foot_contact_forces_w.clone()
         self.extras["foothold_stance_rho"] = self.ssr_rewards.last_rho_stance.clone()
@@ -402,6 +474,7 @@ class SsrEnv(ManagerBasedRlEnv):
 
         # Apply interval randomization (e.g. random pushes) and process resets AFTER pre-reset metrics
         self._cvel_dirty = False
+        self._pushed_env_ids = None
         for mode in ("step", "interval"):
             if mode in self.event_manager.available_modes:
                 self.event_manager.apply(mode=mode, dt=self.step_dt)
@@ -411,7 +484,7 @@ class SsrEnv(ManagerBasedRlEnv):
         if len(reset_ids) > 0:
             self.ssr_curriculum.update_on_reset(
                 reset_ids,
-                robot.data.root_link_pos_w[:, 0],
+                self.root_pos_w[:, 0],
                 self.ssr_commands.world_fwd_speed,
                 self.episode_length_buf.to(torch.float32) * self.step_dt,
                 tile_length=self.cfg.terrain_cfg.tile_length,
@@ -421,40 +494,75 @@ class SsrEnv(ManagerBasedRlEnv):
 
         if len(reset_ids) > 0 or self._cvel_dirty:
             was_cvel_dirty = self._cvel_dirty
-            if self.terrain_broadphase is not None:
-                self.terrain_broadphase.forward_after_reset()
-            else:
-                self.sim.forward()
+            pushed_ids = self._pushed_env_ids
+            # Reset spawn is 1.33 cm above ground (zero contacts) and push only changes qvel[:2]:
+            # kinematics + com_pos + com_vel refreshes all derived poses/velocities with zero solver cost.
+            self._forward_kinematics()
             self._cvel_dirty = False
+            self._pushed_env_ids = None
 
             if len(reset_ids) > 0:
-                self.ssr_curriculum.update_live_tile_metadata(robot.data.root_link_pos_w[:, :2])
-                self.ssr_commands.update(
-                    0.0,
-                    robot.data.root_link_quat_w,
-                    self.ssr_curriculum.terrain_types,
-                    self.ssr_curriculum.omnidirectional_mask,
-                )
-                self._update_foot_contacts()
+                self.foot_contacts_binary[reset_ids] = False
+                self.foot_contact_forces_w[reset_ids] = 0.0
 
-            proprio_post, proprio_clean_post = compute_proprio_pair(self)
-            priv_post = compute_privileged_state(self, proprio_clean_post)
-            amp_frame_post = compute_amp_frame(self, proprio_clean_post, priv_post)
-            if was_cvel_dirty:
-                # An interval push changed base velocity cvel on active envs; update newest frame
+            if was_cvel_dirty and pushed_ids is None:
+                # Fallback for manual _cvel_dirty flag override (e.g. unit tests)
+                if len(reset_ids) > 0:
+                    self.ssr_curriculum.update_live_tile_metadata(self.root_pos_w[:, :2])
+                    self.ssr_commands.update(
+                        0.0,
+                        self.root_quat_w,
+                        self.ssr_curriculum.terrain_types,
+                        self.ssr_curriculum.omnidirectional_mask,
+                    )
+                proprio_post, proprio_clean_post = compute_proprio_pair(self)
+                priv_post = compute_privileged_state(self, proprio_clean_post)
+                amp_frame_post = compute_amp_frame(self, proprio_clean_post, priv_post)
                 self.proprio_history.buffer[:, -1] = proprio_post
-                self.amp_history.buffer[:, -1] = amp_frame_post
+                if self.cfg.use_amp:
+                    self.amp_history.buffer[:, -1] = amp_frame_post
                 proprio_out, priv_out, amp_frame_out = proprio_post, priv_post, amp_frame_post
+                if len(reset_ids) > 0:
+                    self.proprio_history.reset(reset_ids, proprio_post)
+                    if self.cfg.use_amp:
+                        self.amp_history.reset(reset_ids, amp_frame_post)
             else:
+                if len(reset_ids) > 0:
+                    self.ssr_curriculum.update_live_tile_metadata(
+                        self.root_pos_w[reset_ids, :2], env_ids=reset_ids
+                    )
+                    self.ssr_commands.update_subset(
+                        reset_ids,
+                        self.root_quat_w[reset_ids],
+                        self.ssr_curriculum.omnidirectional_mask[reset_ids],
+                    )
+                if pushed_ids is not None and len(pushed_ids) > 0:
+                    dirty_ids = (
+                        pushed_ids
+                        if len(reset_ids) == 0
+                        else torch.unique(torch.cat([reset_ids, pushed_ids]))
+                    )
+                else:
+                    dirty_ids = reset_ids
+                proprio_sub, proprio_clean_sub = compute_proprio_pair(self, env_ids=dirty_ids)
+                priv_sub = compute_privileged_state(self, proprio_clean_sub, env_ids=dirty_ids)
+                amp_sub = compute_amp_frame(self, proprio_clean_sub, priv_sub, env_ids=dirty_ids)
+
                 proprio_out = proprio_pre.clone()
                 priv_out = priv_pre.clone()
                 amp_frame_out = amp_frame_pre.clone()
-                proprio_out[reset_ids] = proprio_post[reset_ids]
-                priv_out[reset_ids] = priv_post[reset_ids]
-                amp_frame_out[reset_ids] = amp_frame_post[reset_ids]
-            if len(reset_ids) > 0:
-                self.proprio_history.reset(reset_ids, proprio_post)
-                self.amp_history.reset(reset_ids, amp_frame_post)
+                proprio_out[dirty_ids] = proprio_sub
+                priv_out[dirty_ids] = priv_sub
+                amp_frame_out[dirty_ids] = amp_sub
+
+                if pushed_ids is not None and len(pushed_ids) > 0:
+                    self.proprio_history.buffer[pushed_ids, -1] = proprio_out[pushed_ids]
+                    if self.cfg.use_amp:
+                        self.amp_history.buffer[pushed_ids, -1] = amp_frame_out[pushed_ids]
+                if len(reset_ids) > 0:
+                    self.proprio_history.reset(reset_ids, proprio_out)
+                    if self.cfg.use_amp:
+                        self.amp_history.reset(reset_ids, amp_frame_out)
             p_hist = self.proprio_history.buffer
             a_hist = self.amp_history.buffer
         else:

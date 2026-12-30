@@ -103,6 +103,7 @@ def main() -> None:
             enable_dr=not args.no_dr,
             use_amp=args.use_amp,
             spatial_broadphase=not args.no_broadphase,
+            compile_env_kernels=not args.no_compile,
             seed=rank_seed,
         )
         env = SsrEnv(env_cfg, device=dist_ctx.device)
