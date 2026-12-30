@@ -774,8 +774,16 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 _, t_norm_td = env.ssr_rewards.compute_locomotion(env)
                 self.assertAlmostEqual(float(t_norm_td["feet_air_time"][0].item()), 0.0, places=5)
 
-            # (b) use_amp=True: pure SSR Table 6 (20 terms, penalize excess air time > 0.4 s at touchdown)
+            # (b) use_amp=True, amp_guardrails=False: pure SSR Table 6 (20 terms, ungated r^s)
+            from ssr_mjlab.tasks.rewards import (
+                AMP_LIN_VEL_FINE_WEIGHT,
+                AMP_SIGMA_V_FINE,
+                AMP_STALL_PENALTY_WEIGHT,
+                AMP_STYLE_GATE_MIN,
+            )
+
             env.ssr_rewards.use_amp = True
+            env.ssr_rewards.amp_guardrails = False
             try:
                 env.ssr_commands.set_fixed_command(0.8, 0.0)
                 env.ssr_commands.update(
@@ -789,6 +797,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
                 _, t_amp_long = env.ssr_rewards.compute_locomotion(env)
                 self.assertEqual(len(t_amp_long), 20)
+                self.assertNotIn("amp_lin_vel_guard", t_amp_long)
                 self.assertAlmostEqual(
                     float(t_amp_long["feet_air_time"][0].item()), -2.0 * 0.15, places=4
                 )
@@ -801,8 +810,173 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                     self.assertAlmostEqual(
                         float(t_amp_norm["feet_air_time"][0].item()), 0.0, places=5
                     )
+
+                # Pure Table 6 mode must keep multiplicative style gate identically 1.0 even when stalled
+                robot.write_root_state_to_sim(stall_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                self.assertTrue(torch.all(env.ssr_rewards.compute_style_gate(env) == 1.0))
+
+                # (c) use_amp=True, amp_guardrails=True: 20 verbatim Table 6 terms + amp_lin_vel_guard + style gate
+                env.ssr_rewards.amp_guardrails = True
+
+                # Full forward tracking (v_x=0.8, cmd=[0.8, 0, 0]): lin_progress=1.0 -> zero stall penalty, gate=1.0
+                robot.write_root_state_to_sim(base_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+                env.ssr_rewards.prev_contacts[:] = torch.tensor([False, True], device=device)
+                env.ssr_rewards.feet_air_time[:] = torch.tensor([0.55, 0.0], device=device)
+                env.foot_contacts_binary[:] = torch.tensor([True, True], device=device)
+                _, t_guard_full = env.ssr_rewards.compute_locomotion(env)
+                self.assertEqual(len(t_guard_full), 21)
+                self.assertIn("amp_lin_vel_guard", t_guard_full)
+                for no_amp_key in (
+                    "no_amp_lin_vel_fine",
+                    "no_amp_joint_posture",
+                    "no_amp_upper_body_vel",
+                    "no_amp_foot_clearance",
+                ):
+                    self.assertNotIn(no_amp_key, t_guard_full)
+                self.assertAlmostEqual(
+                    float(t_guard_full["feet_air_time"][0].item()), -2.0 * 0.15, places=4
+                )
+                self.assertAlmostEqual(
+                    float(t_guard_full["amp_lin_vel_guard"][0].item()),
+                    AMP_LIN_VEL_FINE_WEIGHT,
+                    places=5,
+                )
+                self.assertAlmostEqual(
+                    float(env.ssr_rewards.compute_style_gate(env)[0].item()), 1.0, places=5
+                )
+
+                # Moderate forward progress (v_x=0.45, cmd=0.8 -> lin_progress=0.5625 >= 0.50): zero stall penalty
+                mid_state = base_state.clone()
+                mid_state[:, 7] = 0.45
+                robot.write_root_state_to_sim(mid_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                _, t_guard_mid = env.ssr_rewards.compute_locomotion(env)
+                expected_mid_guard = AMP_LIN_VEL_FINE_WEIGHT * math.exp(
+                    -((0.45 - 0.8) ** 2) / AMP_SIGMA_V_FINE
+                )
+                self.assertAlmostEqual(
+                    float(t_guard_mid["amp_lin_vel_guard"][0].item()),
+                    expected_mid_guard,
+                    places=5,
+                )
+                expected_mid_gate = AMP_STYLE_GATE_MIN + (1.0 - AMP_STYLE_GATE_MIN) * (0.45 / 0.8)
+                self.assertAlmostEqual(
+                    float(env.ssr_rewards.compute_style_gate(env)[0].item()),
+                    expected_mid_gate,
+                    places=5,
+                )
+
+                # Stalled under forward cmd (v_x=0.0, cmd=[0.8, 0, 0]): full -0.60 stall penalty, gate=0.25
+                robot.write_root_state_to_sim(stall_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                _, t_guard_stall = env.ssr_rewards.compute_locomotion(env)
+                expected_stall_guard = (
+                    AMP_LIN_VEL_FINE_WEIGHT * math.exp(-(0.8 ** 2) / AMP_SIGMA_V_FINE)
+                    - AMP_STALL_PENALTY_WEIGHT
+                )
+                self.assertAlmostEqual(
+                    float(t_guard_stall["amp_lin_vel_guard"][0].item()),
+                    expected_stall_guard,
+                    places=5,
+                )
+                self.assertAlmostEqual(
+                    float(env.ssr_rewards.compute_style_gate(env)[0].item()),
+                    AMP_STYLE_GATE_MIN,
+                    places=5,
+                )
+
+                # Pure in-place turning (cmd=[0, 0, 0.8], omega_z=0.8): zero stall penalty, gate=1.0
+                robot.write_root_state_to_sim(turn_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.8], device=device)
+                _, t_guard_turn = env.ssr_rewards.compute_locomotion(env)
+                self.assertAlmostEqual(
+                    float(t_guard_turn["amp_lin_vel_guard"][0].item()),
+                    AMP_LIN_VEL_FINE_WEIGHT,
+                    places=5,
+                )
+                self.assertAlmostEqual(
+                    float(env.ssr_rewards.compute_style_gate(env)[0].item()), 1.0, places=5
+                )
+
+                # Zero command (cmd=[0, 0, 0], v_x=0): preserves natural standing style (gate=1.0, zero stall penalty)
+                robot.write_root_state_to_sim(stall_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                env.ssr_commands.commands[:] = torch.tensor([0.0, 0.0, 0.0], device=device)
+                _, t_guard_zero = env.ssr_rewards.compute_locomotion(env)
+                self.assertAlmostEqual(
+                    float(t_guard_zero["amp_lin_vel_guard"][0].item()),
+                    AMP_LIN_VEL_FINE_WEIGHT,
+                    places=5,
+                )
+                self.assertAlmostEqual(
+                    float(env.ssr_rewards.compute_style_gate(env)[0].item()), 1.0, places=5
+                )
+
+                # Compiled vs eager parity for guarded & pure AMP kernels + compiled style gate on CUDA
+                if torch.cuda.is_available():
+                    from ssr_mjlab.tasks.rewards import SsrRewardComputer
+
+                    robot.write_root_state_to_sim(mid_state)
+                    env.scene.write_data_to_sim()
+                    env.sim.forward()
+                    env.scene.update(dt=0.0)
+                    env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+
+                    for guard_flag in (True, False):
+                        eager_rc = SsrRewardComputer(
+                            env.num_envs,
+                            device=device,
+                            step_dt=env.step_dt,
+                            use_amp=True,
+                            amp_guardrails=guard_flag,
+                            compile_kernels=False,
+                        )
+                        comp_rc = SsrRewardComputer(
+                            env.num_envs,
+                            device=device,
+                            step_dt=env.step_dt,
+                            use_amp=True,
+                            amp_guardrails=guard_flag,
+                            compile_kernels=True,
+                        )
+                        for rc in (eager_rc, comp_rc):
+                            rc.prev_contacts[:] = torch.tensor([False, True], device=device)
+                            rc.feet_air_time[:] = torch.tensor([0.55, 0.0], device=device)
+                        r_eager, t_eager = eager_rc.compute_locomotion(env)
+                        r_comp, t_comp = comp_rc.compute_locomotion(env)
+                        self.assertEqual(set(t_eager.keys()), set(t_comp.keys()))
+                        self.assertTrue(torch.allclose(r_eager, r_comp, atol=1e-5))
+                        for k in t_eager:
+                            self.assertTrue(
+                                torch.allclose(t_eager[k], t_comp[k], atol=1e-5),
+                                f"Compiled/eager mismatch for {k} (amp_guardrails={guard_flag})",
+                            )
+                        self.assertTrue(
+                            torch.allclose(
+                                eager_rc.compute_style_gate(env),
+                                comp_rc.compute_style_gate(env),
+                                atol=1e-5,
+                            )
+                        )
             finally:
                 env.ssr_rewards.use_amp = False
+                env.ssr_rewards.amp_guardrails = True
 
             # 3. Dual-foot average z_ref on non-gap stairs when feet span different step heights
             col_s, lvl_s = pin_env_to_tile(env, "stairs", 5, speed=0.6, jitter=0.0)

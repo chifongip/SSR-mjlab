@@ -64,6 +64,7 @@ class SsrTrainCfg:
 
     # Multi-Discriminator AMP (Sec. 3.4, Table 9 — opt-in via use_amp=True)
     use_amp: bool = False
+    amp_guardrails: bool = True  # Minimal task-alignment guardrails when use_amp=True (false = pure Table 6)
     amp_dataset_dir: str | None = None
     amp_normalize_obs: bool = True
     amp_balanced_sampling: bool = True
@@ -72,8 +73,8 @@ class SsrTrainCfg:
     amp_batch_size: int = 4096  # Global AMP batch size across all DDP ranks (~820/terrain)
     amp_num_updates: int = 2  # World-size-invariant AMP discriminator steps per PPO iteration
     amp_replay_buffer_size: int = 500_000  # Global policy replay buffer capacity (<=0 disables)
-    amp_style_warmup_iters: int = 3000  # Linear ramp iterations for w_style (0 disables warmup)
-    amp_style_warmup_init_weight: float = 0.05  # Initial w_style at iteration 0 during warmup
+    amp_style_warmup_iters: int = 0  # Linear ramp iterations for w_style (0 disables warmup -> Table 6 w_style=0.20)
+    amp_style_warmup_init_weight: float = 0.05  # Initial w_style at iteration 0 when warmup > 0
 
     # Architecture dimensions
     proprio_history_len: int = 5

@@ -62,7 +62,7 @@
    - 主動剔除視覺與幾何排雷出的瑕疵候選：`CMU/141_09`（高抬腿跨高欄 `dz = 0.50 m`）、`CMU/141_08`（寬擺臂離群片 `w_lat = 0.34 m, tilt = 26°`）、`KIT/183 & 423` 部分隱形扶欄杆上樓檔、`KIT/513/upstairs{05,06}`（過度前傾駝背 `15.2°–20.4°`）、`CMU/122`（與 `CMU/83` 完全重複）、`CMU/84/84_19`（實為斜坡而非樓梯）、`CMU/132/132_48`（潛行姿勢）以及 `KIT/12/WalkingStraightBackwards10`（動捕毛刺）。
 2. **為何離線包含 $C_2$ 鏡像檔**：
    - [ppo_ssr.py](../src/ssr_mjlab/learning/ppo_ssr.py#L390-L508) 的 AMP 更新段與 [MotionClipDataset](../src/ssr_mjlab/models/amp.py#L255-L395) 採用非等變 MLP 判別器且不做線上鏡像；預存精確鏡像對可保證 5 地形皆嚴格滿足 `mean_vy = 0.0`、`mean_wz = 0.0`，避免真實人類慣用腳偏置與 SSR 的 $C_2$ 對稱策略訓練衝突。
-   - 訓練時預設啟用 DDP 同步 `AmpObsNormalizer`（每輪以新 rollout 與等量專家樣本更新一次，過濾非有限值）、全域 500k 容量的策略回放緩衝區 [AmpReplayBuffer](../src/ssr_mjlab/models/amp.py#L398-L449)、跨卡不變的判別器更新排程（`amp_num_updates = 2`, 全域 `amp_batch_size = 4096`）以及 `w_s` 3,000-iter 線性預熱（`0.05 → 0.20`，期間判別器與 `critic_style` 自第 0 輪起正常預熱，避免早期判別器過度分離壓抑探索與課程收斂）。
+   - 訓練時預設啟用 DDP 同步 `AmpObsNormalizer`（每輪以新 rollout 與等量專家樣本更新一次，過濾非有限值）、全域 500k 容量的策略回放緩衝區 [AmpReplayBuffer](../src/ssr_mjlab/models/amp.py#L398-L449)、跨卡不變的判別器更新排程（`amp_num_updates = 2`, 全域 `amp_batch_size = 4096`）、自第 0 輪即生效之論文風格權重（`w_s = 0.20`, `amp_style_warmup_iters = 0`，仍保留可選預熱參數）以及預設啟用的極簡任務對齊護欄（`amp_guardrails = True`：Table 6 全部 20 項原式不動、零手工步態項，僅加上乘法任務–風格門控與死區防停滯 `amp_lin_vel_guard` 切斷階前安全站停套利；傳入 `--amp-guardrails false` 可一鍵還原純 Table 6 消融）。
 3. **與原論文 Table 11 的兩項明確工程差異**：
    - **`Slope` 坡度覆蓋**：堅持 100% 實體斜坡動捕（`-5.0° ~ +13.5°`），不對平地做人工傾角旋轉；`15°–20°` 陡坡課程由任務獎勵（`w_locomotion = 1.0`）與物理模擬自然外推。
    - **`Step / Discrete` 適度擴充**：原論文獨立 `Step` 僅約 `5.3 s`；為充分覆蓋 `Discrete` 地形 `5–20 cm` 高度課程，本資料集將 `Step` 擴充為 `6` 段（`59.84 s` 鏡像），結合 `KIT step_stones`（`10–12 cm`）與 `CMU/36` 真實離散木塊（`15–25 cm`），因此 `discrete/`（`192.0 s`）與共用 `Step` 的 `platform/`（`239.3 s`）總時長略高於 Table 11 原值。
@@ -111,5 +111,6 @@ MUJOCO_GL=egl ./mjlab-env.sh run python scripts/visualize_amp_clip.py assets/amp
 ./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
   --num-envs 4096 --max-iterations 20000 \
   --use-amp true --amp-dataset-dir assets/amp_dataset \
-  --log-dir runs/ssr_x2_4gpu_amp --run-name amp_amass_v2
+  --log-dir runs/ssr_x2_4gpu_amp --run-name amp_amass_v3
+# 若需對照 100% 純 Table 6 消融（無任務門控與防停滯護欄），附加：--amp-guardrails false
 ```

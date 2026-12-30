@@ -33,6 +33,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-steps", type=int, default=24, help="Rollout horizon per iteration.")
     parser.add_argument("--use-amp", type=_str_to_bool, default=False, help="Enable 5-terrain AMP (default: false).")
     parser.add_argument(
+        "--amp-guardrails",
+        type=_str_to_bool,
+        default=True,
+        help="Enable minimal AMP task-alignment guardrails (anti-stall + multiplicative r^s gate); false restores pure Table 6 (default: true).",
+    )
+    parser.add_argument(
         "--amp-dataset-dir",
         type=Path,
         default=None,
@@ -43,8 +49,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--amp-batch-size", type=int, default=4096, help="Global AMP discriminator batch size across all ranks (default: 4096).")
     parser.add_argument("--amp-num-updates", type=int, default=2, help="AMP discriminator gradient steps per iteration (default: 2).")
     parser.add_argument("--amp-replay-buffer-size", type=int, default=500_000, help="Global AMP policy replay buffer size across ranks; <=0 disables (default: 500000).")
-    parser.add_argument("--amp-style-warmup-iters", type=int, default=3000, help="Linear warmup iterations for AMP style advantage weight w_s; 0 disables warmup (default: 3000).")
-    parser.add_argument("--amp-style-warmup-init-weight", type=float, default=0.05, help="Initial AMP style advantage weight at iteration 0 during warmup (default: 0.05).")
+    parser.add_argument("--amp-style-warmup-iters", type=int, default=0, help="Linear warmup iterations for AMP style advantage weight w_s; 0 disables warmup (default: 0).")
+    parser.add_argument("--amp-style-warmup-init-weight", type=float, default=0.05, help="Initial AMP style advantage weight at iteration 0 when warmup > 0 (default: 0.05).")
     parser.add_argument("--synthetic-amp", action="store_true", help="Use synthetic AMP clips for testing.")
     parser.add_argument(
         "--log-dir",
@@ -115,6 +121,7 @@ def main() -> None:
             enable_depth=not args.no_depth,
             enable_dr=not args.no_dr,
             use_amp=args.use_amp,
+            amp_guardrails=args.amp_guardrails,
             spatial_broadphase=not args.no_broadphase,
             compile_env_kernels=not args.no_compile,
             seed=rank_seed,
@@ -151,6 +158,7 @@ def main() -> None:
             num_steps_per_iter=args.num_steps,
             max_iterations=args.max_iterations,
             use_amp=args.use_amp,
+            amp_guardrails=args.amp_guardrails,
             amp_dataset_dir=str(resolved_amp_dir) if resolved_amp_dir else None,
             amp_normalize_obs=args.amp_normalize_obs,
             amp_balanced_sampling=args.amp_balanced_sampling,

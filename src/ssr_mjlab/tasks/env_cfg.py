@@ -37,6 +37,7 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     use_kinematics_post_step: bool = True  # Use lightweight kinematics+com_vel graph after decimation (6x->4x solves)
     compile_env_kernels: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
     use_amp: bool = False  # Opt-in via --use-amp true --amp-dataset-dir assets/amp_dataset
+    amp_guardrails: bool = True  # Minimal task-alignment guardrails when use_amp=True (false = pure Table 6)
     proprio_history_len: int = 5
     amp_history_len: int = 5
     contact_force_threshold_n: float = 1.0
@@ -55,6 +56,7 @@ def make_ssr_env_cfg(
     enable_dr: bool = True,
     enable_proprio_noise: bool = False,
     use_amp: bool = False,
+    amp_guardrails: bool = True,
     spatial_broadphase: bool = True,
     use_kinematics_post_step: bool = True,
     compile_env_kernels: bool = False,
@@ -139,6 +141,7 @@ def make_ssr_env_cfg(
         use_kinematics_post_step=use_kinematics_post_step,
         compile_env_kernels=compile_env_kernels,
         use_amp=use_amp,
+        amp_guardrails=amp_guardrails,
     )
     if enable_dr:
         configure_ssr_randomization(cfg.events)

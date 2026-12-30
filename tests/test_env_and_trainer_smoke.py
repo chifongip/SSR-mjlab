@@ -24,6 +24,7 @@ from ssr_mjlab.learning.distributed import (
 from ssr_mjlab.models.amp import make_synthetic_amp_dataset
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.robots.x2_ultra.config import NUM_ACTIONS
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
 from ssr_mjlab.terrains import SsrTerrainCfg
 
@@ -480,8 +481,17 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 amp_hist = amp_trainer.train(max_iterations=2)
                 self.assertIn("loss_amp", amp_hist[-1])
                 self.assertTrue(torch.isfinite(torch.tensor(amp_hist[-1]["loss_amp"])))
-                self.assertAlmostEqual(amp_hist[0]["amp/w_style"], 0.05, places=6)
-                self.assertGreater(amp_hist[1]["amp/w_style"], amp_hist[0]["amp/w_style"])
+                self.assertTrue(amp_env.cfg.amp_guardrails)
+                self.assertAlmostEqual(amp_hist[0]["amp/w_style"], 0.20, places=6)
+                self.assertAlmostEqual(amp_hist[1]["amp/w_style"], 0.20, places=6)
+                # Verify multiplicative style gating is applied in SsrEnv.step()
+                amp_env.amp_style_fn = lambda _obs, _tt: torch.ones(amp_env.num_envs, device=device)
+                amp_env.ssr_commands.commands[:] = torch.tensor([0.8, 0.0, 0.0], device=device)
+                _, amp_r_step, _, amp_extras = amp_env.step(torch.zeros(8, NUM_ACTIONS, device=device))
+                self.assertEqual(len(amp_extras["reward_terms"]), 21)
+                self.assertIn("amp_lin_vel_guard", amp_extras["reward_terms"])
+                self.assertTrue(torch.all(amp_r_step["style"] >= 0.25 * amp_env.step_dt - 1e-6))
+                self.assertTrue(torch.all(amp_r_step["style"] <= 1.0 * amp_env.step_dt + 1e-6))
                 amp_trainer.close()
             finally:
                 amp_env.close()
@@ -1224,6 +1234,16 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             with self.assertRaises(ValueError):
                 SsrTrainer(env_noamp, tcfg_amp, ctx, amp_dataset=ds)
 
+            # 2b) env.cfg.amp_guardrails != train_cfg.amp_guardrails with use_amp=True must fail fast
+            mock_cfg_amp_noguard = type(
+                "MockCfg", (), {"depth_cfg": mock_depth, "use_amp": True, "amp_guardrails": False}
+            )()
+            env_amp_noguard = type(
+                "MockEnv", (), {"num_envs": 4, "ssr_curriculum": mock_cur, "cfg": mock_cfg_amp_noguard}
+            )()
+            with self.assertRaises(ValueError):
+                SsrTrainer(env_amp_noguard, tcfg_amp, ctx, amp_dataset=ds)
+
             # 3) AMP update with injected NaN row keeps normalizer & weights finite + checkpoint round-trip
             trainer = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
             try:
@@ -1303,8 +1323,9 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
 
     def test_amp_defaults_and_style_weight_warmup_schedule(self) -> None:
         default_cfg = SsrTrainCfg()
+        self.assertTrue(default_cfg.amp_guardrails)
         self.assertEqual(default_cfg.amp_num_updates, 2)
-        self.assertEqual(default_cfg.amp_style_warmup_iters, 3000)
+        self.assertEqual(default_cfg.amp_style_warmup_iters, 0)
         self.assertAlmostEqual(default_cfg.amp_style_warmup_init_weight, 0.05, places=6)
         self.assertAlmostEqual(default_cfg.w_style, 0.2, places=6)
 
@@ -1345,32 +1366,50 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             finally:
                 t_noamp.close()
 
-            # 2) use_amp=True -> linear ramp 0.05 -> 0.20 over 3000 iters + resume continuity
+            # 2) use_amp=True default (amp_style_warmup_iters=0) -> immediate Table 6 w_style=0.20 from iter 0
             env_amp = type(
                 "MockEnv",
                 (),
                 {
                     "num_envs": 4,
                     "ssr_curriculum": mock_cur,
-                    "cfg": type("MockCfg", (), {"depth_cfg": mock_depth, "use_amp": True})(),
+                    "cfg": type(
+                        "MockCfg", (), {"depth_cfg": mock_depth, "use_amp": True, "amp_guardrails": True}
+                    )(),
                 },
             )()
-            tcfg_amp = SsrTrainCfg(
+            tcfg_default_amp = SsrTrainCfg(
                 num_envs=4, num_steps_per_iter=2, use_amp=True, log_dir=tmp
             )
-            t_amp = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+            t_default = SsrTrainer(env_amp, tcfg_default_amp, ctx, amp_dataset=ds)
             try:
-                self.assertAlmostEqual(t_amp.effective_style_weight(0), 0.05, places=6)
-                self.assertAlmostEqual(t_amp.effective_style_weight(1500), 0.125, places=6)
-                self.assertAlmostEqual(t_amp.effective_style_weight(3000), 0.20, places=6)
-                self.assertAlmostEqual(t_amp.effective_style_weight(10000), 0.20, places=6)
+                for it in (0, 1500, 3000, 10000):
+                    self.assertAlmostEqual(t_default.effective_style_weight(it), 0.20, places=6)
+            finally:
+                t_default.close()
+
+            # 3) Optional explicit warmup (amp_style_warmup_iters=3000) -> linear ramp 0.05 -> 0.20 + resume continuity
+            tcfg_warm = SsrTrainCfg(
+                num_envs=4,
+                num_steps_per_iter=2,
+                use_amp=True,
+                amp_style_warmup_iters=3000,
+                amp_style_warmup_init_weight=0.05,
+                log_dir=tmp,
+            )
+            t_warm = SsrTrainer(env_amp, tcfg_warm, ctx, amp_dataset=ds)
+            try:
+                self.assertAlmostEqual(t_warm.effective_style_weight(0), 0.05, places=6)
+                self.assertAlmostEqual(t_warm.effective_style_weight(1500), 0.125, places=6)
+                self.assertAlmostEqual(t_warm.effective_style_weight(3000), 0.20, places=6)
+                self.assertAlmostEqual(t_warm.effective_style_weight(10000), 0.20, places=6)
 
                 # Checkpoint resume continuity at iteration 1500
-                t_amp.iteration = 1500
+                t_warm.iteration = 1500
                 ckpt = Path(tmp) / "warmup_ckpt.pt"
-                t_amp.save_checkpoint(ckpt)
+                t_warm.save_checkpoint(ckpt)
 
-                t_resumed = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+                t_resumed = SsrTrainer(env_amp, tcfg_warm, ctx, amp_dataset=ds)
                 try:
                     t_resumed.load_checkpoint(ckpt)
                     self.assertEqual(t_resumed.iteration, 1500)
@@ -1380,17 +1419,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 finally:
                     t_resumed.close()
             finally:
-                t_amp.close()
-
-            # 3) amp_style_warmup_iters=0 disables warmup immediately
-            tcfg_nowarm = SsrTrainCfg(
-                num_envs=4, num_steps_per_iter=2, use_amp=True, amp_style_warmup_iters=0, log_dir=tmp
-            )
-            t_nowarm = SsrTrainer(env_amp, tcfg_nowarm, ctx, amp_dataset=ds)
-            try:
-                self.assertAlmostEqual(t_nowarm.effective_style_weight(0), 0.20, places=6)
-            finally:
-                t_nowarm.close()
+                t_warm.close()
 
 
 if __name__ == "__main__":

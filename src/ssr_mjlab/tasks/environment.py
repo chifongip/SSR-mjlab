@@ -76,6 +76,7 @@ class SsrEnv(ManagerBasedRlEnv):
             device=self.device,
             step_dt=self.step_dt,
             use_amp=self.cfg.use_amp,
+            amp_guardrails=self.cfg.amp_guardrails,
             compile_kernels=self.cfg.compile_env_kernels,
         )
         self.proprio_history = RollingFrameHistory(
@@ -431,7 +432,8 @@ class SsrEnv(ManagerBasedRlEnv):
         t_types_pre = self.ssr_curriculum.terrain_types.clone()
 
         if self.cfg.use_amp and self.amp_style_fn is not None:
-            r_s = self.amp_style_fn(amp_obs_pre, self.ssr_curriculum.terrain_types)
+            raw_r_s = self.amp_style_fn(amp_obs_pre, self.ssr_curriculum.terrain_types)
+            r_s = raw_r_s * self.ssr_rewards.compute_style_gate(self)
         else:
             r_s = torch.zeros(self.num_envs, device=self.device)
 

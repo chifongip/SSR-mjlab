@@ -50,6 +50,16 @@ class SsrTrainer:
             raise ValueError(
                 f"AMP configuration mismatch: env.cfg.use_amp={env_cfg.use_amp} != train_cfg.use_amp={cfg.use_amp}"
             )
+        if (
+            cfg.use_amp
+            and env_cfg is not None
+            and hasattr(env_cfg, "amp_guardrails")
+            and bool(env_cfg.amp_guardrails) != bool(cfg.amp_guardrails)
+        ):
+            raise ValueError(
+                f"AMP guardrails mismatch: env.cfg.amp_guardrails={env_cfg.amp_guardrails} "
+                f"!= train_cfg.amp_guardrails={cfg.amp_guardrails}"
+            )
         if cfg.use_amp and amp_dataset is None:
             raise ValueError(
                 "SsrTrainer with use_amp=True requires a non-None amp_dataset."

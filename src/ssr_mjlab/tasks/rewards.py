@@ -39,6 +39,10 @@ _LOC_KEYS_AMP: tuple[str, ...] = (
     "feet_stumble",
     "feet_lateral_distance",
 )
+_LOC_KEYS_AMP_GUARDED: tuple[str, ...] = (
+    *_LOC_KEYS_AMP,
+    "amp_lin_vel_guard",
+)
 _LOC_KEYS_NO_AMP: tuple[str, ...] = (
     *_LOC_KEYS_AMP,
     "no_amp_lin_vel_fine",
@@ -78,6 +82,13 @@ TARGET_BASE_HEIGHT: float = 0.64
 TARGET_AIR_TIME: float = 0.4
 MIN_FEET_DISTANCE_Y: float = 0.22
 SUPPORT_EPS_H: float = 0.03
+
+# Minimal task-alignment guardrails under use_amp=True (active when amp_guardrails=True; zero handcrafted gait terms)
+AMP_LIN_VEL_FINE_WEIGHT: float = 0.30
+AMP_SIGMA_V_FINE: float = 0.08
+AMP_STALL_RATIO_DEADBAND: float = 0.50
+AMP_STALL_PENALTY_WEIGHT: float = 0.60
+AMP_STYLE_GATE_MIN: float = 0.25
 
 # Conditional No-AMP proxy guidance constants (active ONLY when use_amp=False)
 NO_AMP_AIR_TIME_MIN: float = 0.12  # rejects 0.06-0.10 s uneven bunny-hop landings & 5 Hz shuffling with zero 0+ moat
@@ -140,9 +151,46 @@ def build_gaussian_quadrature_5x5(
     return offsets, w
 
 
+def _compute_motion_progress(
+    v_b: torch.Tensor, omega_b: torch.Tensor, cmd: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute C2-symmetric command-aligned linear & overall motion progress in [0, 1]."""
+    cmd_lin_norm = cmd[:, :2].norm(dim=-1)
+    has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
+    v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
+    lin_progress = (v_proj / cmd_lin_norm.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+    wz_abs = cmd[:, 2].abs()
+    wz_proj = (omega_b[:, 2] * cmd[:, 2]) / wz_abs.clamp(min=1e-6)
+    yaw_progress = (wz_proj / wz_abs.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
+    move_progress = torch.where(has_lin_cmd, lin_progress, yaw_progress)
+    return has_lin_cmd, lin_progress, move_progress
+
+
+def _style_gate_core(
+    root_pos_w: torch.Tensor,
+    root_quat_w: torch.Tensor,
+    root_subtree_com_w: torch.Tensor,
+    root_cvel_w: torch.Tensor,
+    cmd: torch.Tensor,
+) -> torch.Tensor:
+    root_lin_vel_w = root_cvel_w[:, 3:6] - torch.cross(
+        root_cvel_w[:, 0:3], root_subtree_com_w - root_pos_w, dim=-1
+    )
+    v_b = _quat_rotate_inv(root_quat_w, root_lin_vel_w)
+    omega_b = _quat_rotate_inv(root_quat_w, root_cvel_w[:, 0:3])
+    is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
+    _, _, move_progress = _compute_motion_progress(v_b, omega_b, cmd)
+    return torch.where(
+        is_zero_cmd,
+        torch.ones_like(move_progress),
+        AMP_STYLE_GATE_MIN + (1.0 - AMP_STYLE_GATE_MIN) * move_progress,
+    )
+
+
 def _locomotion_core_impl(
     *,
     use_amp: bool,
+    amp_guardrails: bool = False,
     step_dt: float,
     q: torch.Tensor,
     dq: torch.Tensor,
@@ -261,24 +309,39 @@ def _locomotion_core_impl(
         air_excess = (feet_air_time - TARGET_AIR_TIME).clamp(min=0.0) * first_contact
         t_air = -2.0 * air_excess.sum(dim=-1)
         t_lat = 0.08 * lat_exp
-        term_stack = torch.stack(
-            (
-                t_lin_vel, t_ang_vel, t_orient, t_ang_xy, t_height,
-                t_act_rate, t_smooth, t_dof_vel, t_dof_trq, t_dof_dev,
-                t_pos_lim, t_vel_lim, t_trq_lim, t_stand, t_single,
-                t_impact, t_slip, t_air, t_stumble, t_lat,
-            ),
-            dim=0,
-        )
+        if amp_guardrails:
+            # Minimal task-alignment guardrail (strictly C2 mirror-invariant, zero penalty when lin_progress >= 0.50)
+            has_lin_cmd, lin_progress, _ = _compute_motion_progress(v_b, omega_b, cmd)
+            stall_deficit = (
+                (AMP_STALL_RATIO_DEADBAND - lin_progress) / AMP_STALL_RATIO_DEADBAND
+            ).clamp(min=0.0) * has_lin_cmd.to(torch.float32)
+            t_amp_guard = (
+                AMP_LIN_VEL_FINE_WEIGHT
+                * torch.exp(-((v_b[:, :2] - cmd[:, :2]) ** 2).sum(dim=-1) / AMP_SIGMA_V_FINE)
+                - AMP_STALL_PENALTY_WEIGHT * stall_deficit
+            )
+            term_stack = torch.stack(
+                (
+                    t_lin_vel, t_ang_vel, t_orient, t_ang_xy, t_height,
+                    t_act_rate, t_smooth, t_dof_vel, t_dof_trq, t_dof_dev,
+                    t_pos_lim, t_vel_lim, t_trq_lim, t_stand, t_single,
+                    t_impact, t_slip, t_air, t_stumble, t_lat,
+                    t_amp_guard,
+                ),
+                dim=0,
+            )
+        else:
+            term_stack = torch.stack(
+                (
+                    t_lin_vel, t_ang_vel, t_orient, t_ang_xy, t_height,
+                    t_act_rate, t_smooth, t_dof_vel, t_dof_trq, t_dof_dev,
+                    t_pos_lim, t_vel_lim, t_trq_lim, t_stand, t_single,
+                    t_impact, t_slip, t_air, t_stumble, t_lat,
+                ),
+                dim=0,
+            )
     else:
-        cmd_lin_norm = cmd[:, :2].norm(dim=-1)
-        has_lin_cmd = cmd_lin_norm > ZERO_CMD_EPS
-        v_proj = (v_b[:, :2] * cmd[:, :2]).sum(dim=-1) / cmd_lin_norm.clamp(min=1e-6)
-        lin_progress = (v_proj / cmd_lin_norm.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
-        wz_abs = cmd[:, 2].abs()
-        wz_proj = (omega_b[:, 2] * cmd[:, 2]) / wz_abs.clamp(min=1e-6)
-        yaw_progress = (wz_proj / wz_abs.clamp(min=ZERO_CMD_EPS)).clamp(0.0, 1.0)
-        move_progress = torch.where(has_lin_cmd, lin_progress, yaw_progress)
+        has_lin_cmd, lin_progress, move_progress = _compute_motion_progress(v_b, omega_b, cmd)
 
         swing_air_t = torch.where(~contacts, cur_air_time, torch.zeros_like(cur_air_time)).sum(dim=-1)
         stance_t = torch.where(contacts, cur_stance_time, torch.zeros_like(cur_stance_time)).sum(dim=-1)
@@ -368,11 +431,21 @@ def _locomotion_core_impl(
 
 
 def _locomotion_core_amp(*args):
-    return _locomotion_core_impl(use_amp=True, **dict(zip(_LOC_ARG_NAMES, args, strict=True)))
+    return _locomotion_core_impl(
+        use_amp=True, amp_guardrails=False, **dict(zip(_LOC_ARG_NAMES, args, strict=True))
+    )
+
+
+def _locomotion_core_amp_guarded(*args):
+    return _locomotion_core_impl(
+        use_amp=True, amp_guardrails=True, **dict(zip(_LOC_ARG_NAMES, args, strict=True))
+    )
 
 
 def _locomotion_core_no_amp(*args):
-    return _locomotion_core_impl(use_amp=False, **dict(zip(_LOC_ARG_NAMES, args, strict=True)))
+    return _locomotion_core_impl(
+        use_amp=False, amp_guardrails=False, **dict(zip(_LOC_ARG_NAMES, args, strict=True))
+    )
 
 
 def _foothold_core_stance(
@@ -485,12 +558,14 @@ class SsrRewardComputer:
         step_dt: float = STEP_DT,
         *,
         use_amp: bool = False,
+        amp_guardrails: bool = True,
         compile_kernels: bool = False,
     ):
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.step_dt = step_dt
         self.use_amp = bool(use_amp)
+        self.amp_guardrails = bool(amp_guardrails)
 
         self.q_lower = torch.tensor(JOINT_POS_LOWER, dtype=torch.float32, device=self.device)
         self.q_upper = torch.tensor(JOINT_POS_UPPER, dtype=torch.float32, device=self.device)
@@ -529,14 +604,18 @@ class SsrRewardComputer:
 
         if compile_kernels and self.device.type == "cuda":
             self._loc_amp_fn = torch.compile(_locomotion_core_amp, dynamic=False)
+            self._loc_amp_guarded_fn = torch.compile(_locomotion_core_amp_guarded, dynamic=False)
             self._loc_no_amp_fn = torch.compile(_locomotion_core_no_amp, dynamic=False)
             self._fh_stance_fn = torch.compile(_foothold_core_stance, dynamic=False)
             self._fh_active_fn = torch.compile(_foothold_core_active, dynamic=False)
+            self._style_gate_fn = torch.compile(_style_gate_core, dynamic=False)
         else:
             self._loc_amp_fn = _locomotion_core_amp
+            self._loc_amp_guarded_fn = _locomotion_core_amp_guarded
             self._loc_no_amp_fn = _locomotion_core_no_amp
             self._fh_stance_fn = _foothold_core_stance
             self._fh_active_fn = _foothold_core_active
+            self._style_gate_fn = _style_gate_core
 
     def reset(self, env_ids: torch.Tensor) -> None:
         if len(env_ids) == 0:
@@ -547,6 +626,37 @@ class SsrRewardComputer:
         self.has_foot_contact[env_ids] = False
         self.last_rho_stance[env_ids] = 0.0
         self._single_support_hist[env_ids] = False
+
+    @staticmethod
+    def _compute_motion_progress(
+        v_b: torch.Tensor, omega_b: torch.Tensor, cmd: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute C2-symmetric command-aligned linear & overall motion progress in [0, 1]."""
+        return _compute_motion_progress(v_b, omega_b, cmd)
+
+    def compute_style_gate(self, env) -> torch.Tensor:
+        """Multiplicative task-progress gate on r^s (1.0 on zero-cmd or pure Table 6 mode)."""
+        cmd = env.ssr_commands.commands
+        if not (self.use_amp and self.amp_guardrails):
+            return torch.ones(cmd.shape[0], device=self.device, dtype=torch.float32)
+        if hasattr(env, "_root_world_body_id") and hasattr(env, "sim"):
+            return self._style_gate_fn(
+                env.root_pos_w,
+                env.root_quat_w,
+                env.sim.data.subtree_com[:, env._root_world_body_id],
+                env.sim.data.cvel[:, env._root_world_body_id],
+                cmd,
+            )
+        robot = env.scene["robot"]
+        is_zero_cmd = cmd.norm(dim=-1) <= ZERO_CMD_EPS
+        _, _, move_progress = self._compute_motion_progress(
+            robot.data.root_link_lin_vel_b, robot.data.root_link_ang_vel_b, cmd
+        )
+        return torch.where(
+            is_zero_cmd,
+            torch.ones_like(move_progress),
+            AMP_STYLE_GATE_MIN + (1.0 - AMP_STYLE_GATE_MIN) * move_progress,
+        )
 
     def compute_locomotion(self, env) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Evaluate all 20 locomotion reward terms from SSR Tables 6 & 7 (unscaled by dt)."""
@@ -562,8 +672,16 @@ class SsrRewardComputer:
         has_single_support = self._single_support_hist.any(dim=-1)
 
         soft_limits = robot.data.soft_joint_pos_limits[:, jids]
-        fn = self._loc_amp_fn if self.use_amp else self._loc_no_amp_fn
-        keys = _LOC_KEYS_AMP if self.use_amp else _LOC_KEYS_NO_AMP
+        if self.use_amp:
+            if self.amp_guardrails:
+                fn = self._loc_amp_guarded_fn
+                keys = _LOC_KEYS_AMP_GUARDED
+            else:
+                fn = self._loc_amp_fn
+                keys = _LOC_KEYS_AMP
+        else:
+            fn = self._loc_no_amp_fn
+            keys = _LOC_KEYS_NO_AMP
 
         total_l, term_stack, cur_air_time, cur_stance_time = fn(
             self.step_dt,
@@ -614,6 +732,7 @@ class SsrRewardComputer:
             self._sole_end_offsets,
         )
 
+        # Advance per-foot air, stance, and contact history trackers
         self.feet_air_time = cur_air_time
         self.feet_stance_time = cur_stance_time
         self.has_foot_contact |= contacts
