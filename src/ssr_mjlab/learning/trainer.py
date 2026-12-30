@@ -104,6 +104,17 @@ class SsrTrainer:
     def writer(self) -> SummaryWriter | None:
         return self.logger.writer
 
+    def effective_style_weight(self, iteration: int) -> float:
+        """Compute deterministic AMP style advantage weight at ``iteration`` (rank- & resume-invariant)."""
+        if not self.cfg.use_amp:
+            return 0.0
+        warmup = int(self.cfg.amp_style_warmup_iters)
+        if warmup <= 0:
+            return float(self.cfg.w_style)
+        alpha = min(1.0, max(0.0, float(iteration) / float(warmup)))
+        init_w = float(self.cfg.amp_style_warmup_init_weight)
+        return init_w + alpha * (float(self.cfg.w_style) - init_w)
+
     def _build_actor_obs(
         self, obs: dict[str, torch.Tensor], gru_h: torch.Tensor, *, sample_vae: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -183,6 +194,7 @@ class SsrTrainer:
         try:
             for it in range(start_iter, total_iter):
                 t_collect_start = time.perf_counter()
+                w_s = self.effective_style_weight(it)
                 self.storage.clear(gru_h)
 
                 for _ in range(self.cfg.num_steps_per_iter):
@@ -224,6 +236,7 @@ class SsrTrainer:
                         dones,
                         extras,
                         foothold_active=self.env.ssr_curriculum.foothold_active,
+                        style_weight=w_s,
                     )
 
                     boot_mask = extras["time_outs"]
@@ -305,7 +318,6 @@ class SsrTrainer:
 
                 self.storage.compute_future_foothold_targets()
                 w_f = self.cfg.w_foothold if foothold_active else 0.0
-                w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
                 self.storage.compute_returns_and_advantages(
                     last_v_l,
                     last_v_f,
@@ -315,12 +327,14 @@ class SsrTrainer:
                     w_l=self.cfg.w_locomotion,
                     w_f=w_f,
                     w_s=w_s,
-                    compute_style_returns=self.cfg.use_amp,
+                    compute_style=self.cfg.use_amp,
                 )
                 t_learn_start = time.perf_counter()
                 collect_time = t_learn_start - t_collect_start
 
                 loss_dict = self.ppo.update(self.storage)
+                if self.cfg.use_amp:
+                    loss_dict["amp/w_style"] = float(w_s)
                 learn_time = time.perf_counter() - t_learn_start
                 elapsed = collect_time + learn_time
                 steps_total = (

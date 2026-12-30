@@ -480,6 +480,8 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                 amp_hist = amp_trainer.train(max_iterations=2)
                 self.assertIn("loss_amp", amp_hist[-1])
                 self.assertTrue(torch.isfinite(torch.tensor(amp_hist[-1]["loss_amp"])))
+                self.assertAlmostEqual(amp_hist[0]["amp/w_style"], 0.05, places=6)
+                self.assertGreater(amp_hist[1]["amp/w_style"], amp_hist[0]["amp/w_style"])
                 amp_trainer.close()
             finally:
                 amp_env.close()
@@ -1144,9 +1146,9 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             w_l=1.0,
             w_f=0.0,
             w_s=0.0,
-            compute_style_returns=True,
+            compute_style=True,
         )
-        # Verify compute_style_returns=True populated returns_s even when w_s=0.0
+        # Verify compute_style=True populated returns_s even when w_s=0.0
         self.assertGreater(float(storage.returns_s.abs().max().item()), 0.0)
 
         w0_before = ppo.amp.discriminators[0][0].weight.detach().clone()
@@ -1156,6 +1158,36 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         w4_diff = float((ppo.amp.discriminators[4][0].weight - w4_before).abs().max().item())
         self.assertGreater(w0_diff, 0.0)
         self.assertEqual(w4_diff, 0.0)
+
+    def test_storage_compute_style_returns_when_warmup_weight_zero(self) -> None:
+        from ssr_mjlab.learning.storage import RolloutStorage
+
+        storage = RolloutStorage(num_steps=4, num_envs=3, device="cpu")
+        storage.rewards_l.fill_(1.0)
+        storage.rewards_s.fill_(0.5)
+        zeros = torch.zeros(3)
+
+        # Default compute_style=None with w_s=0.0 skips style GAE (No-AMP fast path)
+        storage.compute_returns_and_advantages(
+            zeros, zeros, zeros, gamma=0.99, gae_lambda=0.95, w_l=1.0, w_f=0.0, w_s=0.0
+        )
+        self.assertTrue(torch.all(storage.returns_s == 0.0))
+        adv_no_style = storage.advantages.clone()
+
+        # compute_style=True with w_s=0.0 still computes true returns_s for critic_style without adding adv_s
+        storage.compute_returns_and_advantages(
+            zeros,
+            zeros,
+            zeros,
+            gamma=0.99,
+            gae_lambda=0.95,
+            w_l=1.0,
+            w_f=0.0,
+            w_s=0.0,
+            compute_style=True,
+        )
+        self.assertTrue(torch.all(storage.returns_s > 0.0))
+        self.assertTrue(torch.allclose(storage.advantages, adv_no_style))
 
     def test_amp_trainer_config_validation_checkpoint_and_nan_resilience(self) -> None:
         mock_depth = type("MockDepth", (), {"height": 36, "width": 36})()
@@ -1268,6 +1300,97 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
                     trainer2.close()
             finally:
                 trainer.close()
+
+    def test_amp_defaults_and_style_weight_warmup_schedule(self) -> None:
+        default_cfg = SsrTrainCfg()
+        self.assertEqual(default_cfg.amp_num_updates, 2)
+        self.assertEqual(default_cfg.amp_style_warmup_iters, 3000)
+        self.assertAlmostEqual(default_cfg.amp_style_warmup_init_weight, 0.05, places=6)
+        self.assertAlmostEqual(default_cfg.w_style, 0.2, places=6)
+
+        mock_depth = type("MockDepth", (), {"height": 36, "width": 36})()
+        mock_cur = type(
+            "MockCur",
+            (),
+            {
+                "terrain_levels": torch.zeros(4, dtype=torch.long),
+                "cleared_max_level": torch.zeros(4, dtype=torch.bool),
+                "foothold_active": False,
+                "terrain_types": torch.tensor([0, 1, 2, 3], dtype=torch.long),
+                "num_rows": 20,
+                "num_envs": 4,
+                "_refresh_tile_cache": lambda self: None,
+            },
+        )()
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        ds = make_synthetic_amp_dataset(num_clips_per_terrain=2, clip_len=20, device="cpu")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) use_amp=False -> always 0.0
+            env_noamp = type(
+                "MockEnv",
+                (),
+                {
+                    "num_envs": 4,
+                    "ssr_curriculum": mock_cur,
+                    "cfg": type("MockCfg", (), {"depth_cfg": mock_depth, "use_amp": False})(),
+                },
+            )()
+            t_noamp = SsrTrainer(
+                env_noamp, SsrTrainCfg(num_envs=4, num_steps_per_iter=2, use_amp=False, log_dir=tmp), ctx
+            )
+            try:
+                for it in (0, 1500, 3000, 10000):
+                    self.assertEqual(t_noamp.effective_style_weight(it), 0.0)
+            finally:
+                t_noamp.close()
+
+            # 2) use_amp=True -> linear ramp 0.05 -> 0.20 over 3000 iters + resume continuity
+            env_amp = type(
+                "MockEnv",
+                (),
+                {
+                    "num_envs": 4,
+                    "ssr_curriculum": mock_cur,
+                    "cfg": type("MockCfg", (), {"depth_cfg": mock_depth, "use_amp": True})(),
+                },
+            )()
+            tcfg_amp = SsrTrainCfg(
+                num_envs=4, num_steps_per_iter=2, use_amp=True, log_dir=tmp
+            )
+            t_amp = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+            try:
+                self.assertAlmostEqual(t_amp.effective_style_weight(0), 0.05, places=6)
+                self.assertAlmostEqual(t_amp.effective_style_weight(1500), 0.125, places=6)
+                self.assertAlmostEqual(t_amp.effective_style_weight(3000), 0.20, places=6)
+                self.assertAlmostEqual(t_amp.effective_style_weight(10000), 0.20, places=6)
+
+                # Checkpoint resume continuity at iteration 1500
+                t_amp.iteration = 1500
+                ckpt = Path(tmp) / "warmup_ckpt.pt"
+                t_amp.save_checkpoint(ckpt)
+
+                t_resumed = SsrTrainer(env_amp, tcfg_amp, ctx, amp_dataset=ds)
+                try:
+                    t_resumed.load_checkpoint(ckpt)
+                    self.assertEqual(t_resumed.iteration, 1500)
+                    self.assertAlmostEqual(
+                        t_resumed.effective_style_weight(t_resumed.iteration), 0.125, places=6
+                    )
+                finally:
+                    t_resumed.close()
+            finally:
+                t_amp.close()
+
+            # 3) amp_style_warmup_iters=0 disables warmup immediately
+            tcfg_nowarm = SsrTrainCfg(
+                num_envs=4, num_steps_per_iter=2, use_amp=True, amp_style_warmup_iters=0, log_dir=tmp
+            )
+            t_nowarm = SsrTrainer(env_amp, tcfg_nowarm, ctx, amp_dataset=ds)
+            try:
+                self.assertAlmostEqual(t_nowarm.effective_style_weight(0), 0.20, places=6)
+            finally:
+                t_nowarm.close()
 
 
 if __name__ == "__main__":

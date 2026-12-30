@@ -41,8 +41,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--amp-normalize-obs", type=_str_to_bool, default=True, help="Enable RunningMeanStd normalization on AMP inputs (default: true).")
     parser.add_argument("--amp-balanced-sampling", type=_str_to_bool, default=True, help="Sample uniformly across clips per terrain (default: true).")
     parser.add_argument("--amp-batch-size", type=int, default=4096, help="Global AMP discriminator batch size across all ranks (default: 4096).")
-    parser.add_argument("--amp-num-updates", type=int, default=4, help="AMP discriminator gradient steps per iteration (default: 4).")
+    parser.add_argument("--amp-num-updates", type=int, default=2, help="AMP discriminator gradient steps per iteration (default: 2).")
     parser.add_argument("--amp-replay-buffer-size", type=int, default=500_000, help="Global AMP policy replay buffer size across ranks; <=0 disables (default: 500000).")
+    parser.add_argument("--amp-style-warmup-iters", type=int, default=3000, help="Linear warmup iterations for AMP style advantage weight w_s; 0 disables warmup (default: 3000).")
+    parser.add_argument("--amp-style-warmup-init-weight", type=float, default=0.05, help="Initial AMP style advantage weight at iteration 0 during warmup (default: 0.05).")
     parser.add_argument("--synthetic-amp", action="store_true", help="Use synthetic AMP clips for testing.")
     parser.add_argument(
         "--log-dir",
@@ -155,6 +157,8 @@ def main() -> None:
             amp_batch_size=args.amp_batch_size,
             amp_num_updates=args.amp_num_updates,
             amp_replay_buffer_size=args.amp_replay_buffer_size,
+            amp_style_warmup_iters=args.amp_style_warmup_iters,
+            amp_style_warmup_init_weight=args.amp_style_warmup_init_weight,
             log_dir=str(run_log_dir),
             run_name=args.run_name,
             save_interval=args.save_interval,

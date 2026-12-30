@@ -235,6 +235,7 @@ class SsrLogger:
         extras: dict[str, Any],
         *,
         foothold_active: bool = True,
+        style_weight: float | None = None,
     ) -> None:
         """Accumulate per-step rewards, episode lengths, reward terms, and termination reasons."""
         ddp_active = self._is_ddp_active()
@@ -245,7 +246,11 @@ class SsrLogger:
         r_f = rewards["foothold"]
         r_s = rewards["style"]
         w_f = self.cfg.w_foothold if foothold_active else 0.0
-        w_s = self.cfg.w_style if self.cfg.use_amp else 0.0
+        w_s = (
+            float(style_weight)
+            if style_weight is not None
+            else (self.cfg.w_style if self.cfg.use_amp else 0.0)
+        )
         total_r = self.cfg.w_locomotion * r_l + w_f * r_f + w_s * r_s
 
         self.cur_reward_l_sum += r_l
@@ -562,9 +567,14 @@ class SsrLogger:
                 and "AMP/expert_d" in scalars
                 and "AMP/policy_d" in scalars
             ):
+                w_s_tag = (
+                    f" (w_s={scalars['AMP/w_style']:.3f})"
+                    if "AMP/w_style" in scalars
+                    else ""
+                )
                 log_string += (
                     f"{'AMP D(expert / policy):':>{pad}} "
-                    f"{scalars['AMP/expert_d']:+.3f} / {scalars['AMP/policy_d']:+.3f}\n"
+                    f"{scalars['AMP/expert_d']:+.3f} / {scalars['AMP/policy_d']:+.3f}{w_s_tag}\n"
                 )
             log_string += f"{'Learning rate:':>{pad}} {learning_rate:.6f}\n"
 

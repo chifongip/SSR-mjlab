@@ -218,7 +218,7 @@ class RolloutStorage:
         w_l: float,
         w_f: float,
         w_s: float,
-        compute_style_returns: bool = False,
+        compute_style: bool | None = None,
     ) -> None:
         adv_l, ret_l = self._gae(
             self.rewards_l,
@@ -242,7 +242,8 @@ class RolloutStorage:
         )
         self.returns_l.copy_(ret_l)
         self.returns_f.copy_(ret_f)
-        if w_s > 0.0 or compute_style_returns:
+        need_style = (w_s > 0.0) if compute_style is None else bool(compute_style)
+        if need_style:
             adv_s, ret_s = self._gae(
                 self.rewards_s,
                 self.values_s,
@@ -282,7 +283,7 @@ class RolloutStorage:
         combined = w_l * _norm(adv_l)
         if w_f > 0.0:
             combined = combined + w_f * _norm(adv_f)
-        if w_s > 0.0:
+        if w_s > 0.0 and adv_s is not None:
             combined = combined + w_s * _norm(adv_s)
         self.advantages.copy_(combined)
 

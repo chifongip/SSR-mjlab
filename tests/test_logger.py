@@ -260,11 +260,11 @@ class TestSsrLogger(unittest.TestCase):
                 "foothold": torch.ones(5),
                 "style": torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5]),
             }
-            dones = torch.zeros(5, dtype=torch.bool)
+            dones = torch.tensor([True, False, False, False, False], dtype=torch.bool)
             extras = {
                 "final_obs": {"terrain_type": torch.tensor([0, 1, 2, 3, 4], dtype=torch.long)}
             }
-            logger.process_env_step(rewards, dones, extras)
+            logger.process_env_step(rewards, dones, extras, style_weight=0.05)
             scalars = logger.log(
                 it=1,
                 start_it=0,
@@ -279,6 +279,7 @@ class TestSsrLogger(unittest.TestCase):
                     "amp/expert_d": 0.6,
                     "amp/policy_d": -0.2,
                     "amp/expert_d_slope": 0.65,
+                    "amp/w_style": 0.05,
                     "ppo_lr": 5e-4,
                 },
                 learning_rate=5e-4,
@@ -294,8 +295,11 @@ class TestSsrLogger(unittest.TestCase):
             self.assertAlmostEqual(scalars["AMP/expert_d"], 0.6, places=5)
             self.assertAlmostEqual(scalars["AMP/policy_d"], -0.2, places=5)
             self.assertAlmostEqual(scalars["AMP/expert_d_slope"], 0.65, places=5)
+            self.assertAlmostEqual(scalars["AMP/w_style"], 0.05, places=5)
             self.assertAlmostEqual(scalars["AMP/style_reward_slope"], 0.1, places=5)
             self.assertAlmostEqual(scalars["AMP/style_reward_platform"], 0.5, places=5)
+            # Completed env 0 had r_l=1.0, r_f=1.0 (w_f=0.25), r_s=0.1 (style_weight=0.05) -> 1.255
+            self.assertAlmostEqual(scalars["Train/mean_reward"], 1.255, places=5)
 
 
 if __name__ == "__main__":

@@ -70,8 +70,10 @@ class SsrTrainCfg:
     amp_weight_decay: float = 1e-4
     amp_gp_coef: float = 20.0
     amp_batch_size: int = 4096  # Global AMP batch size across all DDP ranks (~820/terrain)
-    amp_num_updates: int = 4  # World-size-invariant AMP discriminator steps per PPO iteration
+    amp_num_updates: int = 2  # World-size-invariant AMP discriminator steps per PPO iteration
     amp_replay_buffer_size: int = 500_000  # Global policy replay buffer capacity (<=0 disables)
+    amp_style_warmup_iters: int = 3000  # Linear ramp iterations for w_style (0 disables warmup)
+    amp_style_warmup_init_weight: float = 0.05  # Initial w_style at iteration 0 during warmup
 
     # Architecture dimensions
     proprio_history_len: int = 5
