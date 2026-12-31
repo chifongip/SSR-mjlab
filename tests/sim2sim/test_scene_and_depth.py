@@ -17,6 +17,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     EFFORT_LIMITS_NM,
+    HEAD_CAMERA_MOUNT,
     JOINT_ARMATURE,
     JOINT_FRICTIONLOSS,
     NUM_ACTIONS,
@@ -34,10 +35,12 @@ from ssr_mjlab.sim2sim.scene import (
     DEFAULT_CONFIG_PATH,
     DEPTH_CAMERA_NAME,
     DEPTH_OCCLUDER_GEOM_GROUP,
+    HEAD_CONFIG_PATH,
     TERRAIN_SECTIONS,
     add_camera_frustum_to_scene,
     build_sim2sim_model,
     depth_to_overlay_rgb,
+    get_sim2sim_config_path,
     load_config,
     reset_robot_to_standing,
 )
@@ -228,3 +231,134 @@ def test_camera_frustum_and_depth_overlay(flat_info) -> None:
     assert rgb.shape == (36 * 4 + 74, 36 * 4, 3) and rgb.dtype == np.uint8
     assert rgb[36 * 4 + 2 : -1, 1:-1].max() > 150
     np.testing.assert_allclose(data.qpos[flat_info.qpos_adr], DEFAULT_JOINT_POS, atol=1e-6)
+
+
+def test_head_camera_sim2sim_scene_and_depth() -> None:
+    assert get_sim2sim_config_path("waist") == DEFAULT_CONFIG_PATH
+    assert get_sim2sim_config_path("head") == HEAD_CONFIG_PATH
+    head_cfg = load_config(HEAD_CONFIG_PATH)
+    assert head_cfg["CAMERA"]["preset"] == "head"
+    assert head_cfg["CAMERA"]["name"] == str(HEAD_CAMERA_MOUNT["site_name"])
+    assert head_cfg["CAMERA"]["frame_rate"] == 60
+    assert head_cfg["CAMERA"]["depth_delay"] == 1
+
+    head_info = build_sim2sim_model("flat", camera_preset="head")
+    model = head_info.mj_model
+    data = mujoco.MjData(model)
+    reset_robot_to_standing(head_info, data, DEFAULT_ROOT_POS)
+
+    cam_name = str(HEAD_CAMERA_MOUNT["site_name"])
+    assert model.ncam == 1
+    cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
+    assert cam_id >= 0
+
+    torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    expected_pos = data.xpos[torso_id] + data.xmat[torso_id].reshape(3, 3) @ np.asarray(
+        HEAD_CAMERA_MOUNT["pos"], dtype=np.float64
+    )
+    np.testing.assert_allclose(data.cam_xpos[cam_id], expected_pos, atol=1e-6)
+
+    # Full-CAD group-1 visuals remain intact while torso_link is excluded from group-5 depth proxies.
+    torso_g1 = [
+        gid
+        for gid in range(model.ngeom)
+        if model.geom_bodyid[gid] == torso_id and model.geom_group[gid] == 1
+    ]
+    torso_g5 = [
+        gid
+        for gid in range(model.ngeom)
+        if model.geom_bodyid[gid] == torso_id
+        and model.geom_group[gid] == DEPTH_OCCLUDER_GEOM_GROUP
+    ]
+    assert len(torso_g1) >= 3
+    assert len(torso_g5) == 0
+
+    cam = MujocoDepthCamera(model, cam_name)
+    try:
+        depth_m = cam.render_meters(data)
+        depth_norm = cam.render_normalized(data)
+    finally:
+        cam.release()
+
+    assert depth_m.shape == (CROP_SIZE, CROP_SIZE) and depth_m.dtype == np.float32
+    assert np.isfinite(depth_m).all()
+    assert float(depth_m.min()) > 0.8, f"Unexpected near self-occlusion: min={depth_m.min()}"
+    # Flat-floor depth must be strictly left-right symmetric.
+    assert float(np.abs(depth_norm - depth_norm[:, ::-1]).max()) < 1e-5
+    # Analytical flat-floor center slant distance: (0.68 + 0.505) / sin(42.1026 deg) ~= 1.767 m.
+    expected_m = 1.185 / math.sin(math.radians(float(HEAD_CAMERA_MOUNT["pitch_down_deg"])))
+    assert float(depth_m[18, 18]) == pytest.approx(expected_m, abs=0.06)
+
+    # Frustum optical axis must match factory 42.1026 deg pitch.
+    scene = mujoco.MjvScene(model, maxgeom=64)
+    add_camera_frustum_to_scene(scene, model, data, cam_name, aspect=1.0, frustum_depth=0.25)
+    assert scene.ngeom == 9
+    pitch_rad = math.radians(float(HEAD_CAMERA_MOUNT["pitch_down_deg"]))
+    expected_axis = np.array([math.cos(pitch_rad), 0.0, -math.sin(pitch_rad)])
+    np.testing.assert_allclose(scene.geoms[8].mat[:, 2], expected_axis, atol=1e-4)
+
+
+def test_preprocess_depth_rotate180_and_masked_valid_pooling() -> None:
+    # 1. Verify rotate_180 flips both vertical and horizontal axes accurately.
+    yy = np.linspace(500, 2500, 360, dtype=np.float32)[:, None]
+    xx = np.linspace(0, 300, 640, dtype=np.float32)[None, :]
+    upright_mm = np.round(yy + xx).astype(np.uint16)
+    inverted_mm = upright_mm[::-1, ::-1].copy()
+
+    norm_upright = preprocess_depth_image(
+        upright_mm, encoding="16UC1", target_size=36, near_clip=0.1, far_clip=3.0, rotate_180=False
+    )
+    norm_from_inv = preprocess_depth_image(
+        inverted_mm, encoding="16UC1", target_size=36, near_clip=0.1, far_clip=3.0, rotate_180=True
+    )
+    np.testing.assert_allclose(norm_from_inv, norm_upright, atol=1e-6)
+
+    # 2. Masked-Valid 10x10 pooling ignores partial 0-depth edge holes without far-clip bias,
+    # while falling back cleanly to far_clip (1.0) only if an entire 10x10 cell is invalid.
+    raw_mm = np.full((360, 640), 1200, dtype=np.uint16)  # 1.20 m
+    # Center crop is cols [140:500]; cell (10, 10) covers rows [100:110], cols [240:250].
+    raw_mm[100:110, 240:245] = 0  # 50% zero holes inside cell (10, 10)
+    raw_mm[200:210, 340:350] = 0  # 100% zero holes inside cell (20, 20)
+
+    masked = preprocess_depth_image(
+        raw_mm,
+        encoding="16UC1",
+        target_size=36,
+        near_clip=0.1,
+        far_clip=3.0,
+        masked_valid_pooling=True,
+    )
+    legacy = preprocess_depth_image(
+        raw_mm,
+        encoding="16UC1",
+        target_size=36,
+        near_clip=0.1,
+        far_clip=3.0,
+        masked_valid_pooling=False,
+    )
+    expected_1p2 = (1.2 - 0.1) / 2.9
+    assert float(masked[10, 10]) == pytest.approx(expected_1p2, abs=1e-5)
+    assert float(masked[20, 20]) == pytest.approx(1.0, abs=1e-6)
+    # Legacy fill-before-resize biases the 50%-hole cell strongly toward far_clip.
+    assert float(legacy[10, 10]) > expected_1p2 + 0.15
+
+    # 3. Optional real X2 60 Hz HW D2C capture regression check if present in workspace.
+    real_npy = (
+        Path(__file__).resolve().parents[2]
+        / "runs"
+        / "x2_head_rgbd_capture_20261229_161207_standing_60hz"
+        / "depth_raw_mm.npy"
+    )
+    if real_npy.exists():
+        real_raw = np.load(real_npy)
+        real_norm = preprocess_depth_image(
+            real_raw,
+            encoding="16UC1",
+            target_size=36,
+            near_clip=0.1,
+            far_clip=3.0,
+            rotate_180=True,
+            masked_valid_pooling=True,
+        )
+        assert real_norm.shape == (36, 36) and np.isfinite(real_norm).all()
+        assert float(real_norm[:6].mean()) > float(real_norm[-6:].mean()) + 0.3

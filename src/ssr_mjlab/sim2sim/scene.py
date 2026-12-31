@@ -16,6 +16,7 @@ import yaml
 
 from ssr_mjlab.robots.x2_ultra.config import (
     CANONICAL_JOINT_NAMES,
+    DEFAULT_CAMERA_PRESET,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
@@ -27,6 +28,7 @@ from ssr_mjlab.robots.x2_ultra.config import (
     PHYSICS_DT,
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
+    get_camera_mount,
 )
 from ssr_mjlab.robots.x2_ultra.model import DECIMATED_MESH_DIR, build_x2_ultra_xml
 from ssr_mjlab.terrains.config import TERRAIN_GEOM_GROUP
@@ -38,7 +40,14 @@ from ssr_mjlab.terrains.generators import (
 )
 
 DEFAULT_CONFIG_PATH: Path = Path(__file__).resolve().parent / "config" / "ssr_sim2sim.yaml"
+HEAD_CONFIG_PATH: Path = Path(__file__).resolve().parent / "config" / "ssr_sim2sim_head.yaml"
 DEPTH_OCCLUDER_GEOM_GROUP: int = 5
+
+
+def get_sim2sim_config_path(camera_preset: str = DEFAULT_CAMERA_PRESET) -> Path:
+    """Return the default sim2sim YAML path for a canonical camera preset."""
+    preset = str(get_camera_mount(camera_preset)["preset"])
+    return HEAD_CONFIG_PATH if preset == "head" else DEFAULT_CONFIG_PATH
 
 # Straight-line +X 5-category SSR validation course bounds (total ~30 m).
 TERRAIN_SECTIONS: tuple[tuple[str, float, float], ...] = (
@@ -225,13 +234,16 @@ class CourseModelInfo:
     excluded_contact_body_ids: frozenset[int]
 
 
-def _build_dual_lod_x2_spec() -> mujoco.MjSpec:
+def _build_dual_lod_x2_spec(
+    *, exclude_occluder_bodies: tuple[str, ...] = ()
+) -> mujoco.MjSpec:
     """Build 21-DoF X2 Ultra spec with Dual-LOD visuals (group 1 full CAD, group 5 <15k depth).
 
     Starts from ``build_x2_ultra_xml()`` and matches ``build_x2_ultra_spec()`` physics 1-to-1
     without modifying any training-side robot builder code.
     """
     root = ET.fromstring(build_x2_ultra_xml())
+    excluded_bodies = set(exclude_occluder_bodies)
 
     # Remove invisible internal IMU meshes and unreferenced collision mesh assets (~315k faces).
     for body in root.iter("body"):
@@ -262,6 +274,8 @@ def _build_dual_lod_x2_spec() -> mujoco.MjSpec:
             dec_name_map[orig_name] = dec_name
 
         for body in root.iter("body"):
+            if body.attrib.get("name") in excluded_bodies:
+                continue
             for geom in list(body.findall("geom")):
                 mname = geom.attrib.get("mesh")
                 if mname not in dec_name_map:
@@ -298,9 +312,12 @@ def _build_dual_lod_x2_spec() -> mujoco.MjSpec:
     return spec
 
 
-def _build_base_x2_spec() -> mujoco.MjSpec:
-    """Build 21-DoF X2 Ultra MjSpec with canonical actuators, waist depth camera, and lighting."""
-    spec = _build_dual_lod_x2_spec()
+def _build_base_x2_spec(*, camera_preset: str = DEFAULT_CAMERA_PRESET) -> mujoco.MjSpec:
+    """Build 21-DoF X2 Ultra MjSpec with canonical actuators, depth camera, and lighting."""
+    cam_mount = get_camera_mount(camera_preset)
+    spec = _build_dual_lod_x2_spec(
+        exclude_occluder_bodies=tuple(cam_mount["exclude_occluder_bodies"]),  # type: ignore[arg-type]
+    )
 
     # Match MJLab MujocoCfg + SsrEnvCfg physics solver settings.
     spec.option.timestep = PHYSICS_DT
@@ -335,17 +352,17 @@ def _build_base_x2_spec() -> mujoco.MjSpec:
             ctrlrange=[-float(effort), float(effort)],
         )
 
-    # Attach MuJoCo <camera> aligned 1-to-1 with waist_depth_camera site (+X forward -> -Z_cam).
-    pitch_rad = math.radians(float(WAIST_CAMERA_MOUNT["pitch_down_deg"]))
+    # Attach MuJoCo <camera> aligned 1-to-1 with the selected camera site (+X forward -> -Z_cam).
+    pitch_rad = math.radians(float(cam_mount["pitch_down_deg"]))
     r_site = Rotation.from_euler("y", pitch_rad).as_matrix()
     r_cam = np.column_stack((-r_site[:, 1], r_site[:, 2], -r_site[:, 0]))
     q_xyzw = Rotation.from_matrix(r_cam).as_quat()
     quat_wxyz = [float(q_xyzw[3]), float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2])]
-    spec.body(str(WAIST_CAMERA_MOUNT["parent_body"])).add_camera(
-        name=DEPTH_CAMERA_NAME,
-        pos=list(WAIST_CAMERA_MOUNT["pos"]),  # type: ignore[arg-type]
+    spec.body(str(cam_mount["parent_body"])).add_camera(
+        name=str(cam_mount["site_name"]),
+        pos=list(cam_mount["pos"]),  # type: ignore[arg-type]
         quat=quat_wxyz,
-        fovy=float(WAIST_CAMERA_MOUNT["nominal_vfov_deg"]),
+        fovy=float(cam_mount["nominal_vfov_deg"]),
     )
 
     spec.add_texture(
@@ -537,15 +554,20 @@ def _add_flat_terrain(spec: mujoco.MjSpec) -> None:
     )
 
 
-def build_sim2sim_model(scene: str | Path = "course", *, seed: int = 42) -> CourseModelInfo:
+def build_sim2sim_model(
+    scene: str | Path = "course",
+    *,
+    seed: int = 42,
+    camera_preset: str = DEFAULT_CAMERA_PRESET,
+) -> CourseModelInfo:
     """Build a pure-MuJoCo 21-DoF X2 Ultra model for ``course``, ``flat``, or custom XML."""
     scene_str = str(scene)
     if scene_str == "course":
-        spec = _build_base_x2_spec()
+        spec = _build_base_x2_spec(camera_preset=camera_preset)
         _add_course_terrain(spec, seed=seed)
         return _index_compiled_model(spec.compile())
     if scene_str == "flat":
-        spec = _build_base_x2_spec()
+        spec = _build_base_x2_spec(camera_preset=camera_preset)
         _add_flat_terrain(spec)
         return _index_compiled_model(spec.compile())
     xml_path = Path(scene_str)
@@ -555,9 +577,11 @@ def build_sim2sim_model(scene: str | Path = "course", *, seed: int = 42) -> Cour
     return _index_compiled_model(mj_model)
 
 
-def build_auto_course_model(*, seed: int = 42) -> CourseModelInfo:
+def build_auto_course_model(
+    *, seed: int = 42, camera_preset: str = DEFAULT_CAMERA_PRESET
+) -> CourseModelInfo:
     """Build pure-MuJoCo 21-DoF X2 Ultra + 5-category +X SSR obstacle course."""
-    return build_sim2sim_model("course", seed=seed)
+    return build_sim2sim_model("course", seed=seed, camera_preset=camera_preset)
 
 
 def reset_robot_to_standing(

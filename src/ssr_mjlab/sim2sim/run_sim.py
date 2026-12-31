@@ -22,14 +22,33 @@ import argparse  # noqa: E402
 import logging  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from ssr_mjlab.sim2sim.scene import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
+from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
+    CAMERA_PRESETS,
+    DEFAULT_CAMERA_PRESET,
+    get_camera_mount,
+)
+from ssr_mjlab.sim2sim.scene import (  # noqa: E402
+    get_sim2sim_config_path,
+    load_config,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    ap.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Sim2sim YAML config path (defaults to ssr_sim2sim.yaml or ssr_sim2sim_head.yaml)",
+    )
+    ap.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset ('waist' default, or 'head' for built-in Gemini 335)",
+    )
     ap.add_argument(
         "--scene",
         default=None,
@@ -91,7 +110,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     args = build_arg_parser().parse_args()
-    config = load_config(args.config)
+    cfg_path = (
+        args.config
+        if args.config is not None
+        else get_sim2sim_config_path(args.camera or DEFAULT_CAMERA_PRESET)
+    )
+    config = load_config(cfg_path)
+    if args.camera is not None:
+        mount = get_camera_mount(args.camera)
+        cam_cfg = config.setdefault("CAMERA", {})
+        cam_cfg["preset"] = str(mount["preset"])
+        cam_cfg["name"] = str(mount["site_name"])
+        cam_cfg["frame_id"] = str(mount["site_name"])
 
     if args.scene is not None:
         config["SCENE"] = args.scene

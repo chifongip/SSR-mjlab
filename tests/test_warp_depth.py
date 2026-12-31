@@ -26,6 +26,7 @@ from ssr_mjlab.robots.x2_ultra import (
     CANONICAL_JOINT_NAMES,
     CONTROL_DECIMATION,
     DEFAULT_JOINT_POS,
+    HEAD_CAMERA_MOUNT,
     NUM_ACTIONS,
     PHYSICS_DT,
     SsrJointControlCfg,
@@ -274,6 +275,137 @@ class TestWarpDepthCamera(unittest.TestCase):
                 torch.cuda.synchronize()
                 self.assertEqual(float((culled_d - ref_d).abs().max().item()), 0.0)
                 self.assertEqual(int((culled_o != ref_o).sum().item()), 0)
+        finally:
+            env.close()
+
+    def test_head_camera_analytical_depth_symmetry_and_no_housing_clip(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for Warp depth tests")
+
+        env, gen = self._make_env(num_envs=2, with_ssr_terrain=True)
+        try:
+            env.reset()
+            cam = SsrDepthCamera(
+                env, SsrDepthCameraCfg.from_preset("head", enable_randomization=False)
+            )
+            robot = env.scene["robot"]
+            sx, sy, sz = gen.tile_origins[0, 0]  # type: ignore[union-attr]
+            root_state = torch.zeros(2, 13, device=env.device)
+            root_state[:, 0] = float(sx)
+            root_state[:, 1] = float(sy)
+            root_state[:, 2] = float(sz) + 0.68
+            root_state[:, 3] = 1.0
+            robot.write_root_state_to_sim(root_state)
+
+            ids, _ = robot.find_joints(CANONICAL_JOINT_NAMES, preserve_order=True)
+            jpos = torch.tensor(DEFAULT_JOINT_POS, device=env.device).unsqueeze(0).repeat(2, 1)
+            # Raise right arm forward & across center directly in front of head camera on env 1
+            jpos[1, 13] = -0.80  # right_shoulder_pitch_joint
+            jpos[1, 14] = 0.05   # right_shoulder_roll_joint
+            jpos[1, 15] = 0.80   # right_shoulder_yaw_joint
+            jpos[1, 16] = -1.40  # right_elbow_joint
+            robot.write_joint_state_to_sim(
+                jpos, torch.zeros_like(jpos), joint_ids=torch.tensor(ids, device=env.device)
+            )
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+
+            norm_d, occ = cam.render(add_self_occlusion_noise=False)
+            self.assertEqual(norm_d.shape, (2, 1, 36, 36))
+            self.assertTrue((norm_d >= 0.0).all() and (norm_d <= 1.0).all())
+
+            # 1. Analytical center-pixel z-depth on flat pad: head_cam_z = 0.68 + 0.505 = 1.185 m
+            expected_center_z = 1.185 / math.sin(math.radians(float(HEAD_CAMERA_MOUNT["pitch_down_deg"])))
+            center_m = float(cam.last_depth_m[0, 18, 18].item())
+            self.assertAlmostEqual(center_m, expected_center_z, delta=0.06)
+
+            # 2. Strict horizontal mirror symmetry and zero housing/chest self-occlusion on standing env 0
+            depth_env0 = norm_d[0, 0]
+            max_asym = float((depth_env0 - torch.flip(depth_env0, dims=[-1])).abs().max().item())
+            self.assertLess(max_asym, 1e-3, f"Head depth asymmetry={max_asym}")
+            self.assertEqual(int((occ[0] > 0).sum().item()), 0)
+
+            # 3. Even under worst-case backward/downward pos DR (-1.5 cm x/z, +2 deg pitch),
+            # excluded torso_link housing/collar must still yield 0 false self-occlusion pixels.
+            from mjlab.utils.lab_api.math import quat_from_euler_xyz
+
+            cam._local_pos[0] = torch.tensor(
+                [
+                    float(HEAD_CAMERA_MOUNT["pos"][0]) - 0.015,  # type: ignore[index]
+                    0.0,
+                    float(HEAD_CAMERA_MOUNT["pos"][2]) - 0.015,  # type: ignore[index]
+                ],
+                device=env.device,
+            )
+            cam._local_quat_wxyz[0] = quat_from_euler_xyz(
+                torch.zeros(1, device=env.device),
+                torch.tensor([math.radians(float(HEAD_CAMERA_MOUNT["pitch_down_deg"]) + 2.0)], device=env.device),
+                torch.zeros(1, device=env.device),
+            )[0]
+            _, occ_dr = cam.render(add_self_occlusion_noise=False, update_delay_queue=False)
+            self.assertEqual(int((occ_dr[0] > 0).sum().item()), 0)
+
+            # 4. Moving arm raised into head view on env 1 must still trigger real self-occlusion + noise
+            n_occ1 = int((occ[1] > 0).sum().item())
+            self.assertGreater(n_occ1, 10, f"Expected raised arm occlusion >10 px, got {n_occ1}")
+            d_clean = cam.last_depth_m[1].clone()
+            cam.render(add_self_occlusion_noise=True, update_delay_queue=False)
+            diff = (cam.last_depth_m[1] - d_clean).abs()
+            self.assertLess(float(diff[occ[1, 0] == 0].max().item()), 1e-6)
+            self.assertGreater(float(diff[occ[1, 0] > 0].std().item()), 0.02)
+        finally:
+            env.close()
+
+    def test_head_camera_depth_delay_queue_and_reset_isolation(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required for Warp depth tests")
+
+        env, gen = self._make_env(num_envs=2, with_ssr_terrain=True)
+        try:
+            env.reset()
+            cfg = SsrDepthCameraCfg.from_preset("head", enable_randomization=False)
+            cfg.delay_steps_range = (2, 2)
+            cam = SsrDepthCamera(env, cfg)
+            self.assertEqual(cam.delay_steps.tolist(), [2, 2])
+
+            robot = env.scene["robot"]
+            sx, sy, sz = gen.tile_origins[0, 0]  # type: ignore[union-attr]
+
+            def _set_height_and_render(z_offset: float) -> tuple[torch.Tensor, torch.Tensor]:
+                root_state = torch.zeros(2, 13, device=env.device)
+                root_state[:, 0] = float(sx)
+                root_state[:, 1] = float(sy)
+                root_state[:, 2] = float(sz) + z_offset
+                root_state[:, 3] = 1.0
+                robot.write_root_state_to_sim(root_state)
+                env.scene.write_data_to_sim()
+                env.sim.forward()
+                env.scene.update(dt=0.0)
+                delayed, _ = cam.render(add_self_occlusion_noise=False)
+                return delayed.clone(), cam.last_instant_norm_depth.clone()
+
+            # Step 0 (after reset): entire queue is pre-filled with initial z=0.68 frame
+            d0, inst0 = _set_height_and_render(0.68)
+            self.assertTrue(torch.allclose(d0, inst0, atol=1e-6))
+
+            # Step 1 (z=1.08): delay=2 -> still returns inst0 while instant frame changed noticeably
+            d1, inst1 = _set_height_and_render(1.08)
+            self.assertGreater(float((inst1 - inst0).abs().mean().item()), 0.05)
+            self.assertTrue(torch.allclose(d1, inst0, atol=1e-6))
+
+            # Step 2 (z=1.28): delay=2 -> still returns inst0
+            d2, inst2 = _set_height_and_render(1.28)
+            self.assertTrue(torch.allclose(d2, inst0, atol=1e-6))
+
+            # Partial reset on env 1 only before Step 3 (z=0.88):
+            # env 0 must receive 2-step delayed inst1 (z=1.08);
+            # env 1 must immediately receive fresh inst3 (z=0.88) with zero pre-reset leakage.
+            cam.reset(torch.tensor([1], device=env.device, dtype=torch.long))
+            d3, inst3 = _set_height_and_render(0.88)
+            self.assertTrue(torch.allclose(d3[0], inst1[0], atol=1e-6))
+            self.assertTrue(torch.allclose(d3[1], inst3[1], atol=1e-6))
+            self.assertGreater(float((d3[1] - inst1[1]).abs().mean().item()), 0.02)
         finally:
             env.close()
 

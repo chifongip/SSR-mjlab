@@ -13,7 +13,9 @@ import torch
 
 from ssr_mjlab import REPO_ROOT
 from ssr_mjlab.robots.x2_ultra import (
+    CAMERA_PRESETS,
     CANONICAL_JOINT_NAMES,
+    DEFAULT_CAMERA_PRESET,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
@@ -37,14 +39,14 @@ from ssr_mjlab.terrains import (
 )
 
 
-def _export_camera_check_png(out_png: Path) -> None:
+def _export_camera_check_png(out_png: Path, *, camera_preset: str = DEFAULT_CAMERA_PRESET) -> None:
     prep_path = REPO_ROOT / "scripts" / "prepare_x2_assets.py"
     spec = importlib.util.spec_from_file_location("prepare_x2_assets", prep_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load {prep_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.render_camera_mount_check(out_png)
+    mod.render_camera_mount_check(out_png, camera_preset=camera_preset)
 
 
 def _summarize_robot_model(model: mujoco.MjModel) -> None:
@@ -77,7 +79,7 @@ def _run_robot_mode(args: argparse.Namespace) -> None:
 
     _summarize_robot_model(model)
     if args.camera_png is not None:
-        _export_camera_check_png(args.camera_png)
+        _export_camera_check_png(args.camera_png, camera_preset=args.camera)
 
     if args.viewer == "none":
         return
@@ -136,6 +138,7 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
     env_cfg = make_ssr_env_cfg(
         num_envs=1,
         terrain_cfg=tcfg,
+        camera_preset=args.camera,
         enable_depth=True,
         enable_dr=False,
         use_amp=False,
@@ -164,12 +167,12 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
         )
 
         if args.camera_png is not None:
-            _export_camera_check_png(args.camera_png)
+            _export_camera_check_png(args.camera_png, camera_preset=args.camera)
         if args.depth_png is not None:
             save_depth_and_height_snapshot(
                 env,
                 args.depth_png,
-                title=f"SSR Scene Inspection: terrain={col_name}, level={level_idx}",
+                title=f"SSR Scene Inspection ({args.camera}): terrain={col_name}, level={level_idx}",
             )
             print(f"[inspect_scene] Saved depth/heightmap snapshot to {args.depth_png}")
         if args.atlas_png is not None:
@@ -216,6 +219,12 @@ def main() -> None:
     )
     parser.add_argument("--mode", choices=("robot", "scene"), default="scene")
     parser.add_argument("--viewer", choices=("native", "viser", "none"), default="native")
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=DEFAULT_CAMERA_PRESET,
+        help="Depth camera preset ('waist' default, or 'head').",
+    )
     terrain_choices = (*TERRAIN_COLUMNS, *TERRAIN_NAME_ALIASES.keys())
     parser.add_argument("--terrain", choices=terrain_choices, default="stairs_up")
     parser.add_argument("--level", type=int, default=10)

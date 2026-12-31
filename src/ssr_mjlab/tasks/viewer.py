@@ -223,8 +223,9 @@ def save_depth_and_height_snapshot(
 
     fig, axes = plt.subplots(1, 4, figsize=(15, 3.8), dpi=150)
 
+    cam_label = str(getattr(env.cfg, "camera_preset", "waist")).capitalize()
     im0 = axes[0].imshow(depth, cmap="viridis", vmin=0.0, vmax=1.0)
-    axes[0].set_title("Waist Depth I_t (36x36)")
+    axes[0].set_title(f"{cam_label} Depth I_t (36x36)")
     fig.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
 
     im1 = axes[1].imshow(occ, cmap="Reds", vmin=0.0, vmax=1.0)

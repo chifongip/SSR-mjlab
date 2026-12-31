@@ -8,10 +8,12 @@ from pathlib import Path
 
 import torch
 
+from ssr_mjlab.learning import resolve_checkpoint_camera_preset
 from ssr_mjlab.learning.config import configure_torch_precision
 from ssr_mjlab.learning.metrics import EvalMetricsAccumulator
 from ssr_mjlab.models.encoder import EquivariantEncoder, VelocityEstimator
 from ssr_mjlab.models.moe_actor import MoEActor
+from ssr_mjlab.robots.x2_ultra.config import CAMERA_PRESETS
 from ssr_mjlab.tasks import SsrEnv, make_ssr_env_cfg
 from ssr_mjlab.terrains import SsrTerrainCfg, assign_terrain_columns
 
@@ -19,6 +21,7 @@ from ssr_mjlab.terrains import SsrTerrainCfg, assign_terrain_columns
 def evaluate_policy(
     *,
     checkpoint: Path | None,
+    camera_preset: str | None = None,
     num_envs: int = 100,
     steps: int = 1000,
     forward_speed: float = 1.0,
@@ -27,6 +30,12 @@ def evaluate_policy(
     device: str = "cuda:0" if torch.cuda.is_available() else "cpu",
 ) -> dict[str, object]:
     configure_torch_precision("fp32")
+    ckpt = (
+        torch.load(checkpoint, map_location=device, weights_only=True)
+        if checkpoint is not None
+        else None
+    )
+    resolved_camera = resolve_checkpoint_camera_preset(ckpt, camera_preset)
     tcfg = SsrTerrainCfg(
         num_levels=num_levels,
         border_width=15.0,
@@ -35,6 +44,7 @@ def evaluate_policy(
     env_cfg = make_ssr_env_cfg(
         num_envs=num_envs,
         terrain_cfg=tcfg,
+        camera_preset=resolved_camera,
         enable_depth=enable_depth,
         enable_dr=False,
         use_amp=False,
@@ -48,8 +58,7 @@ def evaluate_policy(
         encoder = EquivariantEncoder(env_cfg.proprio_history_len).to(device).eval()
         estimator = VelocityEstimator(env_cfg.proprio_history_len).to(device).eval()
         actor = MoEActor().to(device).eval()
-        if checkpoint is not None:
-            ckpt = torch.load(checkpoint, map_location=device, weights_only=True)
+        if ckpt is not None:
             encoder.load_state_dict(ckpt["encoder"])
             estimator.load_state_dict(ckpt["estimator"])
             actor.load_state_dict(ckpt["actor"])
@@ -104,7 +113,9 @@ def evaluate_policy(
             )
             gru_h = torch.where(dones.unsqueeze(-1), torch.zeros_like(next_h), next_h)
             obs = next_obs
-        return acc.summarize()
+        summary = acc.summarize()
+        summary["camera_preset"] = resolved_camera
+        return summary
     finally:
         env.close()
 
@@ -112,6 +123,12 @@ def evaluate_policy(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate SSR policy across all 5 terrains.")
     parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--camera",
+        choices=CAMERA_PRESETS,
+        default=None,
+        help="Depth camera preset (auto-resolved from checkpoint metadata when omitted).",
+    )
     parser.add_argument("--num-envs", type=int, default=100)
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--forward-speed", type=float, default=1.0)
@@ -121,6 +138,7 @@ def main() -> None:
 
     summary = evaluate_policy(
         checkpoint=args.checkpoint,
+        camera_preset=args.camera,
         num_envs=args.num_envs,
         steps=args.steps,
         forward_speed=args.forward_speed,

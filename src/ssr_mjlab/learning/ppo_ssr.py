@@ -61,11 +61,33 @@ class SsrPPO:
         self.amp_dataset = amp_dataset
 
         # Table 9: four separate Adam optimizers initialized at lr = 5e-4 (standard rsl_rl PPO optimizer).
-        self.opt_ppo = torch.optim.Adam(
-            list(self.actor.parameters()) + list(self.critics.parameters()),
-            lr=cfg.learning_rate,
-            fused=self._use_fused_adam,
-        )
+        if cfg.actor_weight_decay < 0.0:
+            raise ValueError(
+                f"actor_weight_decay must be >= 0.0, got {cfg.actor_weight_decay}"
+            )
+        self._actor_decay_params = [p for p in self.actor.parameters() if p.ndim >= 2]
+        if cfg.actor_weight_decay > 0.0:
+            # Decoupled AdamW on MoEActor 2D weight matrices only; keep raw_std, biases, and MultiCritic at 0.0.
+            no_decay_params = [p for p in self.actor.parameters() if p.ndim < 2] + list(
+                self.critics.parameters()
+            )
+            self.opt_ppo: torch.optim.Optimizer = torch.optim.AdamW(
+                [
+                    {
+                        "params": self._actor_decay_params,
+                        "weight_decay": float(cfg.actor_weight_decay),
+                    },
+                    {"params": no_decay_params, "weight_decay": 0.0},
+                ],
+                lr=cfg.learning_rate,
+                fused=self._use_fused_adam,
+            )
+        else:
+            self.opt_ppo = torch.optim.Adam(
+                list(self.actor.parameters()) + list(self.critics.parameters()),
+                lr=cfg.learning_rate,
+                fused=self._use_fused_adam,
+            )
         self.opt_encoder_est = torch.optim.Adam(
             list(self.encoder.parameters()) + list(self.estimator.parameters()),
             lr=cfg.learning_rate,
@@ -136,7 +158,7 @@ class SsrPPO:
         desired = self.cfg.desired_kl
         if desired <= 0.0:
             return
-        if kl_mean > desired * 2.0:
+        if (not math.isfinite(kl_mean)) or kl_mean > desired * 2.0:
             self.ppo_lr = max(self.cfg.min_lr, self.ppo_lr / 1.5)
         elif 0.0 < kl_mean < desired / 2.0:
             self.ppo_lr = min(self.cfg.max_lr, self.ppo_lr * 1.5)
@@ -159,7 +181,9 @@ class SsrPPO:
         val_f_orig: torch.Tensor,
         val_s_orig: torch.Tensor,
         symmetry_loss_coef: float,
+        dual_clip_param: float,
     ) -> tuple[
+        torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -204,10 +228,19 @@ class SsrPPO:
                 - 0.5
             ).clamp(min=0.0).sum(dim=-1).mean()
 
-        ratio = torch.exp((new_logp - old_logp_aug).clamp(-20.0, 20.0))
+        log_ratio = (new_logp - old_logp_aug).clamp(-10.0, 10.0)
+        ratio = torch.exp(log_ratio)
         surr1 = -adv_aug * ratio
         surr2 = -adv_aug * ratio.clamp(1.0 - cfg.clip_param, 1.0 + cfg.clip_param)
-        loss_surr = torch.max(surr1, surr2).mean()
+        surr = torch.max(surr1, surr2)
+        if dual_clip_param > 1.0:
+            dual_bound = -dual_clip_param * adv_aug
+            dual_active = (adv_aug < 0.0) & (surr > dual_bound)
+            surr = torch.where(adv_aug < 0.0, torch.minimum(surr, dual_bound), surr)
+            dual_clip_frac = dual_active.to(torch.float32).mean()
+        else:
+            dual_clip_frac = surr.new_zeros(())
+        loss_surr = surr.mean()
 
         if cfg.use_clipped_value_loss:
             loss_v = self._clipped_value_loss(
@@ -253,6 +286,7 @@ class SsrPPO:
             loss_v.detach(),
             ent_orig.detach(),
             loss_sym.detach(),
+            dual_clip_frac.detach(),
             mirr_err,
             act_mean_abs,
             gate_mean,
@@ -344,6 +378,8 @@ class SsrPPO:
             "loss_entropy": 0.0,
             "loss_symmetry": 0.0,
             "kl_mean": 0.0,
+            "kl_early_stop": 0.0,
+            "dual_clip_frac": 0.0,
             "loss_encoder": 0.0,
             "loss_enc_hb": 0.0,
             "loss_enc_hf": 0.0,
@@ -357,10 +393,17 @@ class SsrPPO:
             "policy/action_mean_abs": 0.0,
         }
         gate_prob_accum = torch.zeros(num_experts, device=self.device)
-        ppo_acc = torch.zeros(8, device=self.device)
+        ppo_acc = torch.zeros(9, device=self.device)
         kl_sum = 0.0
+        kl_finite_checks = 0
         ppo_updates = 0
         sym_coef = float(cfg.symmetry_loss_coef)
+        dual_clip_param = float(cfg.dual_clip_param)
+        kl_early_stop_threshold = (
+            cfg.desired_kl * cfg.kl_early_stop_factor
+            if cfg.desired_kl > 0.0 and cfg.kl_early_stop_factor > 0.0
+            else 0.0
+        )
 
         # 1. PPO + Multi-Critic with Latent-Space Symmetry Augmentation (Sec. 3.3, standard rsl_rl [8])
         for batch in storage.mini_batch_generator(
@@ -373,6 +416,7 @@ class SsrPPO:
                 loss_v,
                 ent_orig,
                 loss_sym,
+                dual_clip_frac,
                 mirr_err,
                 act_mean_abs,
                 gate_mean,
@@ -391,6 +435,7 @@ class SsrPPO:
                 batch["values_f"],
                 batch["values_s"],
                 sym_coef,
+                dual_clip_param,
             )
 
             # Pack adaptive KL and non-finite guard into ONE 2-element all_reduce + host read
@@ -400,6 +445,14 @@ class SsrPPO:
             all_reduce_tensor_mean(sync_vec, self.dist_ctx)
             kl_mean, nonfinite_frac = sync_vec.tolist()
             self._adjust_learning_rate(kl_mean)
+            if math.isfinite(kl_mean):
+                kl_sum += kl_mean
+                kl_finite_checks += 1
+            if (not math.isfinite(kl_mean)) or (
+                kl_early_stop_threshold > 0.0 and kl_mean > kl_early_stop_threshold
+            ):
+                metrics["kl_early_stop"] = 1.0
+                break
 
             if nonfinite_frac > 0.0:
                 warnings.warn(
@@ -418,6 +471,17 @@ class SsrPPO:
             grad_norm_critic = torch.nn.utils.clip_grad_norm_(
                 self._active_critic_params, cfg.max_grad_norm
             )
+            # IEEE-754 NaN/Inf propagates identically across all ranks via _ppo_reducer.reduce()
+            if not bool(
+                (torch.isfinite(grad_norm_actor) & torch.isfinite(grad_norm_critic)).item()
+            ):
+                self.opt_ppo.zero_grad(set_to_none=True)
+                warnings.warn(
+                    "Non-finite PPO gradient detected; skipping optimizer step for this mini-batch.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
             self.opt_ppo.step()
 
             with torch.no_grad():
@@ -425,12 +489,12 @@ class SsrPPO:
                 ppo_acc[1] += loss_v
                 ppo_acc[2] += ent_orig
                 ppo_acc[3] += loss_sym
-                ppo_acc[4] += grad_norm_actor
-                ppo_acc[5] += grad_norm_critic
-                ppo_acc[6] += mirr_err
-                ppo_acc[7] += act_mean_abs
+                ppo_acc[4] += dual_clip_frac
+                ppo_acc[5] += grad_norm_actor
+                ppo_acc[6] += grad_norm_critic
+                ppo_acc[7] += mirr_err
+                ppo_acc[8] += act_mean_abs
                 gate_prob_accum += gate_mean
-            kl_sum += kl_mean
             ppo_updates += 1
 
         denom_ppo = max(ppo_updates, 1)
@@ -439,11 +503,12 @@ class SsrPPO:
         metrics["loss_value"] = float(ppo_vals[1])
         metrics["loss_entropy"] = float(ppo_vals[2])
         metrics["loss_symmetry"] = float(ppo_vals[3])
-        metrics["kl_mean"] = float(kl_sum / denom_ppo)
-        metrics["grad_norm_actor"] = float(ppo_vals[4])
-        metrics["grad_norm_critic"] = float(ppo_vals[5])
-        metrics["policy/mirror_action_err"] = float(ppo_vals[6])
-        metrics["policy/action_mean_abs"] = float(ppo_vals[7])
+        metrics["dual_clip_frac"] = float(ppo_vals[4])
+        metrics["kl_mean"] = float(kl_sum / max(kl_finite_checks, 1))
+        metrics["grad_norm_actor"] = float(ppo_vals[5])
+        metrics["grad_norm_critic"] = float(ppo_vals[6])
+        metrics["policy/mirror_action_err"] = float(ppo_vals[7])
+        metrics["policy/action_mean_abs"] = float(ppo_vals[8])
         gate_probs = (gate_prob_accum / denom_ppo).tolist()
         for e_idx, g_prob in enumerate(gate_probs):
             metrics[f"policy/expert_{e_idx}_prob"] = float(g_prob)
@@ -583,6 +648,13 @@ class SsrPPO:
                 amp_loss_acc += loss_amp.detach()
                 amp_updates += 1
             metrics["loss_amp"] = float((amp_loss_acc / max(amp_updates, 1)).item())
+
+        with torch.no_grad():
+            actor_w_sq = sum(
+                (p.detach().float().pow(2).sum() for p in self._actor_decay_params),
+                torch.zeros((), device=self.device, dtype=torch.float32),
+            )
+            metrics["policy/actor_weight_norm"] = float(torch.sqrt(actor_w_sq).item())
 
         metrics["ppo_lr"] = float(self.ppo_lr)
         return metrics

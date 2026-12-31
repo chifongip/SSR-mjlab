@@ -20,12 +20,42 @@ from ssr_mjlab.learning.logger import SsrLogger
 from ssr_mjlab.learning.ppo_ssr import SsrPPO
 from ssr_mjlab.learning.storage import RolloutStorage
 from ssr_mjlab.models.amp import MotionClipDataset
-from ssr_mjlab.robots.x2_ultra.config import ACTION_CLIP
+from ssr_mjlab.robots.x2_ultra.config import (
+    ACTION_CLIP,
+    DEFAULT_CAMERA_PRESET,
+    get_camera_mount,
+)
 from ssr_mjlab.terrains.config import (
     TERRAIN_COLUMN_TO_ID,
     TERRAIN_SUBTYPE_COLUMNS,
     TERRAIN_TYPES,
 )
+
+
+def resolve_checkpoint_camera_preset(
+    ckpt: dict | None,
+    cli_camera: str | None = None,
+) -> str:
+    """Resolve and validate camera preset against checkpoint metadata.
+
+    Legacy checkpoints without ``camera_preset`` default to ``'waist'``. When ``cli_camera``
+    is ``None``, the checkpoint's preset is adopted automatically; when both are present and
+    disagree, raises ``ValueError`` to prevent silent camera/model mismatches.
+    """
+    if ckpt is None:
+        return str(get_camera_mount(cli_camera or DEFAULT_CAMERA_PRESET)["preset"])
+    ckpt_cam = str(
+        get_camera_mount(str(ckpt.get("camera_preset", DEFAULT_CAMERA_PRESET)))["preset"]
+    )
+    if cli_camera is None:
+        return ckpt_cam
+    req_cam = str(get_camera_mount(cli_camera)["preset"])
+    if req_cam != ckpt_cam:
+        raise ValueError(
+            f"Camera preset mismatch: requested --camera {req_cam!r}, "
+            f"but checkpoint was trained with camera_preset={ckpt_cam!r}."
+        )
+    return req_cam
 
 
 class SsrTrainer:
@@ -470,8 +500,12 @@ class SsrTrainer:
         if not self.dist_ctx.is_main:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        env_cam = str(
+            getattr(getattr(self.env, "cfg", None), "camera_preset", self.cfg.camera_preset)
+        )
         payload = {
             "iteration": self.iteration,
+            "camera_preset": env_cam,
             "tot_timesteps": int(self.logger.tot_timesteps),
             "tot_time": float(self.logger.tot_time),
             "foothold_active": self.env.ssr_curriculum.foothold_active,
@@ -507,6 +541,10 @@ class SsrTrainer:
 
     def load_checkpoint(self, path: Path) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
+        env_cam = str(
+            getattr(getattr(self.env, "cfg", None), "camera_preset", self.cfg.camera_preset)
+        )
+        resolve_checkpoint_camera_preset(ckpt, env_cam)
         self.iteration = int(ckpt["iteration"])
         default_steps = (
             self.iteration
@@ -529,8 +567,29 @@ class SsrTrainer:
         self.ppo.actor.load_state_dict(ckpt["actor"])
         self.ppo.critics.load_state_dict(ckpt["critics"])
         self.ppo.foothold.load_state_dict(ckpt["foothold"])
-        self.ppo.opt_ppo.load_state_dict(ckpt["opt_ppo"])
-        self._restore_optimizer_runtime_flags(self.ppo.opt_ppo)
+        saved_opt_ppo = ckpt["opt_ppo"]
+        if len(saved_opt_ppo.get("param_groups", [])) == len(
+            self.ppo.opt_ppo.param_groups
+        ):
+            self.ppo.opt_ppo.load_state_dict(saved_opt_ppo)
+            self._restore_optimizer_runtime_flags(self.ppo.opt_ppo)
+            if (
+                self.cfg.actor_weight_decay > 0.0
+                and len(self.ppo.opt_ppo.param_groups) >= 2
+            ):
+                self.ppo.opt_ppo.param_groups[0]["weight_decay"] = float(
+                    self.cfg.actor_weight_decay
+                )
+                self.ppo.opt_ppo.param_groups[1]["weight_decay"] = 0.0
+        elif self.dist_ctx.is_main:
+            warnings.warn(
+                f"Checkpoint 'opt_ppo' has {len(saved_opt_ppo.get('param_groups', []))} "
+                f"param group(s), but current optimizer has {len(self.ppo.opt_ppo.param_groups)} "
+                f"(actor_weight_decay={self.cfg.actor_weight_decay}); "
+                "keeping freshly initialized PPO optimizer moments while preserving weights and ppo_lr.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.ppo.opt_encoder_est.load_state_dict(ckpt["opt_encoder_est"])
         self._restore_optimizer_runtime_flags(self.ppo.opt_encoder_est)
         self.ppo.opt_foothold.load_state_dict(ckpt["opt_foothold"])

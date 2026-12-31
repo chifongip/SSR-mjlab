@@ -10,7 +10,7 @@ MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid 
 
 - **Robot (`src/ssr_mjlab/robots/x2_ultra/`)**: Built from the vendored official AgiBot X2 Ultra MJCF/URDF (`assets/robots/x2_ultra/`) with `head_yaw_joint` and `head_pitch_joint` excluded (head inertia merged into `torso_link`), `waist_pitch/roll` and `6` wrist joints welded, fitted capsule collision geometry (including `7` parallel foot sole capsules), `HOME_KEYFRAME` default pose, and exact Table 14 PD gains and action scales (`50 Hz`).
 - **Curriculum Terrains & Broadphase (`src/ssr_mjlab/terrains/`)**: `5` terrain families (`slope`, `stairs`, `discrete`, `gap`, `platform`) × `20` difficulty levels (`8 m × 4 m` tiles), `2.5 cm` vectorized GPU heightfield, and `TerrainBroadphase` (`NXN`) to avoid 4096-env sweep-and-prune overflow.
-- **Depth Camera (`src/ssr_mjlab/sensors/`)**: NVIDIA Warp implementation of SSR Algorithm 1 on a waist-mounted (`waist_yaw_link`, `50 deg` downward pitch) D435i camera using decimated true link meshes (`< 15,000` triangles total) with per-env pose/FoV randomization and self-occluded pixel noise.
+- **Depth Camera (`src/ssr_mjlab/sensors/`)**: NVIDIA Warp implementation of SSR Algorithm 1 supporting both the default waist-mounted D435i (`--camera waist`, `waist_yaw_link`, `50 deg` downward pitch) and the built-in head-mounted Orbbec Gemini 335 (`--camera head`, `torso_link`, `42.1 deg` factory pitch, `0–2` step depth delay DR, and `torso_link` housing self-occlusion exclusion) using decimated true link meshes (`< 15,000` triangles total).
 - **Networks & Learning (`src/ssr_mjlab/models/`, `src/ssr_mjlab/learning/`)**: Exact $C_2$-equivariant recurrent cross-modal encoder (`EqMLP`, `EqCNN`, `EqGRU`), `VelocityEstimator`, 5-expert `MoEActor`, 3-head `MultiCritic`, `FootholdImaginationModel` (activated once `global_mean_terrain_level > 2`), Latent-Space Symmetry Augmentation, and a full 5-terrain Multi-Discriminator AMP implementation (disabled by default via `use_amp=False` since the paper did not release its motion dataset).
 
 ## Environment Setup & Asset Preparation
@@ -38,6 +38,10 @@ MJLab (`1.6.0`) reproduction of *SSR: Scaling Surefooted and Symmetric Humanoid 
 # Full training on 4x NVIDIA RTX 6000 Ada Pro (4096 total envs = 1024 envs/GPU)
 ./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
   --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_4gpu --run-name main
+
+# Train with built-in head RGB-D camera (Orbbec Gemini 335; checkpoint records camera_preset=head)
+./mjlab-env.sh run torchrun --standalone --nproc-per-node=4 scripts/train.py \
+  --camera head --num-envs 4096 --max-iterations 20000 --use-amp false --log-dir runs/ssr_x2_head
 
 # Monitor TensorBoard across timestamped runs
 tensorboard --logdir runs/ssr_x2_4gpu
@@ -71,6 +75,10 @@ Run the MuJoCo simulator and standalone 50 Hz SSR policy in two terminals (`--mo
 ./sim2sim-env.sh sim --scene flat --no-joystick
 ./sim2sim-env.sh sim --spawn 8.0 0 0.68 --depth-fps 60
 ./sim2sim-env.sh sim --no-camera-viz --no-depth-overlay
+
+# Head-mounted Gemini 335 sim2sim (uses ssr_sim2sim_head.yaml: 60 Hz, depth_delay=1)
+./sim2sim-env.sh sim --camera head
+./sim2sim-env.sh policy --camera head --model-path runs/ssr_x2_head/model_020000.pt
 
 # Terminal 2: Standalone 50 Hz SSR ONNX policy
 ./sim2sim-env.sh policy --model-path runs/ssr_x2_4gpu/model_020000.pt
@@ -125,6 +133,11 @@ Headless validation & automated 5-category course testing (`slope`, `stairs`, `d
 MPLCONFIGDIR=/tmp/mpl ./mjlab-env.sh run python scripts/inspect_scene.py \
   --mode scene --viewer none --terrain stairs_down --level 10 \
   --camera-png out/camera_check.png --depth-png out/depth_check.png --atlas-png out/atlas_check.png
+
+# Inspect the head-mounted Gemini 335 camera frustum and depth view headlessly
+MPLCONFIGDIR=/tmp/mpl ./mjlab-env.sh run python scripts/inspect_scene.py \
+  --mode scene --camera head --viewer none --terrain stairs_down --level 10 \
+  --camera-png out/head_camera_check.png --depth-png out/head_depth_check.png
 
 # Interactive policy playback (native MuJoCo viewer or Viser web viewer; full 7-column atlas by default)
 ./mjlab-env.sh run python scripts/play.py --checkpoint runs/ssr_x2_4gpu/model_020000.pt --terrain stairs_up --level 10 --viewer native

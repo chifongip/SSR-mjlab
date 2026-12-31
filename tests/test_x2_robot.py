@@ -19,17 +19,21 @@ from mjlab.terrains import TerrainEntityCfg
 
 from ssr_mjlab import get_x2_source_dir
 from ssr_mjlab.robots.x2_ultra import (
+    CAMERA_MOUNTS,
     CANONICAL_JOINT_NAMES,
     CONTROL_DECIMATION,
     DEFAULT_JOINT_POS,
     EXCLUDED_JOINTS,
+    HEAD_CAMERA_MOUNT,
     JOINT_FRICTIONLOSS,
     JOINT_SOFT_LIMIT_FACTOR,
     MIRROR_JOINT_SIGNS,
     NUM_ACTIONS,
     PHYSICS_DT,
     SsrJointControlCfg,
+    WAIST_CAMERA_MOUNT,
     build_x2_ultra_spec,
+    get_camera_mount,
     get_occluder_mesh_manifest,
     make_x2_ultra_cfg,
 )
@@ -119,6 +123,23 @@ class TestX2UltraRobot(unittest.TestCase):
                 total_tris += len(mesh.faces)
         self.assertGreater(total_tris, 2000)
         self.assertLess(total_tris, 15000)
+
+    def test_camera_mount_sites_and_presets(self) -> None:
+        self.assertEqual(set(CAMERA_MOUNTS), {"waist", "head"})
+        self.assertIs(get_camera_mount("waist"), WAIST_CAMERA_MOUNT)
+        self.assertIs(get_camera_mount("head"), HEAD_CAMERA_MOUNT)
+        with self.assertRaises(ValueError):
+            get_camera_mount("unknown_camera")
+
+        model = build_x2_ultra_spec().compile()
+        for preset, mount in CAMERA_MOUNTS.items():
+            sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, str(mount["site_name"]))
+            self.assertGreaterEqual(sid, 0, f"Missing camera site for preset {preset!r}")
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, str(mount["parent_body"]))
+            self.assertEqual(int(model.site_bodyid[sid]), bid)
+            self.assertTrue(
+                np.allclose(model.site_pos[sid], np.asarray(mount["pos"], dtype=np.float64), atol=1e-6)
+            )
 
     def test_pd_standing_settle_and_balance_2s(self) -> None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
