@@ -1522,6 +1522,141 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
         self.assertTrue(torch.allclose(act0, act1, atol=1e-6))
         self.assertTrue(torch.allclose(enc0, enc1, atol=1e-6))
 
+    def test_ppo_nonfinite_gradient_skips_step_and_preserves_weights(self) -> None:
+        import math
+        import warnings
+        from ssr_mjlab.learning.ppo_ssr import SsrPPO
+
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, is_distributed=False, device="cpu")
+        cfg = SsrTrainCfg(
+            num_envs=8,
+            num_steps_per_iter=4,
+            num_learning_epochs=2,
+            num_encoder_epochs=0,
+            num_mini_batches=2,
+            learning_rate=5e-4,
+            desired_kl=0.01,
+            kl_early_stop_factor=10.0,
+            use_amp=False,
+        )
+        torch.manual_seed(73)
+        ppo = SsrPPO(cfg, ctx)
+
+        storage = RolloutStorage(num_steps=4, num_envs=8, device="cpu")
+        storage.clear(torch.zeros(8, 256))
+        for _ in range(4):
+            obs_a = torch.randn(8, 123)
+            priv = torch.randn(8, 375)
+            with torch.no_grad():
+                act, logp, mean = ppo.actor.act(obs_a)
+                std = ppo.actor.get_std().unsqueeze(0).expand_as(mean)
+                v_l, v_f, v_s = ppo.critics(priv)
+            storage.add(
+                proprio=torch.randn(8, 72),
+                next_proprio=torch.randn(8, 72),
+                proprio_history=torch.randn(8, 5, 72),
+                depth=torch.rand(8, 1, 36, 36),
+                privileged=priv,
+                actor_obs=obs_a,
+                actions=act,
+                old_log_probs=logp,
+                old_means=mean,
+                old_stds=std,
+                values_l=v_l,
+                values_f=v_f,
+                values_s=v_s,
+                rewards_l=torch.randn(8),
+                rewards_f=torch.zeros(8),
+                rewards_s=torch.zeros(8),
+                dones=torch.zeros(8, dtype=torch.bool),
+                time_outs=torch.zeros(8, dtype=torch.bool),
+                root_pos_w=torch.zeros(8, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(8, 4),
+                foot_sole_pos_w=torch.zeros(8, 2, 3),
+                foot_contacts=torch.ones(8, 2, dtype=torch.bool),
+                amp_obs=torch.zeros(8, 315),
+                terrain_types=torch.zeros(8, dtype=torch.long),
+            )
+        storage.compute_future_foothold_targets()
+        storage.compute_returns_and_advantages(
+            torch.zeros(8),
+            torch.zeros(8),
+            torch.zeros(8),
+            gamma=0.99,
+            gae_lambda=0.95,
+            w_l=1.0,
+            w_f=0.0,
+            w_s=0.0,
+        )
+
+        step_count = 0
+        orig_step = ppo.opt_ppo.step
+
+        def _counting_step(*args, **kwargs):
+            nonlocal step_count
+            step_count += 1
+            return orig_step(*args, **kwargs)
+
+        ppo.opt_ppo.step = _counting_step  # type: ignore[method-assign]
+
+        # 1. Inject +Inf into actor grad on mini-batch 0 only (clip_grad_norm_ turns Inf*0 -> NaN):
+        #    must skip that mini-batch, keep all weights & logged metrics finite, and run the other 3.
+        bwd_calls = 0
+
+        def _inject_inf_once(grad: torch.Tensor) -> torch.Tensor:
+            nonlocal bwd_calls
+            bwd_calls += 1
+            if bwd_calls == 1:
+                bad = grad.clone()
+                bad.view(-1)[0] = float("inf")
+                return bad
+            return grad
+
+        h_actor = ppo.actor.experts[0][0].weight.register_hook(_inject_inf_once)
+        try:
+            with warnings.catch_warnings(record=True) as caught_actor:
+                warnings.simplefilter("always")
+                m_actor = ppo.update(storage)
+        finally:
+            h_actor.remove()
+
+        self.assertEqual(step_count, cfg.num_learning_epochs * cfg.num_mini_batches - 1)
+        self.assertTrue(any("Non-finite PPO gradient" in str(w.message) for w in caught_actor))
+        self.assertTrue(math.isfinite(m_actor["grad_norm_actor"]))
+        self.assertTrue(math.isfinite(m_actor["grad_norm_critic"]))
+        for p in list(ppo.actor.parameters()) + list(ppo.critics.parameters()):
+            self.assertTrue(torch.isfinite(p).all())
+
+        # 2. Inject NaN into critic grad on every mini-batch: must skip all steps, preserve weights,
+        #    and clear stale NaN gradients.
+        step_count = 0
+        actor_snap = [p.detach().clone() for p in ppo.actor.parameters()]
+        critic_snap = [p.detach().clone() for p in ppo.critics.parameters()]
+
+        def _inject_nan(grad: torch.Tensor) -> torch.Tensor:
+            bad = grad.clone()
+            bad.view(-1)[0] = float("nan")
+            return bad
+
+        h_critic = ppo.critics.critic_locomotion[0].weight.register_hook(_inject_nan)
+        try:
+            with warnings.catch_warnings(record=True) as caught_critic:
+                warnings.simplefilter("always")
+                m_critic = ppo.update(storage)
+        finally:
+            h_critic.remove()
+
+        self.assertEqual(step_count, 0)
+        self.assertTrue(any("Non-finite PPO gradient" in str(w.message) for w in caught_critic))
+        self.assertEqual(m_critic["grad_norm_actor"], 0.0)
+        self.assertEqual(m_critic["grad_norm_critic"], 0.0)
+        for p, ref in zip(ppo.actor.parameters(), actor_snap, strict=True):
+            self.assertTrue(torch.equal(p.detach(), ref))
+            self.assertIsNone(p.grad)
+        for p, ref in zip(ppo.critics.parameters(), critic_snap, strict=True):
+            self.assertTrue(torch.equal(p.detach(), ref))
+            self.assertIsNone(p.grad)
+
     def test_actor_weight_decay_param_groups_and_resume_compat(self) -> None:
         import warnings
         from ssr_mjlab.learning.ppo_ssr import SsrPPO

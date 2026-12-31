@@ -471,6 +471,17 @@ class SsrPPO:
             grad_norm_critic = torch.nn.utils.clip_grad_norm_(
                 self._active_critic_params, cfg.max_grad_norm
             )
+            # IEEE-754 NaN/Inf propagates identically across all ranks via _ppo_reducer.reduce()
+            if not bool(
+                (torch.isfinite(grad_norm_actor) & torch.isfinite(grad_norm_critic)).item()
+            ):
+                self.opt_ppo.zero_grad(set_to_none=True)
+                warnings.warn(
+                    "Non-finite PPO gradient detected; skipping optimizer step for this mini-batch.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
             self.opt_ppo.step()
 
             with torch.no_grad():
