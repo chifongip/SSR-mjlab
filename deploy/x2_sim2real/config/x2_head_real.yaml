@@ -1,0 +1,99 @@
+# AgiBot X2 Ultra Head-Camera SSR Sim2Real Deployment Configuration
+# Verified against:
+#   - runs/ssr_x2_head/2026-12-30_17-21-04/params/env.yaml
+#   - assets/robots/x2_ultra/x2_ultra.xml (31-DoF axes & joint limits)
+#   - Jetson Orin NX 16GB SUPER 50 Hz live soak (cpu:4:nospin, p99 3.57 ms, 20.9% CPU)
+
+model_path: policy.onnx
+
+ros:
+  node_name: ssr_x2_real_controller
+  # -1 inherits the container's active ROS_DOMAIN_ID and FastDDS profile untouched.
+  domain_id: -1
+  topics:
+    leg_state_topic: /aima/hal/joint/leg/state
+    waist_state_topic: /aima/hal/joint/waist/state
+    arm_state_topic: /aima/hal/joint/arm/state
+    head_state_topic: /aima/hal/joint/head/state
+    leg_command_topic: /aima/hal/joint/leg/command
+    waist_command_topic: /aima/hal/joint/waist/command
+    arm_command_topic: /aima/hal/joint/arm/command
+    head_command_topic: /aima/hal/joint/head/command
+    imu_topic: /aima/hal/imu/torso/state
+    depth_topic: /aima/hal/sensor/rgbd_head_front/depth_image
+    joy_topic: /joy
+
+timing:
+  control_dt: 0.02              # 50 Hz policy control rate (matches training decimation=4 * 0.005s)
+  publish_dt: 0.02              # 50 Hz C++ command publisher (matches x2_locomimic_real; set 0.002 for 500 Hz)
+  startup_state_timeout: 10.0   # Seconds to wait for all 31 joints + pelvis IMU at startup
+  joint_default_duration: 1.5   # Linear ramp duration from measured q -> HOME_KEYFRAME
+  status_hz: 5.0                # Compact terminal status refresh rate (0 disables)
+
+safety:
+  # Two-stage C++ AimDK watchdog (active during POSITION mode):
+  #   > 0.1s stale -> HOLD last measured q with active PD gains
+  #   > 0.5s stale -> latched DAMPING (Kp=0, Kd=5.0), requires RB+Y re-arm
+  state_timeout: 0.1
+  state_damping_timeout: 0.5
+  command_timeout: 0.1
+  command_damping_timeout: 0.5
+  default_damping: 5.0
+  shutdown_publish_duration: 0.2
+  # Entry gate on RB+X: refuse to start RL_DEFAULT if robot tilt exceeds 0.5 rad (~28.6 deg)
+  rl_entry_max_tilt_rad: 0.5
+  # Active RL fall cutoff: force DAMPING_DEFAULT if tilt exceeds 1.0 rad (~57.3 deg)
+  fall_tilt_threshold_rad: 1.0
+  # Head depth watchdog: > 0.25s stall zeros velocity command & holds last valid depth (no auto-damping)
+  depth_watchdog_timeout_s: 0.25
+
+depth:
+  target_size: 36
+  near_clip_m: 0.1
+  far_clip_m: 3.0
+  rotate_180: true              # Physical head Gemini 335 is mounted upside-down
+
+gains:
+  # Unified SSR Appendix D Table 14 gains (21 policy joints) + fixed-joint hold gains (10 joints)
+  # used identically in JOINT_DEFAULT and RL_DEFAULT (zero gain step jump on RB+X).
+  kp_scale: 1.0
+  kd_scale: 1.0
+  # Optional per-joint overrides by exact joint name, e.g.:
+  # kp_overrides:
+  #   waist_pitch_joint: 250.0
+  kp_overrides: {}
+  kd_overrides: {}
+
+joystick:
+  # Supported profiles: ps5_bluetooth_jetson, ps5_bluetooth, ps5, xbox_bluetooth, xbox
+  profile: ps5_bluetooth_jetson
+  timeout_s: 0.5
+  queue_capacity: 64
+  combination_init_buttons: [LB, RB]
+  triggers:
+    RB+A: "[PASSIVE_DEFAULT]"
+    RB+B: "[DAMPING_DEFAULT]"
+    RB+Y: "[JOINT_DEFAULT]"
+    RB+X: "[RL_DEFAULT]"
+
+velocity:
+  # Conservative real-robot caps (REP-103: +vx forward, +vy left, +wz CCW)
+  vx_min: -0.5
+  vx_max: 0.8
+  vy_max: 0.3
+  wz_max: 0.8
+  deadzone: 0.08
+  zero_cmd_eps: 0.15            # Matches SSR training ZERO_CMD_EPS (no 0 < ||u|| <= 0.15 commands)
+  command_decay: 0.95           # Smooth deceleration on stick release (set 0.0 for instant stop)
+
+onnxruntime:
+  # Benchmark-optimal Orin NX configuration (p99 3.57 ms, 20.9% total CPU)
+  intra_op_threads: 4
+  inter_op_threads: 1
+  allow_spinning: false
+  warmup_runs: 10
+
+recording:
+  # Opt-in via --record CLI flag (disabled by default for zero overhead)
+  max_steps: 15000              # 5 minutes @ 50 Hz
+  output_dir: logs

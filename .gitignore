@@ -15,6 +15,12 @@ build/
 # Training runs & diagnostic outputs
 runs/
 out/
+deploy/orin_stress_test/build/
+deploy/orin_stress_test/results/
+deploy/orin_stress_test/_ssr_ros2_bridge*.so
+deploy/x2_sim2real/build/
+deploy/x2_sim2real/logs/
+deploy/x2_sim2real/_ssr_x2_real*.so
 
 # Non-essential reference / generated files in docs/ and local hardware artifacts
 docs/camera_mount_check.png
