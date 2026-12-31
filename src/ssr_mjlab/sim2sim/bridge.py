@@ -9,13 +9,20 @@ from typing import Any
 
 import numpy as np
 
-from ssr_mjlab.robots.x2_ultra.config import CANONICAL_JOINT_NAMES, NUM_ACTIONS
+from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_JOINT_NAMES,
+    CANONICAL_JOINT_NAMES,
+    FIXED_JOINT_NAMES,
+    NUM_ACTIONS,
+    NUM_FIXED_JOINTS,
+    NUM_TOTAL_JOINTS,
+)
 from ssr_mjlab.sim2sim.depth import DEPTH_CAMERA_NAME, meters_to_ros_image
 from ssr_mjlab.sim2sim.scene import CourseModelInfo
 
 logger = logging.getLogger(__name__)
 
-# Official AgiBot X2 joint area groupings matching x2_rl_deploy / aimdk_msgs.
+# Canonical 21 policy joint groupings (preserved for policy observation/action consumers).
 LEG_JOINT_NAMES: tuple[str, ...] = CANONICAL_JOINT_NAMES[0:12]
 WAIST_JOINT_NAMES: tuple[str, ...] = CANONICAL_JOINT_NAMES[12:13]
 ARM_JOINT_NAMES: tuple[str, ...] = CANONICAL_JOINT_NAMES[13:21]
@@ -27,8 +34,48 @@ JOINT_AREA_MAP: dict[str, tuple[str, ...]] = {
     "arm": ARM_JOINT_NAMES,
     "head": HEAD_JOINT_NAMES,
 }
+
+# Full 31-DoF AimDK HAL joint groupings matching real X2 Ultra /aima/hal/joint/*/state & command.
+ALL_WAIST_JOINT_NAMES: tuple[str, ...] = (
+    "waist_yaw_joint",
+    "waist_pitch_joint",
+    "waist_roll_joint",
+)
+ALL_ARM_JOINT_NAMES: tuple[str, ...] = (
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint",
+    "right_wrist_yaw_joint",
+    "right_wrist_pitch_joint",
+    "right_wrist_roll_joint",
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "left_wrist_yaw_joint",
+    "left_wrist_pitch_joint",
+    "left_wrist_roll_joint",
+)
+ALL_HEAD_JOINT_NAMES: tuple[str, ...] = (
+    "head_yaw_joint",
+    "head_pitch_joint",
+)
+ALL_JOINT_AREA_MAP: dict[str, tuple[str, ...]] = {
+    "leg": LEG_JOINT_NAMES,
+    "waist": ALL_WAIST_JOINT_NAMES,
+    "arm": ALL_ARM_JOINT_NAMES,
+    "head": ALL_HEAD_JOINT_NAMES,
+}
+
 CANONICAL_JOINT_INDEX: dict[str, int] = {
     name: idx for idx, name in enumerate(CANONICAL_JOINT_NAMES)
+}
+FIXED_JOINT_INDEX: dict[str, int] = {
+    name: idx for idx, name in enumerate(FIXED_JOINT_NAMES)
+}
+ALL_JOINT_INDEX: dict[str, int] = {
+    name: idx for idx, name in enumerate(ALL_JOINT_NAMES)
 }
 
 DEFAULT_ROS_TOPICS: dict[str, str] = {
@@ -209,7 +256,7 @@ class AimdkRos2Bridge:
         self._depth_pub = self.node.create_publisher(Image, topics["depth_image"], qos)
         self._joy_pub = self.node.create_publisher(Joy, topics["joy"], qos)
 
-        # Latest command buffers (21 canonical joints)
+        # Latest command buffers (21 canonical policy joints + 10 PD-held fixed joints)
         self._cmd_lock = threading.Lock()
         self._has_cmd = False
         self._cmd_q = np.zeros(NUM_ACTIONS, dtype=np.float64)
@@ -217,6 +264,12 @@ class AimdkRos2Bridge:
         self._cmd_tau = np.zeros(NUM_ACTIONS, dtype=np.float64)
         self._cmd_kp = np.zeros(NUM_ACTIONS, dtype=np.float64)
         self._cmd_kd = np.zeros(NUM_ACTIONS, dtype=np.float64)
+        self._has_fixed_cmd = np.zeros(NUM_FIXED_JOINTS, dtype=bool)
+        self._fixed_cmd_q = np.zeros(NUM_FIXED_JOINTS, dtype=np.float64)
+        self._fixed_cmd_dq = np.zeros(NUM_FIXED_JOINTS, dtype=np.float64)
+        self._fixed_cmd_tau = np.zeros(NUM_FIXED_JOINTS, dtype=np.float64)
+        self._fixed_cmd_kp = np.zeros(NUM_FIXED_JOINTS, dtype=np.float64)
+        self._fixed_cmd_kd = np.zeros(NUM_FIXED_JOINTS, dtype=np.float64)
         self._cmd_vel: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
         # Subscribers: Policy -> Sim
@@ -257,15 +310,24 @@ class AimdkRos2Bridge:
         with self._cmd_lock:
             updated = False
             for jcmd in msg.joints:
-                idx = CANONICAL_JOINT_INDEX.get(str(jcmd.name))
-                if idx is None:
+                name = str(jcmd.name)
+                idx = CANONICAL_JOINT_INDEX.get(name)
+                if idx is not None:
+                    self._cmd_q[idx] = float(jcmd.position)
+                    self._cmd_dq[idx] = float(jcmd.velocity)
+                    self._cmd_tau[idx] = float(jcmd.effort)
+                    self._cmd_kp[idx] = float(jcmd.stiffness)
+                    self._cmd_kd[idx] = float(jcmd.damping)
+                    updated = True
                     continue
-                self._cmd_q[idx] = float(jcmd.position)
-                self._cmd_dq[idx] = float(jcmd.velocity)
-                self._cmd_tau[idx] = float(jcmd.effort)
-                self._cmd_kp[idx] = float(jcmd.stiffness)
-                self._cmd_kd[idx] = float(jcmd.damping)
-                updated = True
+                fidx = FIXED_JOINT_INDEX.get(name)
+                if fidx is not None:
+                    self._fixed_cmd_q[fidx] = float(jcmd.position)
+                    self._fixed_cmd_dq[fidx] = float(jcmd.velocity)
+                    self._fixed_cmd_tau[fidx] = float(jcmd.effort)
+                    self._fixed_cmd_kp[fidx] = float(jcmd.stiffness)
+                    self._fixed_cmd_kd[fidx] = float(jcmd.damping)
+                    self._has_fixed_cmd[fidx] = True
             if updated:
                 self._has_cmd = True
 
@@ -292,6 +354,19 @@ class AimdkRos2Bridge:
                 self._cmd_kd.copy(),
             )
 
+    def get_latest_fixed_command(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        with self._cmd_lock:
+            return (
+                self._has_fixed_cmd.copy(),
+                self._fixed_cmd_q.copy(),
+                self._fixed_cmd_dq.copy(),
+                self._fixed_cmd_tau.copy(),
+                self._fixed_cmd_kp.copy(),
+                self._fixed_cmd_kd.copy(),
+            )
+
     def get_latest_cmd_vel(self) -> tuple[float, float, float]:
         with self._cmd_lock:
             return self._cmd_vel
@@ -311,11 +386,17 @@ class AimdkRos2Bridge:
         self._seq += 1
         seq = self._seq
 
-        q_canon = qpos[self.info.qpos_adr]
-        dq_canon = qvel[self.info.dof_adr]
-        tau_canon = actuator_force[:NUM_ACTIONS]
+        q_all = np.concatenate(
+            [qpos[self.info.qpos_adr], qpos[self.info.fixed_qpos_adr]]
+        )
+        dq_all = np.concatenate(
+            [qvel[self.info.dof_adr], qvel[self.info.fixed_dof_adr]]
+        )
+        tau_all = np.zeros(NUM_TOTAL_JOINTS, dtype=np.float64)
+        n_act = min(len(actuator_force), NUM_TOTAL_JOINTS)
+        tau_all[:n_act] = actuator_force[:n_act]
 
-        for area, joint_names in JOINT_AREA_MAP.items():
+        for area, joint_names in ALL_JOINT_AREA_MAP.items():
             msg = JointStateArray()
             msg.header.stamp = stamp
             msg.header.meas_stamp = stamp
@@ -323,12 +404,12 @@ class AimdkRos2Bridge:
             msg.header.sequence = seq
             joints = []
             for name in joint_names:
-                idx = CANONICAL_JOINT_INDEX[name]
+                idx = ALL_JOINT_INDEX[name]
                 js = JointState()
                 js.name = name
-                js.position = float(q_canon[idx])
-                js.velocity = float(dq_canon[idx])
-                js.effort = float(tau_canon[idx])
+                js.position = float(q_all[idx])
+                js.velocity = float(dq_all[idx])
+                js.effort = float(tau_all[idx])
                 js.error_code = 0
                 joints.append(js)
             msg.joints = joints

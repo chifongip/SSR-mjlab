@@ -354,6 +354,34 @@ class TestWarpDepthCamera(unittest.TestCase):
             diff = (cam.last_depth_m[1] - d_clean).abs()
             self.assertLess(float(diff[occ[1, 0] == 0].max().item()), 1e-6)
             self.assertGreater(float(diff[occ[1, 0] > 0].std().item()), 0.02)
+
+            # 5. Because head camera is mounted on articulated head_pitch_link, pitching head_pitch_joint
+            # downward (+0.25 rad) must pitch the camera ray steeper and reduce center slant depth.
+            hp_ids, _ = robot.find_joints(["head_pitch_joint"], preserve_order=True)
+            hp_id = torch.tensor(hp_ids, dtype=torch.long, device=env.device)
+            cam._local_pos[0] = torch.tensor(
+                HEAD_CAMERA_MOUNT["pos"], dtype=torch.float32, device=env.device
+            )
+            cam._local_quat_wxyz[0] = quat_from_euler_xyz(
+                torch.zeros(1, device=env.device),
+                torch.tensor([math.radians(float(HEAD_CAMERA_MOUNT["pitch_down_deg"]))], device=env.device),
+                torch.zeros(1, device=env.device),
+            )[0]
+            robot.write_joint_state_to_sim(
+                torch.full((2, 1), 0.25, device=env.device),
+                torch.zeros((2, 1), device=env.device),
+                joint_ids=hp_id,
+            )
+            env.scene.write_data_to_sim()
+            env.sim.forward()
+            env.scene.update(dt=0.0)
+            cam.render(add_self_occlusion_noise=False, update_delay_queue=False)
+            pitched_center_m = float(cam.last_depth_m[0, 18, 18].item())
+            self.assertLess(
+                pitched_center_m,
+                center_m - 0.20,
+                f"Expected head_pitch_joint=+0.25 rad to shorten slant depth ({center_m:.3f} -> {pitched_center_m:.3f})",
+            )
         finally:
             env.close()
 

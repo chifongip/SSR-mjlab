@@ -1,4 +1,4 @@
-"""AgiBot X2 Ultra (21 policy DoF) robot asset and PD controller."""
+"""AgiBot X2 Ultra (31 articulated DoF / 21 policy DoF) robot asset and PD controller."""
 
 from __future__ import annotations
 
@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING
 
 from ssr_mjlab.robots.x2_ultra.config import (
     ACTION_CLIP,
+    ALL_DEFAULT_JOINT_POS,
+    ALL_EFFORT_LIMITS_NM,
+    ALL_JOINT_NAMES,
     CAMERA_MOUNTS,
     CAMERA_PRESETS,
     CANONICAL_JOINT_NAMES,
@@ -16,6 +19,11 @@ from ssr_mjlab.robots.x2_ultra.config import (
     DEFAULT_ROOT_QUAT_WXYZ,
     EFFORT_LIMITS_NM,
     EXCLUDED_JOINTS,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_EFFORT_LIMITS_NM,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
+    FIXED_JOINT_NAMES,
     FOOT_BODY_NAMES,
     FOOT_SOLE_OFFSET,
     FOOT_SOLE_SITE_NAMES,
@@ -32,6 +40,8 @@ from ssr_mjlab.robots.x2_ultra.config import (
     JOINT_VELOCITY_LIMITS,
     MIRROR_JOINT_SIGNS,
     NUM_ACTIONS,
+    NUM_FIXED_JOINTS,
+    NUM_TOTAL_JOINTS,
     OBS_CLIP,
     OBS_HEIGHT_CLIP,
     OBS_SCALE_HEIGHT,
@@ -52,6 +62,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ACTION_CLIP",
+    "ALL_DEFAULT_JOINT_POS",
+    "ALL_EFFORT_LIMITS_NM",
+    "ALL_JOINT_NAMES",
     "CAMERA_MOUNTS",
     "CAMERA_PRESETS",
     "CANONICAL_JOINT_NAMES",
@@ -62,6 +75,11 @@ __all__ = [
     "DEFAULT_ROOT_QUAT_WXYZ",
     "EFFORT_LIMITS_NM",
     "EXCLUDED_JOINTS",
+    "FIXED_DEFAULT_JOINT_POS",
+    "FIXED_EFFORT_LIMITS_NM",
+    "FIXED_JOINT_KD",
+    "FIXED_JOINT_KP",
+    "FIXED_JOINT_NAMES",
     "FOOT_BODY_NAMES",
     "FOOT_SOLE_OFFSET",
     "FOOT_SOLE_SITE_NAMES",
@@ -78,6 +96,8 @@ __all__ = [
     "JOINT_VELOCITY_LIMITS",
     "MIRROR_JOINT_SIGNS",
     "NUM_ACTIONS",
+    "NUM_FIXED_JOINTS",
+    "NUM_TOTAL_JOINTS",
     "OBS_CLIP",
     "OBS_HEIGHT_CLIP",
     "OBS_SCALE_HEIGHT",

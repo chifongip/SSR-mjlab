@@ -15,16 +15,20 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_EFFORT_LIMITS_NM,
+    ALL_JOINT_NAMES,
     CANONICAL_JOINT_NAMES,
     DEFAULT_CAMERA_PRESET,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
-    EFFORT_LIMITS_NM,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_JOINT_NAMES,
     FOOT_SOLE_SITE_NAMES,
     JOINT_ARMATURE,
     JOINT_FRICTIONLOSS,
     NUM_ACTIONS,
+    NUM_FIXED_JOINTS,
     PHYSICS_DT,
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
@@ -223,11 +227,13 @@ def composite_overlay(
 
 @dataclass(frozen=True)
 class CourseModelInfo:
-    """Compiled MuJoCo model paired with canonical joint/body/site index lookups."""
+    """Compiled 31-DoF MuJoCo model paired with canonical & fixed joint/body/site index lookups."""
 
     mj_model: mujoco.MjModel
-    qpos_adr: np.ndarray  # [21] indices into mj_data.qpos
-    dof_adr: np.ndarray  # [21] indices into mj_data.qvel
+    qpos_adr: np.ndarray  # [21] indices into mj_data.qpos (canonical policy joints)
+    dof_adr: np.ndarray  # [21] indices into mj_data.qvel (canonical policy joints)
+    fixed_qpos_adr: np.ndarray  # [10] indices into mj_data.qpos (PD-held fixed joints)
+    fixed_dof_adr: np.ndarray  # [10] indices into mj_data.qvel (PD-held fixed joints)
     torso_body_id: int
     terrain_body_id: int
     foot_site_ids: tuple[int, ...]
@@ -237,7 +243,7 @@ class CourseModelInfo:
 def _build_dual_lod_x2_spec(
     *, exclude_occluder_bodies: tuple[str, ...] = ()
 ) -> mujoco.MjSpec:
-    """Build 21-DoF X2 Ultra spec with Dual-LOD visuals (group 1 full CAD, group 5 <15k depth).
+    """Build 31-DoF X2 Ultra spec with Dual-LOD visuals (group 1 full CAD, group 5 <15k depth).
 
     Starts from ``build_x2_ultra_xml()`` and matches ``build_x2_ultra_spec()`` physics 1-to-1
     without modifying any training-side robot builder code.
@@ -313,7 +319,7 @@ def _build_dual_lod_x2_spec(
 
 
 def _build_base_x2_spec(*, camera_preset: str = DEFAULT_CAMERA_PRESET) -> mujoco.MjSpec:
-    """Build 21-DoF X2 Ultra MjSpec with canonical actuators, depth camera, and lighting."""
+    """Build 31-DoF X2 Ultra MjSpec with all 31 actuators, depth camera, and lighting."""
     cam_mount = get_camera_mount(camera_preset)
     spec = _build_dual_lod_x2_spec(
         exclude_occluder_bodies=tuple(cam_mount["exclude_occluder_bodies"]),  # type: ignore[arg-type]
@@ -342,8 +348,8 @@ def _build_base_x2_spec(*, camera_preset: str = DEFAULT_CAMERA_PRESET) -> mujoco
     spec.visual.headlight.ambient = [0.30, 0.30, 0.30]
     spec.visual.headlight.specular = [0.10, 0.10, 0.10]
 
-    # Add 21 motor actuators in exact CANONICAL_JOINT_NAMES order.
-    for name, effort in zip(CANONICAL_JOINT_NAMES, EFFORT_LIMITS_NM, strict=True):
+    # Add all 31 motor actuators: 21 CANONICAL_JOINT_NAMES followed by 10 FIXED_JOINT_NAMES.
+    for name, effort in zip(ALL_JOINT_NAMES, ALL_EFFORT_LIMITS_NM, strict=True):
         spec.add_actuator(
             name=name,
             target=name,
@@ -393,6 +399,15 @@ def _index_compiled_model(mj_model: mujoco.MjModel) -> CourseModelInfo:
         qpos_adr[i] = mj_model.jnt_qposadr[jid]
         dof_adr[i] = mj_model.jnt_dofadr[jid]
 
+    fixed_qpos_adr = np.empty(NUM_FIXED_JOINTS, dtype=np.int64)
+    fixed_dof_adr = np.empty(NUM_FIXED_JOINTS, dtype=np.int64)
+    for i, jname in enumerate(FIXED_JOINT_NAMES):
+        jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        if jid < 0:
+            raise ValueError(f"Fixed joint missing in compiled model: {jname}")
+        fixed_qpos_adr[i] = mj_model.jnt_qposadr[jid]
+        fixed_dof_adr[i] = mj_model.jnt_dofadr[jid]
+
     torso_body_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     if torso_body_id < 0:
         torso_body_id = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
@@ -413,6 +428,8 @@ def _index_compiled_model(mj_model: mujoco.MjModel) -> CourseModelInfo:
         mj_model=mj_model,
         qpos_adr=qpos_adr,
         dof_adr=dof_adr,
+        fixed_qpos_adr=fixed_qpos_adr,
+        fixed_dof_adr=fixed_dof_adr,
         torso_body_id=torso_body_id,
         terrain_body_id=terrain_body_id,
         foot_site_ids=foot_site_ids,
@@ -560,7 +577,7 @@ def build_sim2sim_model(
     seed: int = 42,
     camera_preset: str = DEFAULT_CAMERA_PRESET,
 ) -> CourseModelInfo:
-    """Build a pure-MuJoCo 21-DoF X2 Ultra model for ``course``, ``flat``, or custom XML."""
+    """Build a pure-MuJoCo 31-DoF X2 Ultra model for ``course``, ``flat``, or custom XML."""
     scene_str = str(scene)
     if scene_str == "course":
         spec = _build_base_x2_spec(camera_preset=camera_preset)
@@ -580,7 +597,7 @@ def build_sim2sim_model(
 def build_auto_course_model(
     *, seed: int = 42, camera_preset: str = DEFAULT_CAMERA_PRESET
 ) -> CourseModelInfo:
-    """Build pure-MuJoCo 21-DoF X2 Ultra + 5-category +X SSR obstacle course."""
+    """Build pure-MuJoCo 31-DoF X2 Ultra + 5-category +X SSR obstacle course."""
     return build_sim2sim_model("course", seed=seed, camera_preset=camera_preset)
 
 
@@ -589,11 +606,13 @@ def reset_robot_to_standing(
     mj_data: mujoco.MjData,
     spawn_pos: tuple[float, float, float] | list[float] | np.ndarray = DEFAULT_ROOT_POS,
 ) -> None:
-    """Initialize floating base and 21 canonical joints to ``HOME_KEYFRAME`` standing pose."""
+    """Initialize floating base and all 31 joints to ``HOME_KEYFRAME`` standing pose."""
     mj_data.qpos[:3] = np.asarray(spawn_pos, dtype=np.float64)
     mj_data.qpos[3:7] = DEFAULT_ROOT_QUAT_WXYZ
     mj_data.qpos[info.qpos_adr] = DEFAULT_JOINT_POS
+    mj_data.qpos[info.fixed_qpos_adr] = FIXED_DEFAULT_JOINT_POS
     mj_data.qvel[:] = 0.0
+    mj_data.xfrc_applied[:] = 0.0
     mujoco.mj_forward(info.mj_model, mj_data)
 
 

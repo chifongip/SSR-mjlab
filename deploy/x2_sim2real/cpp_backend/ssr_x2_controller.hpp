@@ -32,7 +32,7 @@ struct ControllerConfig {
   int domain_id{-1};  // < 0 inherits active ROS_DOMAIN_ID / DDS environment
 
   double control_dt{0.02};
-  double publish_dt{0.02};
+  double publish_dt{0.002};
   double state_timeout{0.1};
   double state_damping_timeout{0.5};
   double command_timeout{0.1};

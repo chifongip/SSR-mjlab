@@ -13,14 +13,16 @@ import numpy as np
 import pytest
 
 from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_EFFORT_LIMITS_NM,
     CANONICAL_JOINT_NAMES,
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
-    EFFORT_LIMITS_NM,
+    FIXED_JOINT_NAMES,
     HEAD_CAMERA_MOUNT,
     JOINT_ARMATURE,
     JOINT_FRICTIONLOSS,
     NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
 )
@@ -61,7 +63,7 @@ def test_course_scene_matches_training_x2_ultra_spec(course_info) -> None:
     model = course_info.mj_model
     train_model = build_x2_ultra_spec().compile()
 
-    assert model.nu == NUM_ACTIONS == 21
+    assert model.nu == NUM_TOTAL_JOINTS == 31
     assert model.ncam == 1
     assert len(course_info.excluded_contact_body_ids) == len(TERMINATION_EXCLUDED_BODIES)
     assert len(course_info.foot_site_ids) == 2
@@ -122,7 +124,7 @@ def test_course_scene_matches_training_x2_ultra_spec(course_info) -> None:
     ]
     assert arrow_lengths and max(arrow_lengths) > 0.5
 
-    # Canonical 21 joints, actuator order, effort limits, armature, and frictionloss.
+    # Canonical 21 + fixed 10 joints, actuator order, effort limits, armature, and frictionloss.
     for i, jname in enumerate(CANONICAL_JOINT_NAMES):
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
         assert jid >= 0
@@ -132,8 +134,14 @@ def test_course_scene_matches_training_x2_ultra_spec(course_info) -> None:
         dof = int(course_info.dof_adr[i])
         assert model.dof_armature[dof] == pytest.approx(JOINT_ARMATURE)
         assert model.dof_frictionloss[dof] == pytest.approx(JOINT_FRICTIONLOSS)
+    for i, jname in enumerate(FIXED_JOINT_NAMES):
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jname)
+        assert jid >= 0
+        assert int(course_info.fixed_qpos_adr[i]) == int(model.jnt_qposadr[jid])
+        assert int(course_info.fixed_dof_adr[i]) == int(model.jnt_dofadr[jid])
+        assert mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, NUM_ACTIONS + i) == jname
 
-    np.testing.assert_allclose(model.actuator_ctrlrange[:, 1], EFFORT_LIMITS_NM)
+    np.testing.assert_allclose(model.actuator_ctrlrange[:, 1], ALL_EFFORT_LIMITS_NM)
     assert int((model.geom_group == TERRAIN_GEOM_GROUP).sum()) > 10
     assert [name for name, _, _ in TERRAIN_SECTIONS] == [
         "slope",
@@ -146,7 +154,7 @@ def test_course_scene_matches_training_x2_ultra_spec(course_info) -> None:
 
 def test_flat_scene_and_custom_xml_config_resolution(flat_info, tmp_path: Path) -> None:
     model = flat_info.mj_model
-    assert model.nu == NUM_ACTIONS
+    assert model.nu == NUM_TOTAL_JOINTS
     floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
     assert floor_id >= 0
     assert model.geom_group[floor_id] == TERRAIN_GEOM_GROUP
@@ -252,26 +260,32 @@ def test_head_camera_sim2sim_scene_and_depth() -> None:
     cam_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, cam_name)
     assert cam_id >= 0
 
-    torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
-    expected_pos = data.xpos[torso_id] + data.xmat[torso_id].reshape(3, 3) @ np.asarray(
+    parent_id = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_BODY, str(HEAD_CAMERA_MOUNT["parent_body"])
+    )
+    assert str(HEAD_CAMERA_MOUNT["parent_body"]) == "head_pitch_link"
+    expected_pos = data.xpos[parent_id] + data.xmat[parent_id].reshape(3, 3) @ np.asarray(
         HEAD_CAMERA_MOUNT["pos"], dtype=np.float64
     )
     np.testing.assert_allclose(data.cam_xpos[cam_id], expected_pos, atol=1e-6)
 
-    # Full-CAD group-1 visuals remain intact while torso_link is excluded from group-5 depth proxies.
-    torso_g1 = [
-        gid
-        for gid in range(model.ngeom)
-        if model.geom_bodyid[gid] == torso_id and model.geom_group[gid] == 1
-    ]
-    torso_g5 = [
-        gid
-        for gid in range(model.ngeom)
-        if model.geom_bodyid[gid] == torso_id
-        and model.geom_group[gid] == DEPTH_OCCLUDER_GEOM_GROUP
-    ]
-    assert len(torso_g1) >= 3
-    assert len(torso_g5) == 0
+    # Full-CAD group-1 visuals remain intact while excluded head/neck/torso bodies have 0 group-5 proxies.
+    for excluded_name in ("head_pitch_link", "head_yaw_link", "torso_link"):
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, excluded_name)
+        assert bid >= 0
+        g1 = [
+            gid
+            for gid in range(model.ngeom)
+            if model.geom_bodyid[gid] == bid and model.geom_group[gid] == 1
+        ]
+        g5 = [
+            gid
+            for gid in range(model.ngeom)
+            if model.geom_bodyid[gid] == bid
+            and model.geom_group[gid] == DEPTH_OCCLUDER_GEOM_GROUP
+        ]
+        assert len(g1) >= 1, f"Expected full-CAD visual on {excluded_name}"
+        assert len(g5) == 0, f"Expected 0 depth proxies on excluded body {excluded_name}"
 
     cam = MujocoDepthCamera(model, cam_name)
     try:

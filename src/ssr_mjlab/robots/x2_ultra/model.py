@@ -1,4 +1,4 @@
-"""AgiBot X2 Ultra MJCF builder with excluded head joints, fixed-link inertia merging, and fitted capsule colliders."""
+"""AgiBot X2 Ultra 31-DoF MJCF builder with fitted capsule colliders and SSR sites."""
 
 from __future__ import annotations
 
@@ -11,15 +11,14 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ssr_mjlab import DOCS_ROOT, PACKAGE_ROOT, get_x2_source_dir
+from ssr_mjlab import DOCS_ROOT, get_x2_source_dir
 from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_DEFAULT_JOINT_POS,
+    ALL_EFFORT_LIMITS_NM,
+    ALL_JOINT_NAMES,
     CAMERA_MOUNTS,
-    CANONICAL_JOINT_NAMES,
-    DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
-    EFFORT_LIMITS_NM,
-    EXCLUDED_JOINTS,
     FOOT_SOLE_OFFSET,
     JOINT_ARMATURE,
     JOINT_FRICTIONLOSS,
@@ -34,20 +33,11 @@ DECIMATED_MESH_DIR: Path = Path(__file__).resolve().parent / "meshes_decimated"
 
 _NO_HEAD_REF_XML: Path = DOCS_ROOT / "x2_ultra_no_head.xml"
 
-# Collapse order matters: leaves must merge into parents before parents merge upward.
-_MERGE_STEPS: tuple[tuple[str, str], ...] = (
-    # Head links (2 head joints excluded per user specification) -> torso_link
-    ("head_pitch_link", "head_yaw_link"),
-    ("head_yaw_link", "torso_link"),
-    # Wrist links -> elbow_link (6 wrist joints welded)
-    ("left_wrist_roll_link", "left_wrist_pitch_link"),
-    ("left_wrist_pitch_link", "left_wrist_yaw_link"),
-    ("left_wrist_yaw_link", "left_elbow_link"),
-    ("right_wrist_roll_link", "right_wrist_pitch_link"),
-    ("right_wrist_pitch_link", "right_wrist_yaw_link"),
-    ("right_wrist_yaw_link", "right_elbow_link"),
-    # Waist pitch/roll welded: merge torso_link up or weld waist_pitch_link into torso_link
-    # while keeping torso_link rigidly attached to waist_yaw_link at waist_pitch_link's offset.
+_CONTACT_EXCLUSIONS: tuple[tuple[str, str], ...] = (
+    ("pelvis", "left_hip_roll_link"),
+    ("pelvis", "right_hip_roll_link"),
+    ("left_elbow_link", "left_wrist_pitch_link"),
+    ("right_elbow_link", "right_wrist_pitch_link"),
 )
 
 
@@ -80,130 +70,6 @@ def _element_transform(elem: ET.Element) -> tuple[np.ndarray, Rotation]:
     else:
         rot = Rotation.identity()
     return pos, rot
-
-
-def _inertial_in_parent(
-    inertial_el: ET.Element, parent_pos: np.ndarray, parent_rot: Rotation
-) -> tuple[float, np.ndarray, np.ndarray]:
-    mass = float(inertial_el.attrib["mass"])
-    local_pos, local_rot = _element_transform(inertial_el)
-    diag = _parse_vec(inertial_el.attrib["diaginertia"], (1e-6, 1e-6, 1e-6))
-    rot = parent_rot * local_rot
-    rmat = rot.as_matrix()
-    inertia = rmat @ np.diag(diag) @ rmat.T
-    center = parent_pos + parent_rot.apply(local_pos)
-    return mass, center, inertia
-
-
-def _write_merged_inertial(
-    parent_body: ET.Element, mass: float, center: np.ndarray, inertia: np.ndarray
-) -> None:
-    sym = 0.5 * (inertia + inertia.T)
-    eigvals, eigvecs = np.linalg.eigh(sym)
-    # Ensure a proper right-handed rotation matrix (det == +1)
-    if np.linalg.det(eigvecs) < 0.0:
-        eigvecs[:, 0] *= -1.0
-    eigvals = np.maximum(eigvals, 1e-9)
-    q_wxyz = _rot_to_quat_wxyz(Rotation.from_matrix(eigvecs))
-
-    old = parent_body.find("inertial")
-    if old is not None:
-        parent_body.remove(old)
-    el = ET.Element(
-        "inertial",
-        {
-            "pos": _fmt_vec(center),
-            "quat": _fmt_vec(q_wxyz),
-            "mass": f"{mass:.8g}",
-            "diaginertia": _fmt_vec(eigvals),
-        },
-    )
-    parent_body.insert(0, el)
-
-
-def _merge_inertial_pair(
-    parent_body: ET.Element,
-    child_body: ET.Element,
-    rel_pos: np.ndarray,
-    rel_rot: Rotation,
-) -> None:
-    c_in = child_body.find("inertial")
-    if c_in is None:
-        return
-    p_in = parent_body.find("inertial")
-    if p_in is None:
-        m1, c1, i1 = _inertial_in_parent(c_in, rel_pos, rel_rot)
-        _write_merged_inertial(parent_body, m1, c1, i1)
-        return
-
-    m0, c0, i0 = _inertial_in_parent(p_in, np.zeros(3), Rotation.identity())
-    m1, c1, i1 = _inertial_in_parent(c_in, rel_pos, rel_rot)
-    total_mass = m0 + m1
-    center = (m0 * c0 + m1 * c1) / total_mass
-    inertia = i0 + i1
-    for m, d in ((m0, c0 - center), (m1, c1 - center)):
-        inertia += m * (np.dot(d, d) * np.eye(3) - np.outer(d, d))
-    _write_merged_inertial(parent_body, total_mass, center, inertia)
-
-
-def _transform_geom_or_site(
-    elem: ET.Element, rel_pos: np.ndarray, rel_rot: Rotation
-) -> None:
-    if "fromto" in elem.attrib:
-        ft = _parse_vec(elem.attrib["fromto"], (0.0,) * 6)
-        p0 = rel_pos + rel_rot.apply(ft[:3])
-        p1 = rel_pos + rel_rot.apply(ft[3:])
-        elem.set("fromto", _fmt_vec(np.concatenate([p0, p1])))
-        return
-    l_pos, l_rot = _element_transform(elem)
-    new_pos = rel_pos + rel_rot.apply(l_pos)
-    new_rot = rel_rot * l_rot
-    elem.set("pos", _fmt_vec(new_pos))
-    elem.attrib.pop("euler", None)
-    elem.set("quat", _fmt_vec(_rot_to_quat_wxyz(new_rot)))
-
-
-def _find_body_and_parent(
-    root: ET.Element, name: str
-) -> tuple[ET.Element, ET.Element] | None:
-    for parent in root.iter("body"):
-        for child in parent.findall("body"):
-            if child.attrib.get("name") == name:
-                return child, parent
-    return None
-
-
-def _merge_child_into_parent(
-    worldbody: ET.Element, child_name: str, expected_parent_name: str
-) -> None:
-    found = _find_body_and_parent(worldbody, child_name)
-    if found is None:
-        raise ValueError(f"Body {child_name!r} not found in MJCF worldbody")
-    child, parent = found
-    if parent.attrib.get("name") != expected_parent_name:
-        raise ValueError(
-            f"Expected {child_name!r} parent to be {expected_parent_name!r}, "
-            f"got {parent.attrib.get('name')!r}"
-        )
-
-    rel_pos, rel_rot = _element_transform(child)
-    _merge_inertial_pair(parent, child, rel_pos, rel_rot)
-
-    for tag in ("geom", "site"):
-        for sub in list(child.findall(tag)):
-            _transform_geom_or_site(sub, rel_pos, rel_rot)
-            parent.append(sub)
-
-    for grandchild in list(child.findall("body")):
-        g_pos, g_rot = _element_transform(grandchild)
-        new_pos = rel_pos + rel_rot.apply(g_pos)
-        new_rot = rel_rot * g_rot
-        grandchild.set("pos", _fmt_vec(new_pos))
-        grandchild.attrib.pop("euler", None)
-        grandchild.set("quat", _fmt_vec(_rot_to_quat_wxyz(new_rot)))
-        parent.append(grandchild)
-
-    parent.remove(child)
 
 
 def _apply_capsule_collisions_from_reference(root: ET.Element) -> None:
@@ -248,51 +114,17 @@ def _apply_capsule_collisions_from_reference(root: ET.Element) -> None:
         root.remove(orig_defaults)
         root.insert(2, ET.fromstring(ET.tostring(ref_defaults, encoding="unicode")))
 
-    # Add contact exclusions for adjacent bodies (only pairs that remain after merging)
+    # Restore all 4 adjacent-body contact exclusions from docs/x2_ultra_no_head.xml
     old_contact = root.find("contact")
     if old_contact is not None:
         root.remove(old_contact)
     contact_el = ET.SubElement(root, "contact")
-    ET.SubElement(
-        contact_el, "exclude", {"body1": "pelvis", "body2": "left_hip_roll_link"}
-    )
-    ET.SubElement(
-        contact_el, "exclude", {"body1": "pelvis", "body2": "right_hip_roll_link"}
-    )
+    for body1, body2 in _CONTACT_EXCLUSIONS:
+        ET.SubElement(contact_el, "exclude", {"body1": body1, "body2": body2})
 
 
-def _add_ssr_sites_and_weld_waist(root: ET.Element) -> None:
-    bodies = {b.attrib["name"]: b for b in root.iter("body")}
-
-    # Weld waist_pitch_link into torso_link while keeping torso_link as a rigidly attached body under waist_yaw_link
-    worldbody = root.find("worldbody")
-    assert worldbody is not None
-    torso = bodies["torso_link"]
-    waist_pitch = bodies["waist_pitch_link"]
-    waist_yaw = bodies["waist_yaw_link"]
-
-    # Remove waist_roll_joint from torso_link and waist_pitch_joint from waist_pitch_link
-    for b in (torso, waist_pitch):
-        for j in list(b.findall("joint")):
-            if j.attrib.get("name") in ("waist_roll_joint", "waist_pitch_joint"):
-                b.remove(j)
-
-    # Transfer torso_link directly under waist_yaw_link with waist_pitch_link's offset,
-    # and merge waist_pitch_link's inertial + visuals into waist_yaw_link below.
-    wp_pos, wp_rot = _element_transform(waist_pitch)
-    t_pos, t_rot = _element_transform(torso)
-    combined_pos = wp_pos + wp_rot.apply(t_pos)
-    combined_rot = wp_rot * t_rot
-
-    waist_pitch.remove(torso)
-    torso.set("pos", _fmt_vec(combined_pos))
-    torso.set("quat", _fmt_vec(_rot_to_quat_wxyz(combined_rot)))
-    waist_yaw.append(torso)
-
-    # Now waist_pitch_link has no child bodies; merge its inertial and geoms into waist_yaw_link
-    _merge_child_into_parent(worldbody, "waist_pitch_link", "waist_yaw_link")
-
-    # Re-index bodies after merging head & wrists (already merged in build step before/after)
+def _add_ssr_sites(root: ET.Element) -> None:
+    """Attach canonical foot sole, hand palm, and depth camera sites on the 31-DoF tree."""
     bodies = {b.attrib["name"]: b for b in root.iter("body")}
 
     # Sole sites at center bottom of the 7 foot sole capsules
@@ -308,25 +140,24 @@ def _add_ssr_sites_and_weld_waist(root: ET.Element) -> None:
             },
         )
 
-    # Hand palm sites on elbow_link (transformed center of hand_collision (0,0,-0.11) on wrist_roll_link)
-    # Use the transformed capsule midpoint of left/right_hand_collision!
+    # Hand palm sites on *_wrist_roll_link at the midpoint of *_hand_collision
     for side in ("right", "left"):
-        elbow_body = bodies[f"{side}_elbow_link"]
+        wrist_body = bodies[f"{side}_wrist_roll_link"]
         hand_geom = next(
             g
-            for g in elbow_body.findall("geom")
+            for g in wrist_body.findall("geom")
             if g.attrib.get("name") == f"{side}_hand_collision"
         )
         ft = _parse_vec(hand_geom.attrib["fromto"], (0.0,) * 6)
         palm_center = 0.5 * (ft[:3] + ft[3:])
         ET.SubElement(
-            elbow_body,
+            wrist_body,
             "site",
             {"name": f"{side}_hand", "pos": _fmt_vec(palm_center), "size": "0.01"},
         )
 
     # Depth camera sites for all supported camera mounts (waist D435i on waist_yaw_link,
-    # head Gemini 335 on torso_link). Each site's +X points along optical forward pitched
+    # head Gemini 335 on head_pitch_link). Each site's +X points along optical forward pitched
     # downward by pitch_down_deg about +Y.
     for mount in CAMERA_MOUNTS.values():
         cam_pos = mount["pos"]
@@ -344,16 +175,8 @@ def _add_ssr_sites_and_weld_waist(root: ET.Element) -> None:
         )
 
 
-def _prune_excluded_joints_and_xml_sections(root: ET.Element) -> None:
-    # Remove joints in EXCLUDED_JOINTS on remaining links (head/wrist joints vanish when merged,
-    # but handle defensively in case any survived).
-    excluded = set(EXCLUDED_JOINTS)
-    for body in root.iter("body"):
-        for j in list(body.findall("joint")):
-            if j.attrib.get("name") in excluded:
-                body.remove(j)
-
-    # Strip <actuator>, <sensor>, and <option>; MJLab configs own timestep, actuators, and sensors
+def _strip_xml_sections(root: ET.Element) -> None:
+    """Strip <actuator>, <sensor>, and <option>; MJLab/sim2sim configs own them."""
     for tag in ("actuator", "sensor", "option"):
         el = root.find(tag)
         if el is not None:
@@ -361,7 +184,7 @@ def _prune_excluded_joints_and_xml_sections(root: ET.Element) -> None:
 
 
 def build_x2_ultra_xml() -> str:
-    """Return the processed 21-DoF AgiBot X2 Ultra MJCF XML string."""
+    """Return the processed 31-DoF AgiBot X2 Ultra MJCF XML string (all 31 joints articulated)."""
     source_xml = get_x2_source_dir() / "x2_ultra.xml"
     tree = ET.parse(source_xml)
     root = tree.getroot()
@@ -372,21 +195,15 @@ def build_x2_ultra_xml() -> str:
         compiler.set("fusestatic", "false")
 
     _apply_capsule_collisions_from_reference(root)
-    worldbody = root.find("worldbody")
-    assert worldbody is not None
-
-    for child_name, parent_name in _MERGE_STEPS:
-        _merge_child_into_parent(worldbody, child_name, parent_name)
-
-    _add_ssr_sites_and_weld_waist(root)
-    _prune_excluded_joints_and_xml_sections(root)
+    _add_ssr_sites(root)
+    _strip_xml_sections(root)
     return ET.tostring(root, encoding="unicode")
 
 
 def build_x2_ultra_spec(
     *, contact_priority: int = 1, enable_self_collision: bool = False
 ) -> mujoco.MjSpec:
-    """Build the MuJoCo MjSpec for the 21-DoF AgiBot X2 Ultra."""
+    """Build the MuJoCo MjSpec for the full 31-DoF AgiBot X2 Ultra."""
     xml_str = build_x2_ultra_xml()
     spec = mujoco.MjSpec.from_string(xml_str)
     for geom in spec.geoms:
@@ -422,7 +239,7 @@ def get_termination_contact_bodies() -> tuple[str, ...]:
 
 
 def make_x2_ultra_cfg(*, contact_priority: int = 1) -> EntityCfg:
-    """Create MJLab EntityCfg for the 21-DoF AgiBot X2 Ultra using HOME_KEYFRAME."""
+    """Create MJLab EntityCfg for the full 31-DoF AgiBot X2 Ultra using HOME_KEYFRAME."""
     from mjlab.actuator import BuiltinMotorActuatorCfg
     from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 
@@ -434,7 +251,7 @@ def make_x2_ultra_cfg(*, contact_priority: int = 1) -> EntityCfg:
             lin_vel=(0.0, 0.0, 0.0),
             ang_vel=(0.0, 0.0, 0.0),
             joint_pos=dict(
-                zip(CANONICAL_JOINT_NAMES, DEFAULT_JOINT_POS, strict=True)
+                zip(ALL_JOINT_NAMES, ALL_DEFAULT_JOINT_POS, strict=True)
             ),
             joint_vel={".*": 0.0},
         ),
@@ -446,7 +263,7 @@ def make_x2_ultra_cfg(*, contact_priority: int = 1) -> EntityCfg:
                     armature=JOINT_ARMATURE,
                 )
                 for name, effort in zip(
-                    CANONICAL_JOINT_NAMES, EFFORT_LIMITS_NM, strict=True
+                    ALL_JOINT_NAMES, ALL_EFFORT_LIMITS_NM, strict=True
                 )
             ),
             soft_joint_pos_limit_factor=JOINT_SOFT_LIMIT_FACTOR,

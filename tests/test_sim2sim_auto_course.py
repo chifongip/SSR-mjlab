@@ -24,7 +24,9 @@ from ssr_mjlab.robots.x2_ultra.config import (
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
     DEFAULT_ROOT_QUAT_WXYZ,
+    FIXED_JOINT_NAMES,
     NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
     TERMINATION_EXCLUDED_BODIES,
     WAIST_CAMERA_MOUNT,
 )
@@ -59,17 +61,23 @@ class TestSim2SimAutoCourse(unittest.TestCase):
         info = mod.build_auto_course_model(seed=42)
         m = info.mj_model
 
-        self.assertEqual(m.nu, NUM_ACTIONS)
+        self.assertEqual(m.nu, NUM_TOTAL_JOINTS)
         self.assertEqual(m.ncam, 1)
         self.assertGreater(int((m.geom_group == TERRAIN_GEOM_GROUP).sum()), 10)
         self.assertEqual(len(info.excluded_contact_body_ids), len(TERMINATION_EXCLUDED_BODIES))
 
-        # Verify canonical right-first joint remapping matches actuator targets
+        # Verify canonical right-first joint remapping + 10 fixed PD-held joints match actuator targets
         for i, jname in enumerate(CANONICAL_JOINT_NAMES):
             jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, jname)
             self.assertEqual(int(info.qpos_adr[i]), int(m.jnt_qposadr[jid]))
             self.assertEqual(int(info.dof_adr[i]), int(m.jnt_dofadr[jid]))
             act_name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, i)
+            self.assertEqual(act_name, jname)
+        for i, jname in enumerate(FIXED_JOINT_NAMES):
+            jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, jname)
+            self.assertEqual(int(info.fixed_qpos_adr[i]), int(m.jnt_qposadr[jid]))
+            self.assertEqual(int(info.fixed_dof_adr[i]), int(m.jnt_dofadr[jid]))
+            act_name = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, NUM_ACTIONS + i)
             self.assertEqual(act_name, jname)
 
         data = mujoco.MjData(m)

@@ -1080,6 +1080,9 @@ void SsrX2Controller::step(const std::vector<double>& positions) {
   ++command_generation_;
   command_received_ = true;
   command_mode_ = CommandMode::POSITION;
+  if (safety_state_ == SafetyState::ACTIVE && context_ && context_->is_valid()) {
+    publish_position_commands_locked();
+  }
 }
 
 void SsrX2Controller::arm_position_control() {

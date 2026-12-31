@@ -1012,7 +1012,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             spatial_broadphase=False,
         )
         self.assertEqual(cfg.sim.nconmax, 64)
-        self.assertEqual(cfg.sim.njmax, 300)
+        self.assertEqual(cfg.sim.njmax, 400)
         env = SsrEnv(cfg, device=device)
         try:
             foot_s = env.scene["foot_contacts"]
@@ -1020,8 +1020,8 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             self.assertEqual(foot_s.cfg.fields, ("force",))
             self.assertEqual(ill_s.cfg.fields, ("force",))
             self.assertEqual(len(foot_s._slots), 2)
-            self.assertEqual(len(ill_s._slots), 12)
-            self.assertEqual(int(env.sim.mj_model.nsensor), 14)
+            self.assertEqual(len(ill_s._slots), 17)
+            self.assertEqual(int(env.sim.mj_model.nsensor), 19)
 
             # Every non-excluded robot body with >=1 active collision geom must be covered
             mj = env.sim.mj_model
@@ -1830,7 +1830,7 @@ class TestEnvAndTrainerSmoke(unittest.TestCase):
             onnx_path = tmp_dir / "head_policy.onnx"
             try:
                 self.assertEqual(head_env.cfg.camera_preset, "head")
-                self.assertEqual(head_env.cfg.depth_cfg.parent_body, "torso_link")
+                self.assertEqual(head_env.cfg.depth_cfg.parent_body, "head_pitch_link")
                 self.assertEqual(head_env.cfg.depth_cfg.delay_steps_range, (0, 2))
                 train_cfg = SsrTrainCfg(
                     num_envs=4,

@@ -1,4 +1,4 @@
-"""Visual inspection tool for the 21-DoF AgiBot X2 Ultra robot, terrains, and depth camera."""
+"""Visual inspection tool for the 31-DoF (21 policy DoF) AgiBot X2 Ultra robot, terrains, and depth camera."""
 
 from __future__ import annotations
 
@@ -215,7 +215,7 @@ def _run_scene_mode(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Inspect the 21-DoF AgiBot X2 Ultra robot model, SSR terrains, and depth views."
+        description="Inspect the 31-DoF (21 policy DoF) AgiBot X2 Ultra robot model, SSR terrains, and depth views."
     )
     parser.add_argument("--mode", choices=("robot", "scene"), default="scene")
     parser.add_argument("--viewer", choices=("native", "viser", "none"), default="native")

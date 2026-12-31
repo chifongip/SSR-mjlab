@@ -19,9 +19,12 @@ pytest.importorskip("aimdk_msgs.msg")
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
     DEFAULT_JOINT_POS,
     DEFAULT_ROOT_POS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
     JOINT_KD,
     JOINT_KP,
     NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
 )
 from ssr_mjlab.sim2sim.bridge import (  # noqa: E402
     AimdkRos2Bridge,
@@ -141,6 +144,15 @@ def test_ros2_aimdk_closed_loop_exchange(ssr_onnx_path: Path) -> None:
         np.testing.assert_allclose(kd_cmd, JOINT_KD, atol=1e-5)
         assert bridge.get_latest_cmd_vel() == pytest.approx((0.65, -0.15, 0.25))
 
+        # Verify all 10 PD-held fixed joints also received 0.0 targets with real deployment gains.
+        has_fixed, fq_cmd, fdq_cmd, ftau_cmd, fkp_cmd, fkd_cmd = bridge.get_latest_fixed_command()
+        assert bool(has_fixed.all()), f"Missing fixed-joint commands: {has_fixed}"
+        np.testing.assert_allclose(fq_cmd, 0.0, atol=1e-6)
+        np.testing.assert_allclose(fdq_cmd, 0.0, atol=1e-6)
+        np.testing.assert_allclose(ftau_cmd, 0.0, atol=1e-6)
+        np.testing.assert_allclose(fkp_cmd, FIXED_JOINT_KP, atol=1e-5)
+        np.testing.assert_allclose(fkd_cmd, FIXED_JOINT_KD, atol=1e-5)
+
         # Verify policy received exact standing joint positions and upright IMU quaternion.
         ready, base_quat, _, q_meas, _ = policy._snapshot_state()
         assert ready
@@ -200,6 +212,7 @@ def test_headless_simulator_and_policy_closed_loop(ssr_onnx_path: Path) -> None:
             time.sleep(0.02)
 
         assert got_cmd, "Headless SsrSim2SimSimulator did not receive policy commands & apply torques"
+        assert sim.torques.shape == (NUM_TOTAL_JOINTS,)
         assert np.isfinite(sim.mj_data.qpos).all() and np.isfinite(sim.mj_data.qvel).all()
     finally:
         if policy is not None:

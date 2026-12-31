@@ -25,13 +25,18 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
+    ALL_EFFORT_LIMITS_NM,
     CAMERA_PRESETS,
     CONTROL_DECIMATION,
     DEFAULT_CAMERA_PRESET,
     DEFAULT_ROOT_POS,
-    EFFORT_LIMITS_NM,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
     JOINT_KD,
     JOINT_KP,
+    NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
     PHYSICS_DT,
     get_camera_mount,
 )
@@ -195,7 +200,11 @@ def run(args: argparse.Namespace) -> dict:
 
     kp = np.asarray(JOINT_KP, dtype=np.float64)
     kd = np.asarray(JOINT_KD, dtype=np.float64)
-    effort_limit = np.asarray(EFFORT_LIMITS_NM, dtype=np.float64)
+    fixed_q_target = np.asarray(FIXED_DEFAULT_JOINT_POS, dtype=np.float64)
+    fixed_kp = np.asarray(FIXED_JOINT_KP, dtype=np.float64)
+    fixed_kd = np.asarray(FIXED_JOINT_KD, dtype=np.float64)
+    effort_limit = np.asarray(ALL_EFFORT_LIMITS_NM, dtype=np.float64)
+    ctrl_buf = np.zeros(NUM_TOTAL_JOINTS, dtype=np.float64)
 
     depth_camera = MujocoDepthCamera(mj_model, camera_name)
     depth_delay = int(args.depth_delay)
@@ -294,11 +303,17 @@ def run(args: argparse.Namespace) -> dict:
 
             step_illegal_force = 0.0
             for _ in range(CONTROL_DECIMATION):
-                torque = (
+                ctrl_buf[:NUM_ACTIONS] = (
                     kp * (q_target - mj_data.qpos[info.qpos_adr])
                     - kd * mj_data.qvel[info.dof_adr]
                 )
-                mj_data.ctrl[:] = np.clip(torque, -effort_limit, effort_limit)
+                ctrl_buf[NUM_ACTIONS:] = (
+                    fixed_kp * (fixed_q_target - mj_data.qpos[info.fixed_qpos_adr])
+                    - fixed_kd * mj_data.qvel[info.fixed_dof_adr]
+                )
+                mj_data.ctrl[:NUM_TOTAL_JOINTS] = np.clip(
+                    ctrl_buf, -effort_limit, effort_limit
+                )
                 mujoco.mj_step(mj_model, mj_data)
                 step_illegal_force = max(
                     step_illegal_force, _substep_max_illegal_force(info, mj_data)

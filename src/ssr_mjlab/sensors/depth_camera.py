@@ -140,7 +140,7 @@ class SsrDepthCamera:
         wp_dev = wp.get_device(str(self.device))
         self.wp_device = wp_dev
 
-        # Parent mount body (waist_yaw_link for waist preset, torso_link for head preset):
+        # Parent mount body (waist_yaw_link for waist preset, head_pitch_link for head preset):
         # preserve entity-local id and cache global sim.data id
         mount_ids, _ = self.robot.find_bodies([self.cfg.parent_body], preserve_order=True)
         self._mount_body_id = int(mount_ids[0])

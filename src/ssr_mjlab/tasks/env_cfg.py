@@ -35,7 +35,10 @@ class SsrEnvCfg(ManagerBasedRlEnvCfg):
     depth_cfg: SsrDepthCameraCfg = field(default_factory=SsrDepthCameraCfg)
     enable_depth: bool = True
     enable_domain_randomization: bool = True
-    enable_proprio_noise: bool = False  # Not listed in Table 10; opt-in sensor noise
+    enable_proprio_noise: bool = True  # Enabled by default for sim2real Jacobian/damping robustness
+    zero_cmd_prob: float = 0.15  # Standing command probability (up from 0.05 for sim2real standing stability)
+    reset_tilt_range_rad: float = 0.15  # +/-0.15 rad (~8.6 deg) reset roll/pitch when enable_domain_randomization=True
+    reset_joint_pos_noise_rad: float = 0.08  # +/-0.08 rad policy joint reset jitter when enable_domain_randomization=True
     spatial_broadphase: bool = True
     use_kinematics_post_step: bool = True  # Use lightweight kinematics+com_vel graph after decimation (6x->4x solves)
     compile_env_kernels: bool = False  # Enabled by default in scripts/train.py CLI (--no-compile to disable)
@@ -57,7 +60,10 @@ def make_ssr_env_cfg(
     camera_preset: str = DEFAULT_CAMERA_PRESET,
     enable_depth: bool = True,
     enable_dr: bool = True,
-    enable_proprio_noise: bool = False,
+    enable_proprio_noise: bool | None = None,
+    zero_cmd_prob: float = 0.15,
+    reset_tilt_range_rad: float = 0.15,
+    reset_joint_pos_noise_rad: float = 0.08,
     use_amp: bool = False,
     spatial_broadphase: bool = True,
     use_kinematics_post_step: bool = True,
@@ -69,6 +75,9 @@ def make_ssr_env_cfg(
     canonical_cam = str(get_camera_mount(camera_preset)["preset"])
     tcfg = terrain_cfg or SsrTerrainCfg()
     dcfg = SsrDepthCameraCfg.from_preset(canonical_cam, enable_randomization=enable_dr)
+    resolved_proprio_noise = bool(
+        enable_dr if enable_proprio_noise is None else enable_proprio_noise
+    )
 
     cfg = SsrEnvCfg(
         scene=SceneCfg(
@@ -123,7 +132,7 @@ def make_ssr_env_cfg(
         decimation=CONTROL_DECIMATION,
         sim=SimulationCfg(
             nconmax=64,
-            njmax=300,
+            njmax=400,
             mujoco=MujocoCfg(timestep=PHYSICS_DT),
         ),
         viewer=ViewerConfig(
@@ -140,7 +149,10 @@ def make_ssr_env_cfg(
         depth_cfg=dcfg,
         enable_depth=enable_depth,
         enable_domain_randomization=enable_dr,
-        enable_proprio_noise=enable_proprio_noise,
+        enable_proprio_noise=resolved_proprio_noise,
+        zero_cmd_prob=zero_cmd_prob,
+        reset_tilt_range_rad=reset_tilt_range_rad,
+        reset_joint_pos_noise_rad=reset_joint_pos_noise_rad,
         spatial_broadphase=spatial_broadphase,
         use_kinematics_post_step=use_kinematics_post_step,
         compile_env_kernels=compile_env_kernels,

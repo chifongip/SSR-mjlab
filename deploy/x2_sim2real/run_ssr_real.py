@@ -98,7 +98,7 @@ class RuntimeConfig:
     domain_id: int = -1
 
     control_dt: float = CONTROL_DT
-    publish_dt: float = 0.02
+    publish_dt: float = 0.002
     startup_state_timeout: float = 10.0
     state_timeout: float = 0.1
     state_damping_timeout: float = 0.5

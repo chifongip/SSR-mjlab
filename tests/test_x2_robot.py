@@ -1,4 +1,4 @@
-"""Unit tests for the 21-DoF AgiBot X2 Ultra MJLab model, inertials, and PD controller."""
+"""Unit tests for the 31-DoF (21 policy + 10 PD-held) AgiBot X2 Ultra MJLab model and controller."""
 
 from __future__ import annotations
 
@@ -19,16 +19,24 @@ from mjlab.terrains import TerrainEntityCfg
 
 from ssr_mjlab import get_x2_source_dir
 from ssr_mjlab.robots.x2_ultra import (
+    ALL_JOINT_NAMES,
     CAMERA_MOUNTS,
     CANONICAL_JOINT_NAMES,
     CONTROL_DECIMATION,
     DEFAULT_JOINT_POS,
     EXCLUDED_JOINTS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
+    FIXED_JOINT_NAMES,
+    HAND_BODY_NAMES,
+    HAND_PALM_SITE_NAMES,
     HEAD_CAMERA_MOUNT,
     JOINT_FRICTIONLOSS,
     JOINT_SOFT_LIMIT_FACTOR,
     MIRROR_JOINT_SIGNS,
     NUM_ACTIONS,
+    NUM_FIXED_JOINTS,
+    NUM_TOTAL_JOINTS,
     PHYSICS_DT,
     SsrJointControlCfg,
     WAIST_CAMERA_MOUNT,
@@ -47,7 +55,7 @@ def _ground_spec(spec: mujoco.MjSpec) -> None:
 
 
 class TestX2UltraRobot(unittest.TestCase):
-    def test_21_canonical_joints_and_excluded_joints(self) -> None:
+    def test_31_articulated_joints_hand_sites_and_contact_exclusions(self) -> None:
         spec = build_x2_ultra_spec()
         model = spec.compile()
         joint_names = [
@@ -55,14 +63,27 @@ class TestX2UltraRobot(unittest.TestCase):
             for i in range(model.njnt)
             if model.jnt_type[i] != mujoco.mjtJoint.mjJNT_FREE
         ]
-        self.assertEqual(len(joint_names), NUM_ACTIONS)
-        self.assertEqual(set(joint_names), set(CANONICAL_JOINT_NAMES))
-        for excluded in EXCLUDED_JOINTS:
-            self.assertNotIn(excluded, joint_names)
-        # Floating base 6 DoFs have 0 frictionloss; 21 driven joints use JOINT_FRICTIONLOSS
+        self.assertEqual(len(joint_names), NUM_TOTAL_JOINTS)
+        self.assertEqual(NUM_TOTAL_JOINTS, NUM_ACTIONS + NUM_FIXED_JOINTS)
+        self.assertEqual(set(joint_names), set(ALL_JOINT_NAMES))
+        self.assertEqual(EXCLUDED_JOINTS, FIXED_JOINT_NAMES)
+        for fixed in FIXED_JOINT_NAMES:
+            self.assertIn(fixed, joint_names)
+
+        # Floating base 6 DoFs have 0 frictionloss; all 31 articulated joints use JOINT_FRICTIONLOSS
         self.assertTrue(np.allclose(model.dof_frictionloss[:6], 0.0))
         self.assertTrue(np.allclose(model.dof_frictionloss[6:], JOINT_FRICTIONLOSS))
         self.assertAlmostEqual(JOINT_SOFT_LIMIT_FACTOR, 0.98, places=5)
+
+        # Hand sites attach to *_wrist_roll_link
+        for body_name, site_name in zip(HAND_BODY_NAMES, HAND_PALM_SITE_NAMES, strict=True):
+            sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site_name)
+            bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+            self.assertGreaterEqual(sid, 0)
+            self.assertEqual(int(model.site_bodyid[sid]), bid)
+
+        # All 4 adjacent-body contact exclusions from docs/x2_ultra_no_head.xml preserved
+        self.assertEqual(model.nexclude, 4)
 
     def test_total_mass_conservation(self) -> None:
         source_root = ET.parse(get_x2_source_dir() / "x2_ultra.xml").getroot()
@@ -131,6 +152,7 @@ class TestX2UltraRobot(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_camera_mount("unknown_camera")
 
+        self.assertEqual(str(HEAD_CAMERA_MOUNT["parent_body"]), "head_pitch_link")
         model = build_x2_ultra_spec().compile()
         for preset, mount in CAMERA_MOUNTS.items():
             sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, str(mount["site_name"]))
@@ -169,7 +191,7 @@ class TestX2UltraRobot(unittest.TestCase):
             episode_length_s=5.0,
             decimation=CONTROL_DECIMATION,
             sim=SimulationCfg(
-                nconmax=64, njmax=256, mujoco=MujocoCfg(timestep=PHYSICS_DT)
+                nconmax=64, njmax=400, mujoco=MujocoCfg(timestep=PHYSICS_DT)
             ),
         )
         env = ManagerBasedRlEnv(cfg, device=device)
@@ -204,6 +226,20 @@ class TestX2UltraRobot(unittest.TestCase):
                 f"Pelvis height out of standing band: {pelvis_z}",
             )
             self.assertTrue(torch.all(root_quat[:, 0].abs() > 0.99))
+
+            # Phase C: Verify SsrJointControl keeps 21 policy actions while actively PD-holding all 10 fixed joints
+            jctrl = env.action_manager.get_term("joint_control")
+            self.assertEqual(jctrl.action_dim, NUM_ACTIONS)
+            self.assertEqual(jctrl.fixed_dim, NUM_FIXED_JOINTS)
+            self.assertEqual(tuple(jctrl.torques.shape), (4, NUM_ACTIONS))
+            self.assertEqual(tuple(jctrl.fixed_torques.shape), (4, NUM_FIXED_JOINTS))
+            # Waist pitch must resist upper-body pitch deflection with real finite stiffness (not zero torque)
+            self.assertGreater(float(jctrl.fixed_torques[:, 0].abs().max().item()), 0.1)
+            fixed_q = env.scene["robot"].data.joint_pos[:, jctrl.fixed_joint_ids]
+            self.assertTrue(
+                torch.all(fixed_q.abs() < 0.2),
+                f"Fixed joints drifted excessively under PD hold: {fixed_q}",
+            )
         finally:
             env.close()
 

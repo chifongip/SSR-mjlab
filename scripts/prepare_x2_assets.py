@@ -99,7 +99,7 @@ def decimate_preserve_outer_silhouette(
 
 
 def prepare_decimated_meshes(output_dir: Path = DECIMATED_MESH_DIR) -> tuple[int, int]:
-    """Decimate every occluder STL referenced by the 21-DoF X2 Ultra model."""
+    """Decimate every occluder STL referenced by the 31-DoF X2 Ultra model."""
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = get_occluder_mesh_manifest()
 
@@ -146,7 +146,7 @@ def prepare_decimated_meshes(output_dir: Path = DECIMATED_MESH_DIR) -> tuple[int
 def render_camera_mount_check(
     out_png: Path, *, camera_preset: str = DEFAULT_CAMERA_PRESET
 ) -> None:
-    """Render side/top diagnostic plot of X2 Ultra 21-DoF links, capsules, and camera frustum."""
+    """Render side/top diagnostic plot of X2 Ultra 31-DoF links, capsules, and camera frustum."""
     cam_mount = get_camera_mount(camera_preset)
     spec = build_x2_ultra_spec()
     model = spec.compile()

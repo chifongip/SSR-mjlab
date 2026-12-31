@@ -450,7 +450,8 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         tcfg = SsrTerrainCfg(num_levels=4, seed=13)
 
-        # 1. Slope backward spawn on right end pad + Appendix A.2 exact world-X velocity projection
+        # 1. Default sim2real config enables proprio noise, standing zero_cmd_prob=0.15, and reset tilt DR;
+        # explicit enable_proprio_noise=False keeps proprio == privileged[:, :72].
         cfg_default = make_ssr_env_cfg(
             num_envs=2,
             terrain_cfg=tcfg,
@@ -459,15 +460,44 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
             spatial_broadphase=False,
             seed=3,
         )
-        self.assertFalse(cfg_default.enable_proprio_noise)
-        env_default = SsrEnv(cfg_default, device=device)
+        self.assertTrue(cfg_default.enable_proprio_noise)
+        self.assertFalse(
+            make_ssr_env_cfg(num_envs=2, terrain_cfg=tcfg, enable_depth=False, enable_dr=False).enable_proprio_noise
+        )
+        self.assertAlmostEqual(cfg_default.zero_cmd_prob, 0.15, places=6)
+        self.assertAlmostEqual(cfg_default.reset_tilt_range_rad, 0.15, places=6)
+        self.assertAlmostEqual(cfg_default.reset_joint_pos_noise_rad, 0.08, places=6)
+
+        cfg_clean = make_ssr_env_cfg(
+            num_envs=2,
+            terrain_cfg=tcfg,
+            enable_depth=False,
+            enable_dr=True,
+            enable_proprio_noise=False,
+            spatial_broadphase=False,
+            seed=3,
+        )
+        self.assertFalse(cfg_clean.enable_proprio_noise)
+        env_default = SsrEnv(cfg_clean, device=device)
         try:
+            self.assertAlmostEqual(env_default.ssr_commands.zero_cmd_prob, 0.15, places=6)
             col_idx, lvl_idx = pin_env_to_tile(env_default, "slope", 2, speed=0.8, jitter=0.0)
             x0, x1, _, _ = env_default._generated_terrain.tile_bounds[lvl_idx, col_idx]
             root_x_fwd = float(env_default.scene["robot"].data.root_link_pos_w[0, 0].item())
             root_z_fwd = float(env_default.scene["robot"].data.root_link_pos_w[0, 2].item())
             self.assertAlmostEqual(root_x_fwd, float(x0) + 0.5 * tcfg.start_pad_length, delta=1e-4)
             self.assertAlmostEqual(root_z_fwd, 0.68, delta=1e-4)
+
+            # Reset base tilt DR must perturb roll/pitch within +/-0.15 rad while keeping yaw == 0
+            quats = env_default.scene["robot"].data.root_link_quat_w
+            self.assertTrue(bool((quats[:, 1:3].abs().max() > 1e-4).item()))
+            self.assertTrue(bool((quats[:, 0].abs() > math.cos(0.25)).all().item()))
+
+            # Table 10 actuator DR must randomize all 10 fixed joints as well as the 21 policy joints
+            jctrl = env_default.action_manager.get_term("joint_control")
+            self.assertTrue(bool(((jctrl.fixed_motor_strength >= 0.8) & (jctrl.fixed_motor_strength <= 1.2)).all().item()))
+            self.assertFalse(torch.allclose(jctrl.fixed_motor_strength, torch.ones_like(jctrl.fixed_motor_strength)))
+            self.assertFalse(torch.allclose(jctrl.fixed_kp, jctrl.fixed_default_kp.unsqueeze(0).expand_as(jctrl.fixed_kp)))
 
             # Negative Slope command spawns on right end pad (x1 - 0.60) so robot has full tile to back across
             pin_env_to_tile(env_default, "slope", 2, speed=-0.8, jitter=0.0)
@@ -477,7 +507,7 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
                 float(env_default.ssr_curriculum.spawn_x[0].item()), root_x_back, delta=1e-4
             )
 
-            # Table 10 default: enable_dr=True without enable_proprio_noise keeps proprio == privileged[:, :72]
+            # Explicit enable_proprio_noise=False keeps proprio == privileged[:, :72]
             obs_def = env_default.get_observations()
             self.assertTrue(torch.equal(obs_def["proprio"], obs_def["privileged"][:, :72]))
 
@@ -502,13 +532,12 @@ class TestSsrEnvRewardsAndFoothold(unittest.TestCase):
         finally:
             env_default.close()
 
-        # 2. Opt-in proprioception sensor noise (enable_proprio_noise=True) keeps privileged[:, :72] clean
+        # 2. Default proprioception sensor noise (enable_proprio_noise=True) keeps privileged[:, :72] clean
         cfg_noisy = make_ssr_env_cfg(
             num_envs=4,
             terrain_cfg=tcfg,
             enable_depth=False,
             enable_dr=True,
-            enable_proprio_noise=True,
             spatial_broadphase=False,
             seed=4,
         )

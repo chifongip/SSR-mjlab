@@ -74,6 +74,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-depth", action="store_true", help="Disable Warp depth rendering.")
     parser.add_argument("--no-dr", action="store_true", help="Disable Table 10 domain randomization.")
+    parser.add_argument(
+        "--proprio-noise",
+        type=_str_to_bool,
+        default=None,
+        help="Enable proprioception sensor noise (default: follows DR, i.e., true unless --no-dr).",
+    )
     parser.add_argument("--no-broadphase", action="store_true", help="Disable TerrainBroadphase NXN optimization.")
     parser.add_argument(
         "--precision",
@@ -128,6 +134,7 @@ def main() -> None:
             camera_preset=camera_preset,
             enable_depth=not args.no_depth,
             enable_dr=not args.no_dr,
+            enable_proprio_noise=args.proprio_noise,
             use_amp=args.use_amp,
             spatial_broadphase=not args.no_broadphase,
             compile_env_kernels=not args.no_compile,
@@ -178,6 +185,7 @@ def main() -> None:
                 f"[INFO] Logging experiment in directory: {run_log_dir}\n"
                 f"[train] world_size={dist_ctx.world_size}, envs_per_rank={envs_per_rank}, "
                 f"camera={camera_preset}, use_amp={args.use_amp}, "
+                f"proprio_noise={env_cfg.enable_proprio_noise}, "
                 f"actor_wd={args.actor_weight_decay:g}, precision={precision}, "
                 f"compile={not args.no_compile}, device={dist_ctx.device}"
             )

@@ -9,16 +9,19 @@ import mujoco_warp as mjwarp
 import torch
 import warp as wp
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.utils.lab_api.math import quat_from_matrix
+from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_from_matrix
 
 if TYPE_CHECKING:
     from mjlab.viewer.debug_visualizer import DebugVisualizer
 
 from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_DEFAULT_JOINT_POS,
     DEFAULT_JOINT_POS,
     FOOT_BODY_NAMES,
     FOOT_SOLE_SITE_NAMES,
     HAND_PALM_SITE_NAMES,
+    JOINT_POS_LOWER,
+    JOINT_POS_UPPER,
     NUM_ACTIONS,
 )
 from ssr_mjlab.sensors.depth_camera import SsrDepthCamera
@@ -70,7 +73,11 @@ class SsrEnv(ManagerBasedRlEnv):
             initial_max_level=self.cfg.initial_max_terrain_level,
             terrain_proportions=self.cfg.terrain_cfg.terrain_proportions,
         )
-        self.ssr_commands = SsrCommandManager(self.num_envs, device=self.device)
+        self.ssr_commands = SsrCommandManager(
+            self.num_envs,
+            device=self.device,
+            zero_cmd_prob=float(self.cfg.zero_cmd_prob),
+        )
         self.ssr_rewards = SsrRewardComputer(
             self.num_envs,
             device=self.device,
@@ -143,6 +150,15 @@ class SsrEnv(ManagerBasedRlEnv):
 
         self._default_joint_pos = torch.tensor(
             DEFAULT_JOINT_POS, dtype=torch.float32, device=self.device
+        )
+        self._all_default_joint_pos = torch.tensor(
+            ALL_DEFAULT_JOINT_POS, dtype=torch.float32, device=self.device
+        )
+        self._policy_pos_lower = torch.tensor(
+            JOINT_POS_LOWER, dtype=torch.float32, device=self.device
+        )
+        self._policy_pos_upper = torch.tensor(
+            JOINT_POS_UPPER, dtype=torch.float32, device=self.device
         )
         self._last_obs: dict[str, torch.Tensor] | None = None
         self._cvel_dirty: bool = False
@@ -275,15 +291,29 @@ class SsrEnv(ManagerBasedRlEnv):
         root_state[:, 0] = spawns[:, 0]
         root_state[:, 1] = spawns[:, 1]
         root_state[:, 2] = spawns[:, 2] + 0.68
-        root_state[:, 3] = 1.0  # identity quaternion (w=1)
+        tilt_r = float(self.cfg.reset_tilt_range_rad)
+        if self.cfg.enable_domain_randomization and tilt_r > 0.0:
+            roll = torch.empty(len(env_ids), device=self.device).uniform_(-tilt_r, tilt_r)
+            pitch = torch.empty(len(env_ids), device=self.device).uniform_(-tilt_r, tilt_r)
+            yaw = torch.zeros(len(env_ids), device=self.device)
+            root_state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
+        else:
+            root_state[:, 3] = 1.0  # identity quaternion (w=1)
         robot.write_root_state_to_sim(root_state, env_ids=env_ids)
 
-        jpos = self._default_joint_pos.unsqueeze(0).expand(len(env_ids), -1).clone()
-        if self.cfg.enable_domain_randomization:
-            jpos = jpos + torch.empty_like(jpos).uniform_(-0.05, 0.05)
-        jvel = torch.zeros_like(jpos)
+        jpos_all = self._all_default_joint_pos.unsqueeze(0).expand(len(env_ids), -1).clone()
+        pos_noise = float(self.cfg.reset_joint_pos_noise_rad)
+        if self.cfg.enable_domain_randomization and pos_noise > 0.0:
+            n_pol = jctrl.action_dim
+            noise = torch.empty(len(env_ids), n_pol, device=self.device).uniform_(
+                -pos_noise, pos_noise
+            )
+            jpos_all[:, :n_pol] = (jpos_all[:, :n_pol] + noise).clamp(
+                self._policy_pos_lower, self._policy_pos_upper
+            )
+        jvel_all = torch.zeros_like(jpos_all)
         robot.write_joint_state_to_sim(
-            jpos, jvel, joint_ids=jctrl.joint_ids, env_ids=env_ids
+            jpos_all, jvel_all, joint_ids=jctrl._all_joint_ids, env_ids=env_ids
         )
 
     def _reset_idx(self, env_ids: torch.Tensor) -> None:

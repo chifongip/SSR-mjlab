@@ -23,14 +23,18 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 from ssr_mjlab.robots.x2_ultra.config import (  # noqa: E402
+    ALL_EFFORT_LIMITS_NM,
     CAMERA_PRESETS,
     CONTROL_DECIMATION,
     DEFAULT_CAMERA_PRESET,
     DEFAULT_ROOT_POS,
-    EFFORT_LIMITS_NM,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
     JOINT_KD,
     JOINT_KP,
     NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
     PHYSICS_DT,
     get_camera_mount,
 )
@@ -77,14 +81,18 @@ def run(args: argparse.Namespace, model_path: Path) -> dict:
     mj_data = mujoco.MjData(mj_model)
     mj_model.opt.timestep = PHYSICS_DT
     control_dt = PHYSICS_DT * CONTROL_DECIMATION
-    assert mj_model.nu == NUM_ACTIONS
+    assert mj_model.nu == NUM_TOTAL_JOINTS
 
     policy.mode = ControlMode.POLICY
     reset_robot_to_standing(info, mj_data, args.spawn)
 
     kp = np.asarray(JOINT_KP, dtype=np.float64)
     kd = np.asarray(JOINT_KD, dtype=np.float64)
-    limit = np.asarray(EFFORT_LIMITS_NM, dtype=np.float64)
+    fixed_q_target = np.asarray(FIXED_DEFAULT_JOINT_POS, dtype=np.float64)
+    fixed_kp = np.asarray(FIXED_JOINT_KP, dtype=np.float64)
+    fixed_kd = np.asarray(FIXED_JOINT_KD, dtype=np.float64)
+    limit = np.asarray(ALL_EFFORT_LIMITS_NM, dtype=np.float64)
+    ctrl_buf = np.zeros(NUM_TOTAL_JOINTS, dtype=np.float64)
     np.testing.assert_allclose(limit, mj_model.actuator_ctrlrange[:, 1])
 
     camera = MujocoDepthCamera(mj_model, camera_name)
@@ -133,11 +141,15 @@ def run(args: argparse.Namespace, model_path: Path) -> dict:
             max_action = max(max_action, float(np.abs(policy.runner.last_action).max()))
 
             for _ in range(CONTROL_DECIMATION):
-                torque = (
+                ctrl_buf[:NUM_ACTIONS] = (
                     kp * (q_target - mj_data.qpos[info.qpos_adr])
                     - kd * mj_data.qvel[info.dof_adr]
                 )
-                mj_data.ctrl[:] = np.clip(torque, -limit, limit)
+                ctrl_buf[NUM_ACTIONS:] = (
+                    fixed_kp * (fixed_q_target - mj_data.qpos[info.fixed_qpos_adr])
+                    - fixed_kd * mj_data.qvel[info.fixed_dof_adr]
+                )
+                mj_data.ctrl[:NUM_TOTAL_JOINTS] = np.clip(ctrl_buf, -limit, limit)
                 mujoco.mj_step(mj_model, mj_data)
 
             assert np.isfinite(mj_data.qpos).all() and np.isfinite(mj_data.qvel).all()

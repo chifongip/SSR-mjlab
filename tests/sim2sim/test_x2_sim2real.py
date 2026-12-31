@@ -953,6 +953,55 @@ def test_live_ros2_full_loop_dry_run_active_watchdog_and_shutdown(
                         assert kp_v == pytest.approx(0.0) and kd_v == pytest.approx(5.0)
         finally:
             cpp_ctrl.shutdown()
+
+        # 6. Immediate publish inside step() eliminates publish_dt wait latency:
+        # verify with a dedicated 1 Hz keepalive controller (after cpp_ctrl shutdown) that once
+        # DDS discovery is matched, step() publishes the new target in < 50 ms instead of 1000 ms!
+        cfg_imm = r.load_yaml_config(dry_cfg_path)
+        assert cfg_imm.publish_dt == pytest.approx(0.002)
+        cfg_imm.act = True
+        cfg_imm.node_name = "ssr_x2_real_imm_test"
+        cfg_imm.publish_dt = 1.0  # 1 Hz keepalive; immediate publish must beat this by >20x
+        cfg_imm.command_timeout = 2.0
+        cfg_imm.command_damping_timeout = 4.0
+        imm_ctrl = r.build_cpp_controller(cfg_imm, kp_31, kd_31)
+        try:
+            imm_ctrl.arm_position_control()
+            # Complete FastDDS pub/sub discovery first
+            with cmd_lock:
+                for grp in cmd_log:
+                    cmd_log[grp].clear()
+            deadline_disc = time.monotonic() + 2.0
+            while time.monotonic() < deadline_disc:
+                imm_ctrl.step(c.HOME_KEYFRAME_31.tolist())
+                with cmd_lock:
+                    if cmd_log["leg"]:
+                        break
+                time.sleep(0.02)
+            assert cmd_log["leg"], "DDS discovery for immediate-publish test timed out"
+
+            # Now clear logs and issue one distinctive target; must arrive immediately (<50 ms)
+            with cmd_lock:
+                for grp in cmd_log:
+                    cmd_log[grp].clear()
+            target_imm = c.HOME_KEYFRAME_31.copy()
+            target_imm[3] = 0.42  # distinctive right_knee target
+            t0_imm = time.monotonic()
+            imm_ctrl.step(target_imm.tolist())
+            received_dt = None
+            while time.monotonic() - t0_imm < 0.25:
+                with cmd_lock:
+                    if (
+                        cmd_log["leg"]
+                        and abs(cmd_log["leg"][-1]["right_knee_joint"][0] - 0.42) < 1e-4
+                    ):
+                        received_dt = time.monotonic() - t0_imm
+                        break
+                time.sleep(0.002)
+            assert received_dt is not None, "Immediate publish inside step() did not arrive"
+            assert received_dt < 0.05, f"Immediate publish took {received_dt*1000:.1f} ms (>= 50 ms)"
+        finally:
+            imm_ctrl.shutdown()
     finally:
         stop_evt.set()
         t_harness.join(timeout=2.0)
@@ -960,3 +1009,34 @@ def test_live_ros2_full_loop_dry_run_active_watchdog_and_shutdown(
         executor.remove_node(node)
         node.destroy_node()
         rclpy.shutdown(context=ctx)
+
+
+def test_verify_sim2real_gate_smoke(ssr_onnx_path: Path) -> None:
+    """Smoke-test scripts/verify_sim2real_gate.py Jacobian, 31-DoF closed-loop, and report formatting."""
+    import importlib.util
+
+    script_path = REPO_ROOT / "scripts" / "verify_sim2real_gate.py"
+    spec = importlib.util.spec_from_file_location("verify_sim2real_gate", script_path)
+    assert spec is not None and spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gate_mod
+    spec.loader.exec_module(gate_mod)
+
+    # Pure high-frequency sine wave at 13.3 Hz must register high HF power ratio
+    t = np.arange(125, dtype=np.float64) * 0.02
+    assert gate_mod._hf_power_ratio(np.sin(2.0 * np.pi * 13.3 * t)) > 0.90
+    assert gate_mod._hf_power_ratio(np.sin(2.0 * np.pi * 1.5 * t)) < 0.05
+
+    report = gate_mod.evaluate_policy_gate(
+        ssr_onnx_path,
+        camera_preset="waist",
+        delays_ms=(0, 20),
+        duration_s=0.4,
+        seed=7,
+    )
+    assert "gate1_jacobian" in report and "gate2_closed_loop_31dof" in report
+    assert "sigma_max_dq" in report["gate1_jacobian"]
+    assert set(report["gate2_closed_loop_31dof"]["standing"]) == {"0ms", "20ms"}
+    assert set(report["gate2_closed_loop_31dof"]["walking"]) == {"forward", "lateral", "yaw"}
+    txt = gate_mod.format_report(report)
+    assert "Gate 1 - Jacobian" in txt and "Gate 2 - 31-DoF Closed-Loop" in txt

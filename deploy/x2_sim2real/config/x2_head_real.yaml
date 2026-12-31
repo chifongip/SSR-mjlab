@@ -25,7 +25,7 @@ ros:
 
 timing:
   control_dt: 0.02              # 50 Hz policy control rate (matches training decimation=4 * 0.005s)
-  publish_dt: 0.02              # 50 Hz C++ command publisher (matches x2_locomimic_real; set 0.002 for 500 Hz)
+  publish_dt: 0.002             # 500 Hz C++ keepalive/watchdog cadence + immediate publish inside step()
   startup_state_timeout: 10.0   # Seconds to wait for all 31 joints + pelvis IMU at startup
   joint_default_duration: 1.5   # Linear ramp duration from measured q -> HOME_KEYFRAME
   status_hz: 5.0                # Compact terminal status refresh rate (0 disables)

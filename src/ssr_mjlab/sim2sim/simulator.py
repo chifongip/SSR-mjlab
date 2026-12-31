@@ -14,10 +14,14 @@ import mujoco
 import numpy as np
 
 from ssr_mjlab.robots.x2_ultra.config import (
+    ALL_EFFORT_LIMITS_NM,
     DEFAULT_CAMERA_PRESET,
     DEFAULT_ROOT_POS,
-    EFFORT_LIMITS_NM,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
     NUM_ACTIONS,
+    NUM_TOTAL_JOINTS,
     get_camera_mount,
 )
 from ssr_mjlab.sim2sim.bridge import AimdkRos2Bridge, ElasticBand
@@ -62,8 +66,11 @@ class SsrSim2SimSimulator:
 
         self.sim_dt = float(self.config.get("SIMULATE_DT", 0.005))
         self.viewer_dt = float(self.config.get("VIEWER_DT", 0.02))
-        self.torques = np.zeros(NUM_ACTIONS, dtype=np.float64)
-        self.effort_limit = np.asarray(EFFORT_LIMITS_NM, dtype=np.float64)
+        self.torques = np.zeros(NUM_TOTAL_JOINTS, dtype=np.float64)
+        self.effort_limit = np.asarray(ALL_EFFORT_LIMITS_NM, dtype=np.float64)
+        self._fixed_q_default = np.asarray(FIXED_DEFAULT_JOINT_POS, dtype=np.float64)
+        self._fixed_kp_default = np.asarray(FIXED_JOINT_KP, dtype=np.float64)
+        self._fixed_kd_default = np.asarray(FIXED_JOINT_KD, dtype=np.float64)
         self.rate = RateLimiter(1.0 / self.sim_dt)
         self._stop_event = Event()
         self._data_lock = Lock()
@@ -240,7 +247,22 @@ class SsrSim2SimSimulator:
         if has_cmd:
             q_cur = self.mj_data.qpos[self.info.qpos_adr]
             dq_cur = self.mj_data.qvel[self.info.dof_adr]
-            self.torques = tau_ff + kp * (q_des - q_cur) + kd * (dq_des - dq_cur)
+            self.torques[:NUM_ACTIONS] = (
+                tau_ff + kp * (q_des - q_cur) + kd * (dq_des - dq_cur)
+            )
+            has_fixed, fq_des, fdq_des, ftau_ff, fkp, fkd = (
+                self.bridge.get_latest_fixed_command()
+            )
+            eff_fq = np.where(has_fixed, fq_des, self._fixed_q_default)
+            eff_fdq = np.where(has_fixed, fdq_des, 0.0)
+            eff_ftau = np.where(has_fixed, ftau_ff, 0.0)
+            eff_fkp = np.where(has_fixed, fkp, self._fixed_kp_default)
+            eff_fkd = np.where(has_fixed, fkd, self._fixed_kd_default)
+            fq_cur = self.mj_data.qpos[self.info.fixed_qpos_adr]
+            fdq_cur = self.mj_data.qvel[self.info.fixed_dof_adr]
+            self.torques[NUM_ACTIONS:] = (
+                eff_ftau + eff_fkp * (eff_fq - fq_cur) + eff_fkd * (eff_fdq - fdq_cur)
+            )
         else:
             self.torques.fill(0.0)
         self.torques = np.clip(self.torques, -self.effort_limit, self.effort_limit)
@@ -266,7 +288,7 @@ class SsrSim2SimSimulator:
                 self.mj_data.xfrc_applied[self.band_attached_link, :3] = 0.0
 
             self.compute_torques()
-            self.mj_data.ctrl[:NUM_ACTIONS] = self.torques
+            self.mj_data.ctrl[:NUM_TOTAL_JOINTS] = self.torques
             mujoco.mj_step(self.mj_model, self.mj_data)
 
     def _snapshot_kinematics(self, dst_data: mujoco.MjData) -> float:

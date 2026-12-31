@@ -56,7 +56,7 @@ def randomize_body_com_startup(env, _env_ids) -> None:
 
 
 def randomize_actuators_on_reset(env, env_ids: torch.Tensor) -> None:
-    """Table 10: Motor strength U(0.8, 1.2), PD gains U(0.9, 1.1), delay U(0, 2)."""
+    """Table 10: Motor strength U(0.8, 1.2), PD gains U(0.9, 1.1), delay U(0, 2) across all 31 joints."""
     if len(env_ids) == 0:
         return
     jctrl = env.action_manager.get_term("joint_control")
@@ -69,6 +69,16 @@ def randomize_actuators_on_reset(env, env_ids: torch.Tensor) -> None:
     kd_scale = torch.empty(k, n_joints, device=env.device).uniform_(0.9, 1.1)
     jctrl.kp[env_ids] = jctrl.default_kp.unsqueeze(0) * kp_scale
     jctrl.kd[env_ids] = jctrl.default_kd.unsqueeze(0) * kd_scale
+
+    n_fixed = jctrl.fixed_dim
+    jctrl.fixed_motor_strength[env_ids] = torch.empty(
+        k, n_fixed, device=env.device
+    ).uniform_(0.8, 1.2)
+    f_kp_scale = torch.empty(k, n_fixed, device=env.device).uniform_(0.9, 1.1)
+    f_kd_scale = torch.empty(k, n_fixed, device=env.device).uniform_(0.9, 1.1)
+    jctrl.fixed_kp[env_ids] = jctrl.fixed_default_kp.unsqueeze(0) * f_kp_scale
+    jctrl.fixed_kd[env_ids] = jctrl.fixed_default_kd.unsqueeze(0) * f_kd_scale
+
     jctrl.resample_delay(env_ids)
 
 

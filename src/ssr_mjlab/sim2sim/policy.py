@@ -21,6 +21,10 @@ import onnxruntime as ort
 from ssr_mjlab.robots.x2_ultra.config import (
     ACTION_CLIP,
     DEFAULT_JOINT_POS,
+    FIXED_DEFAULT_JOINT_POS,
+    FIXED_JOINT_KD,
+    FIXED_JOINT_KP,
+    FIXED_JOINT_NAMES,
     JOINT_KD,
     JOINT_KP,
     JOINT_SCALE,
@@ -33,8 +37,10 @@ from ssr_mjlab.robots.x2_ultra.config import (
     OBS_SCALE_PREV_ACTION,
 )
 from ssr_mjlab.sim2sim.bridge import (
+    ALL_JOINT_AREA_MAP,
     CANONICAL_JOINT_INDEX,
     DEFAULT_ROS_TOPICS,
+    FIXED_JOINT_INDEX,
     JOINT_AREA_MAP,
     make_sensor_qos,
     ros_xyzw_to_mujoco_wxyz,
@@ -814,7 +820,7 @@ class SsrSim2SimPolicy:
         kp = self.kp_base * self.kp_level
         kd = self.kd_base
 
-        for area, joint_names in JOINT_AREA_MAP.items():
+        for area, joint_names in ALL_JOINT_AREA_MAP.items():
             msg = JointCommandArray()
             msg.header.stamp = stamp
             msg.header.meas_stamp = stamp
@@ -822,14 +828,20 @@ class SsrSim2SimPolicy:
             msg.header.sequence = seq
             cmds = []
             for name in joint_names:
-                idx = CANONICAL_JOINT_INDEX[name]
                 jc = JointCommand()
                 jc.name = name
-                jc.position = float(q_target[idx])
                 jc.velocity = 0.0
                 jc.effort = 0.0
-                jc.stiffness = float(kp[idx])
-                jc.damping = float(kd[idx])
+                idx = CANONICAL_JOINT_INDEX.get(name)
+                if idx is not None:
+                    jc.position = float(q_target[idx])
+                    jc.stiffness = float(kp[idx])
+                    jc.damping = float(kd[idx])
+                else:
+                    fidx = FIXED_JOINT_INDEX[name]
+                    jc.position = float(FIXED_DEFAULT_JOINT_POS[fidx])
+                    jc.stiffness = float(FIXED_JOINT_KP[fidx])
+                    jc.damping = float(FIXED_JOINT_KD[fidx])
                 cmds.append(jc)
             msg.joints = cmds
             self._cmd_pubs[area].publish(msg)
